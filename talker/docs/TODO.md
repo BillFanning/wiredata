@@ -13,11 +13,6 @@ found again. Remove an item when it is done: the commit says what changed.
 
 ## Features
 
-- [ ] **File-log retention (workspace).** Neither app deletes a log file
-  (ADR-069): talker's GUI logs rotate daily, a CLI profile chooses never, hourly
-  or daily (`FileLogConfig`), and listener's event log rotates daily. If bounded
-  log disk use is wanted, decide who deletes, what limit, and how a failed
-  cleanup is reported, before describing file logging as bounded.
 
 ## GUI
 

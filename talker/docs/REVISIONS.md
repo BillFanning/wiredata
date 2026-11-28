@@ -546,6 +546,12 @@ keys are additive `#[serde(default)]` fields — older profiles load unchanged).
 
 ## Architecture Decision Record
 
+Revision note (2026-11-27) — choosing the profile folder:
+
+- **ADR-077** — a `--profile-dir` flag chooses the profile folder; there is no
+  environment variable or window setting, and the window's dialogs open in the
+  folder.
+
 Revision note (2026-11-27) — closing the window:
 
 - **ADR-076** — the window's close waits for the channels at most the CLI's

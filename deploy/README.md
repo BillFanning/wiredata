@@ -49,7 +49,9 @@ Register-ScheduledTask -TaskName "wiredata listener" -Xml (Get-Content -Raw .\wi
   without finishing its files. The files stay consistent up to the last flush
   (at most 1 s), and the next run repairs the timestamp index.
 - **Event log:** running as SYSTEM, it is in
-  `C:\Windows\System32\config\systemprofile\AppData\Local\listener\logs`.
+  `C:\Windows\System32\config\systemprofile\AppData\Local\listener\logs`,
+  one file per day. Old files are kept; remove them when they are no longer
+  wanted.
 
 ## What a recording folder holds
 

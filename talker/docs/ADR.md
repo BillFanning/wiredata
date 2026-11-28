@@ -1,14 +1,13 @@
 # Architecture Decision Record — Talker
 **Project:** talker  
-**Version:** 1.41
-**Date:** 2026-11-27
+**Version:** 1.42
+**Date:** 2026-11-28
 **Status:** Accepted
 
-Revision note (2026-11-27) — choosing the profile folder:
+Revision note (2026-11-28) — log retention:
 
-- **ADR-077** — a `--profile-dir` flag chooses the profile folder; there is no
-  environment variable or window setting, and the window's dialogs open in the
-  folder.
+- **ADR-069** — retention is decided: it is left to the operator, and the
+  programs never delete a log file themselves.
 
 ---
 
@@ -2721,6 +2720,9 @@ as applied.
 ## ADR-069 — Log files are kept; nothing deletes them
 
 **Status:** Accepted 2026-11-19. Amends ADR-061 and listener ADR-044.
+Amended 2026-11-28: retention is decided: the programs leave it to the
+operator, with whatever the system offers (logrotate, a scheduled task),
+and never delete a log file themselves.
 
 **Context:** `wiredata-log` deleted a caller's log files past a given age, when
 the file opened and hourly after that. Only listener used it, keeping its event
