@@ -1985,7 +1985,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "listener"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anstyle-query",
  "anyhow",
@@ -3459,7 +3459,7 @@ dependencies = [
 
 [[package]]
 name = "talker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anstyle-query",
  "anyhow",
@@ -4538,11 +4538,11 @@ dependencies = [
 
 [[package]]
 name = "wiredata-cli"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "wiredata-log"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -4554,14 +4554,14 @@ dependencies = [
 
 [[package]]
 name = "wiredata-soak"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "wiredata-timing",
 ]
 
 [[package]]
 name = "wiredata-stop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tokio",
  "windows-sys 0.59.0",
@@ -4569,18 +4569,18 @@ dependencies = [
 
 [[package]]
 name = "wiredata-telemetry"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "wiredata-timing"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "wiredata-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "egui",
 ]

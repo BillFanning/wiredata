@@ -57,7 +57,10 @@ command-line versions share the same profiles.
 ## What Listener shows
 
 - Raw, Rendered and Hex views of the stream
-- Find, highlighting and actions triggered by byte patterns
+- Triggers and actions. A trigger is a byte pattern arriving, any byte from a
+  set (such as a stray control byte), or nothing arriving for a set time. Its
+  actions can put a timestamp or a marker line beside the data, begin or stop
+  a recording, add a warning to the channel's diagnostics, or pause the view.
 - Recording of the exact received bytes, or of what the display shows
 
 Listener only receives. It never sends anything to the port.
