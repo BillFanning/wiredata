@@ -68,8 +68,8 @@ const ACTION_HOVER: Hover = Hover::new(
     "What the rule does when its trigger happens.\n\n\
      Timestamp puts the arrival time, or an NMEA ZDA sentence, next to the pattern \
      in the view and the Display recording.\n\n\
-     Marker line writes a ‹MARK› line into the Display recording. The view does not \
-     show it.\n\n\
+     Marker line puts a ‹MARK› line naming the rule before the pattern, in the view \
+     and the Display recording.\n\n\
      Record begins or stops the Raw recording, the Display recording or both, \
      using the settings under Record Raw Data and Record Display. The pattern \
      itself is recorded either way.\n\n\

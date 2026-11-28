@@ -222,15 +222,16 @@ impl ChannelView {
     /// Fold a snapshot's recent firings into the persistent mark list. The
     /// snapshot window is bounded and rolling, so this must be **idempotent** (a
     /// firing appears in many consecutive snapshots — dedup on `(offset,
-    /// rule_id)`) and **additive** (a firing evicted from the window must not
-    /// take its on-screen timestamp with it). Firings without a mark or without
-    /// a view position (paused-view bytes, idle rules) contribute nothing.
+    /// rule_id, text)`, since one firing can carry a timestamp and a marker
+    /// line) and **additive** (a firing evicted from the window must not take
+    /// its on-screen marks with it). Marks without a view position
+    /// (paused-view bytes) contribute nothing.
     fn merge_marks(&mut self, matches: &[TriggeredMatch]) {
         let mut changed = false;
-        for m in matches {
-            let Some(mark) = m.mark.as_ref() else {
-                continue;
-            };
+        for (m, mark) in matches
+            .iter()
+            .flat_map(|m| m.marks.iter().map(move |mark| (m, mark)))
+        {
             let Some(offset) = mark.view_offset else {
                 continue;
             };
@@ -243,7 +244,7 @@ impl ChannelView {
                 .count();
             if self.marks[lo..lo + run]
                 .iter()
-                .any(|s| s.rule_id == m.rule_id)
+                .any(|s| s.rule_id == m.rule_id && s.text == mark.text)
             {
                 continue;
             }
@@ -1576,12 +1577,45 @@ mod tests {
             rule_id: rule,
             byte_offset: Some(view_offset),
             view_offset: Some(view_offset),
-            mark: Some(crate::runtime::snapshot::MarkRender {
+            marks: vec![crate::runtime::snapshot::MarkRender {
                 text: text.into(),
                 before: true,
                 view_offset: Some(view_offset),
-            }),
+            }],
         }
+    }
+
+    /// A firing that carries a timestamp and a marker line pins both, once
+    /// each however many snapshots repeat it.
+    #[test]
+    fn every_mark_of_a_firing_is_pinned_once() {
+        let mut state = AppState::default();
+        let id = ChannelId::new();
+        state.apply(added(id, "udp", "UDP · test"));
+        state.apply(UiUpdate::StreamDelta(id, Box::new(delta(0, b"abcdef", 6))));
+
+        let mut matched = mark_match(MatchRuleId::new(), 2, "[12:00:00]");
+        matched.marks.push(crate::runtime::snapshot::MarkRender {
+            text: "\n\u{2039}MARK rule='r' offset=2\u{203a}\n".into(),
+            before: true,
+            view_offset: Some(2),
+        });
+        for _ in 0..2 {
+            let mut snap = snapshot_with(id, 6, 0.0, 0);
+            snap.matches = vec![matched.clone()];
+            state.apply(UiUpdate::Snapshot(id, Box::new(snap)));
+        }
+        let texts: Vec<&str> = state
+            .channel(id)
+            .unwrap()
+            .marks
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            ["[12:00:00]", "\n\u{2039}MARK rule='r' offset=2\u{203a}\n"]
+        );
     }
 
     #[test]
@@ -1631,7 +1665,7 @@ mod tests {
         state.apply(UiUpdate::StreamDelta(id, Box::new(delta(0, b"xABCy", 5))));
 
         let mut matched = mark_match(MatchRuleId::new(), 1, "[after]");
-        matched.mark.as_mut().unwrap().view_offset = Some(3);
+        matched.marks[0].view_offset = Some(3);
         let mut snapshot = snapshot_with(id, 5, 0.0, 0);
         snapshot.matches = vec![matched];
         state.apply(UiUpdate::Snapshot(id, Box::new(snapshot)));

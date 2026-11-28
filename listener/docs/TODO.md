@@ -17,9 +17,6 @@ again. Remove an item when it is done: the commit says what changed.
   Windows logoff should stop it and finalize the recordings already running.
   An automated test covers the code path; this checks the real OS. Optional:
   do it when convenient.
-- [ ] **A glyph for a bare `Mark` (optional).** A `Mark` with no timestamp writes
-  its `‹MARK …›` line into the `.disp`, but the live view draws nothing for it.
-  Low priority: kept simple on purpose.
 - [ ] **RS-422 and RS-485 (§14.5).** They follow RS-232; nothing is specific to
   them yet beyond the RTS line of §14.3.
 

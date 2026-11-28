@@ -40,9 +40,7 @@ use crate::config::{
     RecordTarget, RetentionConfig,
 };
 
-use crate::core::{
-    zda_sentence, ChannelId, ChunkTime, MatchRuleId, RecordingState, RecordingTap, RuntimeEvent,
-};
+use crate::core::{zda_sentence, ChannelId, ChunkTime, RecordingState, RecordingTap, RuntimeEvent};
 use crate::diagnostics::{Diagnostic, DiagnosticLog};
 use crate::display::{
     AnnotationPlacement, DisplayView, RenderAnnotation, RenderedOutput, StreamRenderer,
@@ -109,14 +107,20 @@ fn rule_label(name: &str) -> String {
     }
 }
 
-/// The marker line a bare `Mark` writes into the Display Recording (§50.2).
-/// Framed with explicit newlines: the recorder appends verbatim (ADR-018), so
-/// the marker provides its own line breaks.
-fn mark_line(rule_id: MatchRuleId, byte_offset: Option<u64>) -> String {
-    let suffix = byte_offset
+/// The marker line a bare `Mark` writes into the Display Recording and the
+/// view (§50.2), naming its rule as a Notify line does (ADR-086). Framed with
+/// explicit newlines: the recorder appends verbatim (ADR-018), so the marker
+/// provides its own line breaks.
+fn mark_line(rule_name: &str, byte_offset: Option<u64>) -> String {
+    let rule = if rule_name.is_empty() {
+        String::new()
+    } else {
+        format!(" rule='{rule_name}'")
+    };
+    let offset = byte_offset
         .map(|n| format!(" offset={n}"))
         .unwrap_or_default();
-    format!("\n\u{2039}MARK rule={rule_id}{suffix}\u{203a}\n")
+    format!("\n\u{2039}MARK{rule}{offset}\u{203a}\n")
 }
 
 /// Which recordings a read's firings drive with a `Record` action placed in
@@ -1010,7 +1014,7 @@ impl ChannelPipeline {
                 (Some(m), Some(base)) => (base + m).checked_sub(chunk_offset),
                 _ => None,
             };
-            let mut mark_render = None;
+            let mut marks = Vec::new();
             if let Some(events) = &self.events {
                 let _ = events.try_send(RuntimeEvent::MatchTriggered(self.channel_id, rule.id));
             }
@@ -1096,7 +1100,7 @@ impl ChannelPipeline {
                                     before,
                                     text: text.clone(),
                                 });
-                                mark_render = Some(MarkRender {
+                                marks.push(MarkRender {
                                     text,
                                     before,
                                     view_offset: anchor_view_offset,
@@ -1109,14 +1113,40 @@ impl ChannelPipeline {
                     // bytes go: into the same recording span, in order. A
                     // match that began in an earlier read is marked at the
                     // start of this one, since that read is already recorded.
-                    MatchAction::Mark { timestamp: None } => match byte_offset {
-                        Some(start) => annotations.push(MarkAnnotation {
-                            offset: start.max(chunk_offset),
-                            before: true,
-                            text: mark_line(rule.id, byte_offset),
-                        }),
-                        None => self.write_mark(rule.id),
-                    },
+                    // The view gets the same line at the same byte.
+                    MatchAction::Mark { timestamp: None } => {
+                        let text = mark_line(&rule.name, byte_offset);
+                        match byte_offset {
+                            Some(start) => {
+                                let anchor = start.max(chunk_offset);
+                                annotations.push(MarkAnnotation {
+                                    offset: anchor,
+                                    before: true,
+                                    text: text.clone(),
+                                });
+                                marks.push(MarkRender {
+                                    text,
+                                    before: true,
+                                    view_offset: view_base
+                                        .and_then(|base| (base + anchor).checked_sub(chunk_offset)),
+                                });
+                            }
+                            // An idle firing has no match: the recording gets
+                            // the line between reads, and the view after the
+                            // last byte it holds, unless it is paused.
+                            None => {
+                                self.write_mark(&text);
+                                let view_end = self.stream_end_offset();
+                                marks.push(MarkRender {
+                                    text,
+                                    before: false,
+                                    view_offset: (!self.display_pause.is_paused())
+                                        .then(|| view_end.checked_sub(1))
+                                        .flatten(),
+                                });
+                            }
+                        }
+                    }
                     MatchAction::PauseDisplay {} => self.display_pause.pause(),
                     MatchAction::Record { target, control } => {
                         let at = byte_offset.map(|start| match control {
@@ -1135,7 +1165,7 @@ impl ChannelPipeline {
                 rule_id: rule.id,
                 byte_offset,
                 view_offset,
-                mark: mark_render,
+                marks,
             });
         }
         annotations
@@ -1146,8 +1176,8 @@ impl ChannelPipeline {
     /// — **never** the raw `.raw` stream, which stays byte-exact (§5.6/§49).
     /// The `MatchTriggered` event and `recent_matches` log (written by the
     /// caller) are the marker's display/event surfaces.
-    fn write_mark(&mut self, rule_id: MatchRuleId) {
-        let text = mark_line(rule_id, None);
+    fn write_mark(&mut self, text: &str) {
+        let text = text.to_owned();
         let channel_id = self.channel_id;
         let pos = self.stream_pos_now();
         if let Some(rec) = self.display_recorder.as_mut() {
@@ -3940,7 +3970,7 @@ mod tests {
         p.finish().await;
 
         assert_eq!(snap.matches.len(), 2, "both occurrences fired");
-        assert!(snap.matches.iter().all(|m| m.mark.is_some()));
+        assert!(snap.matches.iter().all(|m| m.marks.len() == 1));
         // Two HH:MM:SS splices → four ':' (the data itself has none).
         let disp_written = tokio::fs::read_to_string(&disp_path).await.unwrap();
         assert_eq!(
@@ -3986,7 +4016,7 @@ mod tests {
         let snap = p.snapshot();
         p.finish().await;
 
-        let mark = snap.matches[0].mark.as_ref().expect("mark render");
+        let mark = snap.matches[0].marks.first().expect("mark render");
         assert!(
             mark.text.ends_with(", "),
             "separator trails the timestamp: {:?}",
@@ -4035,6 +4065,96 @@ mod tests {
         p.ingest(bytes_chunk(cid, b"x"));
         p.evaluate_idle_rules(Instant::now() + Duration::from_secs(1));
         assert_eq!(p.snapshot().matches.len(), 2);
+    }
+
+    /// A marker line names its rule, as a Notify line does; a rule with no
+    /// name, or a firing with no place in the stream, leaves that part out.
+    #[test]
+    fn a_marker_line_names_its_rule_and_its_offset() {
+        assert_eq!(
+            mark_line("gga", Some(5)),
+            "\n\u{2039}MARK rule='gga' offset=5\u{203a}\n"
+        );
+        assert_eq!(mark_line("", Some(5)), "\n\u{2039}MARK offset=5\u{203a}\n");
+        assert_eq!(
+            mark_line("quiet", None),
+            "\n\u{2039}MARK rule='quiet'\u{203a}\n"
+        );
+        assert_eq!(mark_line("", None), "\n\u{2039}MARK\u{203a}\n");
+    }
+
+    /// The view shows a marker line where the Display recording has it,
+    /// before the match, so the two agree (ADR-016).
+    #[test]
+    fn the_view_gets_the_marker_line_the_recording_gets() {
+        let cid = ChannelId::new();
+        let mut p = pipeline(cid, PipelineCapacities::default()).with_match_rules(&[byte_rule(
+            "here",
+            b"HERE",
+            vec![MatchAction::Mark { timestamp: None }],
+        )]);
+        p.ingest(bytes_chunk(cid, b"data HERE data"));
+        let snap = p.snapshot();
+        assert_eq!(snap.matches.len(), 1);
+        assert_eq!(
+            snap.matches[0].marks,
+            [MarkRender {
+                text: mark_line("here", Some(5)),
+                before: true,
+                view_offset: Some(5),
+            }]
+        );
+    }
+
+    /// One firing can carry a timestamp and a marker line; the view gets
+    /// both.
+    #[test]
+    fn a_firing_carries_every_mark_its_rule_makes() {
+        use crate::config::{MarkPosition, MarkTimestamp};
+        use crate::core::TimestampConfig;
+        let cid = ChannelId::new();
+        let timestamp = MatchAction::Mark {
+            timestamp: Some(MarkTimestamp {
+                position: MarkPosition::After,
+                style: Default::default(),
+                format: TimestampConfig::default(),
+                separator: String::new(),
+            }),
+        };
+        let mut p = pipeline(cid, PipelineCapacities::default()).with_match_rules(&[byte_rule(
+            "both",
+            b"HERE",
+            vec![timestamp, MatchAction::Mark { timestamp: None }],
+        )]);
+        p.ingest(bytes_chunk(cid, b"data HERE data"));
+        let marks = &p.snapshot().matches[0].marks;
+        assert_eq!(marks.len(), 2, "{marks:?}");
+        assert!(!marks[0].before && marks[0].view_offset == Some(8));
+        assert_eq!(marks[1].text, mark_line("both", Some(5)));
+    }
+
+    /// An idle rule's marker line has no match to sit before, so the view
+    /// shows it after the last byte received, where the recording has it.
+    #[test]
+    fn an_idle_marker_line_follows_the_last_byte_in_the_view() {
+        let cid = ChannelId::new();
+        let mut p = pipeline(cid, PipelineCapacities::default()).with_match_rules(&[MatchRule {
+            name: "quiet".to_string(),
+            condition: MatchCondition::Idle { timeout_ms: 0 },
+            actions: vec![MatchAction::Mark { timestamp: None }],
+            enabled: true,
+        }]);
+        p.ingest(bytes_chunk(cid, b"abc"));
+        p.evaluate_idle_rules(Instant::now() + Duration::from_secs(1));
+        let snap = p.snapshot();
+        assert_eq!(
+            snap.matches[0].marks,
+            [MarkRender {
+                text: mark_line("quiet", None),
+                before: false,
+                view_offset: Some(2),
+            }]
+        );
     }
 
     #[test]
@@ -4625,7 +4745,7 @@ mod tests {
         let snapshot = p.snapshot();
         p.finish().await;
 
-        let mark = snapshot.matches[0].mark.as_ref().unwrap();
+        let mark = snapshot.matches[0].marks.first().unwrap();
         assert_eq!(snapshot.matches[0].byte_offset, Some(1));
         assert_eq!(snapshot.matches[0].view_offset, Some(1));
         assert_eq!(mark.view_offset, Some(3));
@@ -4946,7 +5066,7 @@ mod tests {
         let mark = snap
             .matches
             .iter()
-            .find_map(|m| m.mark.as_ref())
+            .find_map(|m| m.marks.first())
             .expect("mark render in snapshot");
         assert!(mark.before);
         assert_eq!(mark.text, ts);
@@ -5015,7 +5135,7 @@ mod tests {
         let mark = snapshot
             .matches
             .iter()
-            .find_map(|matched| matched.mark.as_ref())
+            .find_map(|matched| matched.marks.first())
             .expect("ZDA mark render in snapshot");
         assert_eq!(mark.text, annotation);
         nmea0183::NmeaSentence::parse(mark.text.trim_end_matches(['\r', '\n'])).unwrap();

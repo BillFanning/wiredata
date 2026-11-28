@@ -3077,6 +3077,42 @@ installs one yet. The window icon is set on every platform.
 A test in each app checks that every `.exe` carries its own icon's 256 px
 image, and another that each window icon decodes.
 
+## ADR-086 — A marker line names its rule and shows in the view
+
+**Status:** Accepted 2026-11-28. Changes the marker line ADR-016 kept.
+
+**Context:** A bare `Mark`, offered in the editor as Marker line (ADR-083),
+wrote `‹MARK rule=<id> offset=<n>›` into the Display recording, and the view
+showed nothing. The id was a random one minted at each start, so it matched
+nothing a reader could see, and the view and the recording disagreed, which
+ADR-016 set out to prevent for timestamps.
+
+**Decision:**
+
+- **The line names the rule** as a Notify line does (ADR-083):
+  `‹MARK rule='<name>' offset=<n>›`. A rule with no name leaves out the
+  `rule=` part, and an `Idle` firing, which has no match, the `offset=` part.
+- **The view shows the same line where the recording has it:** before the
+  match, on its own line. An `Idle` firing's line goes after the last byte the
+  view holds, as the recording writes it between reads. A paused view shows
+  neither, as it shows no timestamp for bytes it skipped.
+- **A firing carries every mark its rule makes**, so a rule with a Timestamp
+  and a Marker line shows both.
+
+**Boundary:** This changes what a Display recording holds: a `.disp` written
+before it names rules by their id. Nothing reads the line back. The Raw
+recording is untouched, as before.
+
+**Alternatives considered:**
+
+- **A glyph in the view instead of the line:** the view and the recording
+  would still differ, and a glyph says less than the rule's name.
+- **Keep the id beside the name:** it changes at every start, so it helps no
+  one reading a recording later.
+
+**Consequences:** Marker line is useful in the live view as well as in
+recordings, and the TODO item for a bare-Mark glyph is gone.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_

@@ -287,8 +287,8 @@ async fn talker_input_gets_zda_in_live_mark_and_disp_but_never_raw() {
 
     let snapshot = await_snapshot(&listener, id, |s| !s.matches.is_empty()).await;
     let mark = snapshot.matches[0]
-        .mark
-        .as_ref()
+        .marks
+        .first()
         .expect("timestamped Mark contributes a live-view annotation")
         .clone();
     assert!(mark.before);

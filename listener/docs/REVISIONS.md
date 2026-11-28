@@ -12,6 +12,12 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-11-27) — a trigger on any byte from a set:
+
+- **§50.2 (ADR-084).** A rule can trigger on any one byte from a set, once at
+  the first byte of each unbroken run of them. The GUI offers it as Any byte
+  of, typed as hex bytes and ranges, with presets.
+
 Revision note (2026-11-27) — one editor for every match rule:
 
 - **§50.2 (ADR-083).** The GUI edits every rule under Configure triggers and

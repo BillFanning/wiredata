@@ -316,9 +316,10 @@ pub struct ChannelSnapshot {
 /// and of any rule's trigger; `Notify` also lands in diagnostics and every firing
 /// emits a `MatchTriggered` event.
 ///
-/// When the firing was a `Mark` carrying an inline annotation, `mark` holds the
-/// formatted local time or NMEA ZDA text and its exact anchor, so a live viewer can
-/// splice it into the rendered stream (§50.2) exactly as Display Recording does.
+/// Each `Mark` action of the firing adds one entry to `marks`: a timestamp's
+/// formatted local time or NMEA ZDA text, or a marker line, with its exact
+/// anchor, so a live viewer can splice it into the rendered stream (§50.2)
+/// exactly as Display Recording does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TriggeredMatch {
     pub rule_id: MatchRuleId,
@@ -334,8 +335,7 @@ pub struct TriggeredMatch {
     /// `MarkRender::view_offset`, which may be the match's final byte. `None`
     /// when the byte never entered the view (it arrived while paused) or for `Idle`.
     pub view_offset: Option<u64>,
-    #[allow(clippy::doc_markdown)]
-    pub mark: Option<MarkRender>,
+    pub marks: Vec<MarkRender>,
 }
 
 /// The inline annotation a `Mark` firing contributes to the rendered display and
