@@ -3113,6 +3113,39 @@ recording is untouched, as before.
 **Consequences:** Marker line is useful in the live view as well as in
 recordings, and the TODO item for a bare-Mark glyph is gone.
 
+## ADR-087 — Linemon keeps the settings it can still read
+
+**Status:** Accepted 2026-11-28.
+
+**Context:** Linemon stores what it remembers (§50.3) as one TOML text, and
+read it whole: anything it could not read, it replaced with every default.
+Its UDP settings use the profile's types, which refuse a key they do not
+know. 0.1.0 stored `kernel_timestamps`, since removed, so the first start of
+0.2.0 forgot every setting, the serial port and the view included. The 0.2.0
+release notes say so.
+
+**Decision:** When the whole text does not read, Linemon reads each setting on
+its own. A section that does not read is tried again without each of its keys
+in turn, so one key it no longer knows costs only that key; a section that
+still does not read, or a value of the wrong type, takes its default alone.
+Text that is not TOML still gives every default. The fields are read by name
+from a pattern that lists them all, so a field added later fails to compile
+until it is read too.
+
+**Boundary:** Linemon's settings only. Listener's profiles stay strict: a
+profile is something a person writes and reads, and a key it does not know is
+reported, not dropped (ADR-048).
+
+**Alternatives considered:**
+
+- **Drop the key the error message names:** depends on the wording of serde's
+  error text.
+- **A lenient copy of the settings types for Linemon:** a second set of types
+  to keep in step with the profile's.
+
+**Consequences:** A later release that removes a setting costs Linemon users
+that setting alone. Two removed keys in one section reset that section.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_

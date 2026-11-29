@@ -137,11 +137,37 @@ impl Default for LinemonSettings {
 }
 
 impl LinemonSettings {
-    /// The settings stored in `text`, or the defaults when it is missing or
-    /// cannot be read.
+    /// The settings stored in `text`. Missing text, or text that is not TOML,
+    /// gives the defaults. When the whole does not read, such as a store that
+    /// holds a setting a later Linemon removed, each setting is read on its
+    /// own, so what does not read costs only itself (ADR-087).
     pub fn from_stored(text: Option<&str>) -> Self {
-        text.and_then(|text| toml::from_str(text).ok())
-            .unwrap_or_default()
+        let Some(table) = text.and_then(|text| text.parse::<toml::Table>().ok()) else {
+            return Self::default();
+        };
+        if let Ok(settings) = toml::Value::Table(table.clone()).try_into() {
+            return settings;
+        }
+        let mut settings = Self::default();
+        // Every field by name, so a field added later fails to compile here
+        // until it is read too.
+        let Self {
+            kind,
+            serial,
+            udp,
+            view,
+            scroll_buffer_bytes,
+            clear_on_port_change,
+            reopen_on_start,
+        } = &mut settings;
+        read_stored(&table, "kind", kind);
+        read_stored(&table, "serial", serial);
+        read_stored(&table, "udp", udp);
+        read_stored(&table, "view", view);
+        read_stored(&table, "scroll_buffer_bytes", scroll_buffer_bytes);
+        read_stored(&table, "clear_on_port_change", clear_on_port_change);
+        read_stored(&table, "reopen_on_start", reopen_on_start);
+        settings
     }
 
     /// The text to store.
@@ -170,6 +196,32 @@ impl LinemonSettings {
         match self.kind {
             SourceKind::Serial => InterfaceConfig::Serial(self.serial.clone()),
             SourceKind::Udp => InterfaceConfig::Udp(self.udp.clone()),
+        }
+    }
+}
+
+/// Replace `into` with the setting stored under `key`, when it reads. A
+/// section that does not read is tried again without each of its keys in
+/// turn, so one setting it no longer knows costs only that setting. A section
+/// that still does not read, or a value of the wrong type, leaves `into` as it
+/// was.
+fn read_stored<T: serde::de::DeserializeOwned>(table: &toml::Table, key: &str, into: &mut T) {
+    let Some(value) = table.get(key) else {
+        return;
+    };
+    if let Ok(read) = value.clone().try_into() {
+        *into = read;
+        return;
+    }
+    let toml::Value::Table(section) = value else {
+        return;
+    };
+    for dropped in section.keys() {
+        let mut fewer = section.clone();
+        fewer.remove(dropped);
+        if let Ok(read) = toml::Value::Table(fewer).try_into() {
+            *into = read;
+            return;
         }
     }
 }
@@ -1254,6 +1306,84 @@ mod tests {
         let prefs_back = back.prefs();
         assert_eq!(prefs_back.font_size, 18.0);
         assert_eq!(prefs_back.scroll_buffer_bytes, 128 * 1024);
+    }
+
+    /// Every setting, none of them the default, for the tests of reading.
+    fn every_setting_changed() -> LinemonSettings {
+        let mut s = LinemonSettings {
+            kind: SourceKind::Udp,
+            ..Default::default()
+        };
+        s.serial.port = "COM7".into();
+        s.serial.baud_rate = 115_200;
+        s.udp.port = 5005;
+        s.udp.mode = UdpMode::Multicast;
+        s.udp.multicast_group = Some("239.0.0.1".into());
+        s.clear_on_port_change = true;
+        s.reopen_on_start = false;
+        let mut prefs = s.prefs();
+        prefs.font_size = 18.0;
+        prefs.scroll_buffer_bytes = 128 * 1024;
+        s.take_prefs(&prefs);
+        s
+    }
+
+    /// The stored text with `edit` applied to its parsed form.
+    fn stored_with(s: &LinemonSettings, edit: impl FnOnce(&mut toml::Table)) -> String {
+        let mut table: toml::Table = s.to_stored().parse().unwrap();
+        edit(&mut table);
+        table.to_string()
+    }
+
+    /// 0.1.0 stored a UDP setting that was removed later. Settings from then
+    /// keep everything they hold, the UDP settings included, and lose only it.
+    #[test]
+    fn a_setting_linemon_no_longer_has_costs_only_itself() {
+        let s = every_setting_changed();
+        let stored = stored_with(&s, |table| {
+            table["udp"]
+                .as_table_mut()
+                .unwrap()
+                .insert("kernel_timestamps".into(), false.into());
+        });
+        assert_eq!(LinemonSettings::from_stored(Some(&stored)), s);
+    }
+
+    /// A section that cannot be read even without any one of its keys takes
+    /// its defaults; every other setting is kept.
+    #[test]
+    fn an_unreadable_section_resets_only_that_section() {
+        let s = every_setting_changed();
+        let stored = stored_with(&s, |table| {
+            let udp = table["udp"].as_table_mut().unwrap();
+            udp.insert("kernel_timestamps".into(), false.into());
+            udp.insert("another_removed_setting".into(), 1.into());
+        });
+        let read = LinemonSettings::from_stored(Some(&stored));
+        assert_eq!(read.udp, LinemonSettings::default().udp);
+        assert_eq!(
+            LinemonSettings {
+                udp: s.udp.clone(),
+                ..read
+            },
+            s
+        );
+    }
+
+    /// A value of the wrong type resets that setting alone.
+    #[test]
+    fn a_wrong_value_resets_only_that_setting() {
+        let s = every_setting_changed();
+        let stored = stored_with(&s, |table| {
+            table.insert("kind".into(), 7.into());
+        });
+        assert_eq!(
+            LinemonSettings::from_stored(Some(&stored)),
+            LinemonSettings {
+                kind: LinemonSettings::default().kind,
+                ..s
+            }
+        );
     }
 
     #[test]
