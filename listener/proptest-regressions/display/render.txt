@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4d3fdc7bf6e8e068c0c4dd795cb07a3e578da946b741f4611e0cce6ff86ef21b # shrinks to view = DisplayView { mode: Hex, encoding: Utf16Le, character_rendering: Native, wrapping: NoWrap, wrap_width: None, hex_separator: " ", hex_bytes_per_group: 1, hex_bytes_per_line: 0 }, stream = [97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97, 97], cuts = []
