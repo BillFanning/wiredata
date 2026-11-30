@@ -433,6 +433,23 @@ impl ListenerApp {
     /// the [`Self::command_drop`] banner *and* logged — it means the driver is
     /// saturated or gone, and the user's click did nothing; silence here cost a
     /// debugging session once (Stop all, before batching).
+    /// Queue a state the driver should hold, such as the selection: unlike a
+    /// click, it is sent again on the next frame until it is queued, so the
+    /// caller records it as sent only when this returns `true` (LG-6). A
+    /// refusal shows the banner but is not logged, since it repeats each
+    /// frame until the queue has room.
+    pub(super) fn sync(&mut self, command: UiCommand) -> bool {
+        let queued = self.bridge.commands.try_send(command).is_ok();
+        if !queued {
+            self.command_drop = Some((
+                "the window could not reach the runtime (it is busy or stopped) —                  trying again"
+                    .to_owned(),
+                std::time::Instant::now(),
+            ));
+        }
+        queued
+    }
+
     pub(super) fn send(&mut self, command: UiCommand) {
         if let Err(e) = self.bridge.commands.try_send(command) {
             tracing::warn!("UI command dropped ({e}) — the driver is busy or stopped; retry");
@@ -861,9 +878,10 @@ impl eframe::App for ListenerApp {
         self.show_remove_confirm(ui.ctx());
         // Tell the driver which channel is on screen so it full-snapshots only that
         // one (others get cheap stats). Sent only on change.
-        if self.selected != self.last_selected_sent {
+        // Recorded as sent only once queued, so a full queue retries next
+        // frame instead of leaving the driver on the old channel (LG-6).
+        if self.selected != self.last_selected_sent && self.sync(UiCommand::Select(self.selected)) {
             self.last_selected_sent = self.selected;
-            self.send(UiCommand::Select(self.selected));
         }
     }
 }

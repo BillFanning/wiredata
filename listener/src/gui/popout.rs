@@ -330,8 +330,10 @@ impl ListenerApp {
         self.popouts = open;
 
         if let Some(channels) = changed_set(&self.popouts, &self.last_popouts_sent) {
-            self.last_popouts_sent = channels.clone();
-            self.send(super::bridge::UiCommand::SetPopouts(channels));
+            // Recorded only once queued (LG-6).
+            if self.sync(super::bridge::UiCommand::SetPopouts(channels.clone())) {
+                self.last_popouts_sent = channels;
+            }
         }
     }
 
