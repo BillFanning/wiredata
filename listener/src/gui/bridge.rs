@@ -1868,16 +1868,15 @@ pub fn spawn(repaint: impl Fn() + Send + 'static) -> anyhow::Result<BridgeHandle
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
     let (upd_tx, upd_rx) = update_lanes(UPDATE_CAPACITY);
 
+    // Built here, so a failure is this function's error. Built on the
+    // thread, it was logged and the handle returned anyway: the window
+    // opened with nothing behind it and blamed every click on a busy
+    // runtime (LG-9).
+    let runtime = tokio::runtime::Runtime::new()
+        .map_err(|e| anyhow::anyhow!("starting the async runtime: {e}"))?;
     let runtime_thread = std::thread::Builder::new()
         .name("listener-runtime".into())
         .spawn(move || {
-            let runtime = match tokio::runtime::Runtime::new() {
-                Ok(rt) => rt,
-                Err(err) => {
-                    tracing::error!("failed to start the async runtime: {err}");
-                    return;
-                }
-            };
             runtime.block_on(async move {
                 let mut listener = Listener::new(PipelineCapacities::default());
                 let events = listener
