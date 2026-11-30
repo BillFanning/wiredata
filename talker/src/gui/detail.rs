@@ -13,6 +13,7 @@ use crate::core::{
     channel::InterfaceConfig,
     message::NmeaChecksumMode,
     run_summary::RunSummary,
+    supervisor::ChannelPhase,
     telemetry::{recent_snapshot_state, RecentSnapshotState},
     timing::{ActiveCadence, CadenceAlignment, TimerIntent},
 };
@@ -257,7 +258,7 @@ impl TalkerApp {
         let phase = self.sup.phase(i);
         let retry = telemetry
             .open_retry
-            .filter(|_| phase == crate::core::supervisor::ChannelPhase::Retrying);
+            .filter(|_| phase == ChannelPhase::Retrying);
         let (glyph, glyph_color, status_word) = lifecycle_indicator(phase, error.is_some(), pal);
         // A channel waiting to open says when it tries again (ADR-074).
         let status_word = retry.map_or_else(
@@ -692,7 +693,10 @@ impl TalkerApp {
                     hover,
                 );
             }
-            if timer_hot {
+            // Only while the channel runs: the callout says the condition is
+            // true now, and a stopped channel's timer status is its last
+            // run's, which the Timer row labels as such (TD-15).
+            if timer_hot && running {
                 ui.add_space(4.0);
                 let hover = Hover::new(
                     "Windows refused the channel's request for 1 ms timer resolution.\n\n\
@@ -1102,13 +1106,25 @@ impl TalkerApp {
             .telemetry_ref(i)
             .map(|t| t.per_message_counts.clone())
             .unwrap_or_default();
+        // Each message's state comes from the run, not from the draft: the
+        // interval in effect is the one the runner confirmed (TD-9).
+        let phase = self.sup.phase(i);
+        let applied = self.sup.applied_run_config(i);
+        let message_states: Vec<MessageState> = (0..self.sched_drafts[i].len())
+            .map(|index| {
+                let interval = applied
+                    .and_then(|run| run.messages.get(index))
+                    .map(|message| message.interval_ms);
+                message_state(phase, interval)
+            })
+            .collect();
         let interval_changes = show_schedule_section(
             ui,
             &mut self.sched_drafts[i],
             &mut self.message_analysis[i],
             &mut self.dirty,
             &per_message_counts,
-            running,
+            &message_states,
         );
         for (msg_index, interval_ms) in interval_changes {
             // A channel still waiting to open keeps the edit for Apply &
@@ -1129,7 +1145,7 @@ fn show_schedule_section(
     analyses: &mut Vec<MessageAnalysisCache>,
     dirty: &mut bool,
     per_message_counts: &[u64],
-    channel_running: bool,
+    message_states: &[MessageState],
 ) -> Vec<(usize, u64)> {
     let mut to_remove: Option<usize> = None;
     let mut add_one = false;
@@ -1275,7 +1291,8 @@ fn show_schedule_section(
                         show_message_preview(ui, analysis);
 
                         let sent = per_message_counts.get(i).copied().unwrap_or(0);
-                        show_message_status(ui, channel_running, sent);
+                        let state = message_states.get(i).copied().unwrap_or(MessageState::Idle);
+                        show_message_status(ui, state, sent);
                     });
                 });
                 ui.add_space(4.0);
@@ -1824,19 +1841,61 @@ fn show_message_preview(ui: &mut egui::Ui, analysis: &MessageDraftAnalysis) {
     });
 }
 
-/// Per-message status line at the bottom of each message group:
-/// a coloured state dot plus the message's running local-acceptance count.
-///
-/// State follows the channel — messages aren't independently scheduled
-/// from the user's perspective. "Active" = channel is running and this
-/// message will fire on its interval. "Idle" = channel is stopped, so
-/// the count is the last value seen.
 /// How strongly the message status strip is tinted by its state accent. Enough
 /// to read as a strip rather than another row of widgets, light enough that the
 /// theme's body text stays the most legible thing on it.
 pub(super) const STATUS_STRIP_TINT_ALPHA: u8 = 46;
 
-fn show_message_status(ui: &mut egui::Ui, channel_running: bool, sent: u64) {
+/// What one message is doing, as its status strip says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MessageState {
+    /// The channel's interface is open and the message fires on its interval.
+    Active,
+    /// The channel runs, but the message's interval is 0, so it never fires.
+    Dormant,
+    /// The channel is on, but its interface has not opened yet.
+    WaitingToOpen,
+    /// The channel runs, but the message is not in the run: it was added
+    /// since the start, and Apply & Restart sends it.
+    NotInRun,
+    /// The channel is stopped; the count is the last value seen.
+    Idle,
+}
+
+impl MessageState {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Active => "Active",
+            Self::Dormant => "Dormant",
+            Self::WaitingToOpen => "Waiting to open",
+            Self::NotInRun => "Not in this run",
+            Self::Idle => "Idle",
+        }
+    }
+}
+
+/// A message's state from its channel's phase and the interval the run
+/// confirmed for it, `None` when the run has no such message. A message
+/// with interval 0 read "Active" with the running dot, though it never
+/// fires and the per-message table calls it dormant; so did every message
+/// of a channel still waiting to open (TD-9).
+pub(super) fn message_state(phase: ChannelPhase, interval_ms: Option<u64>) -> MessageState {
+    match phase {
+        ChannelPhase::Stopped => MessageState::Idle,
+        ChannelPhase::WaitingForPrevious | ChannelPhase::Opening | ChannelPhase::Retrying => {
+            MessageState::WaitingToOpen
+        }
+        ChannelPhase::Running => match interval_ms {
+            None => MessageState::NotInRun,
+            Some(0) => MessageState::Dormant,
+            Some(_) => MessageState::Active,
+        },
+    }
+}
+
+/// Per-message status line at the bottom of each message group: a coloured
+/// state dot, the state in words, and the message's local-acceptance count.
+fn show_message_status(ui: &mut egui::Ui, state: MessageState, sent: u64) {
     // Footer bar: separator above to split it from the message body, then
     // a tinted Frame so the "Active / Sent: N" line reads as a status
     // strip rather than just another row of widgets. Inner margin
@@ -1845,11 +1904,12 @@ fn show_message_status(ui: &mut egui::Ui, channel_running: bool, sent: u64) {
     ui.add_space(2.0);
     ui.separator();
     let palette = wiredata_ui::palette::active(ui);
-    let (dot_color, state) = if channel_running {
-        (palette.running, "Active")
-    } else {
-        (palette.idle, "Idle")
+    let dot_color = match state {
+        MessageState::Active => palette.running,
+        MessageState::WaitingToOpen | MessageState::NotInRun => palette.warning,
+        MessageState::Dormant | MessageState::Idle => palette.idle,
     };
+    let state = state.word();
     // Tinted strip behind the status line. Blending the same accent into the
     // panel gives a deep green on dark and a pale one on light without naming
     // four background colors that would drift the moment the accent changed —
@@ -1974,7 +2034,36 @@ fn udp_bind_hint(open_failure: bool, kind: ConnKind, error: &str) -> Option<&'st
 
 #[cfg(test)]
 mod tests {
-    use super::{top_aligned_grid_cell, udp_bind_hint};
+    use super::*;
+
+    /// TD-9: only a message that will fire reads "Active".
+    #[test]
+    fn a_message_says_whether_it_will_fire() {
+        assert_eq!(
+            message_state(ChannelPhase::Running, Some(100)),
+            MessageState::Active
+        );
+        assert_eq!(
+            message_state(ChannelPhase::Running, Some(0)),
+            MessageState::Dormant
+        );
+        assert_eq!(
+            message_state(ChannelPhase::Running, None),
+            MessageState::NotInRun
+        );
+        for phase in [
+            ChannelPhase::Opening,
+            ChannelPhase::Retrying,
+            ChannelPhase::WaitingForPrevious,
+        ] {
+            assert_eq!(message_state(phase, Some(100)), MessageState::WaitingToOpen);
+        }
+        assert_eq!(
+            message_state(ChannelPhase::Stopped, Some(100)),
+            MessageState::Idle
+        );
+    }
+
     use crate::gui::draft::ConnKind;
 
     /// The hint follows a failed open whose error is the bind of the local
