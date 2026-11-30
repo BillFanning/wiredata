@@ -200,8 +200,9 @@ fn show_insert_popup<F>(
 where
     F: Fn(&str) -> Result<String, String>,
 {
-    let shared_cursor_id = egui::Id::new("marker_target_cursor").with(target_salt);
-    let shared_widget_id = egui::Id::new("marker_target_widget").with(target_salt);
+    // The editor's ids, from the parent `ui` the two share (TD-2); taken
+    // here, before the menu's own `ui` is entered.
+    let (shared_cursor_id, shared_widget_id) = insert_target_ids(ui, target_salt);
 
     // Default menu close behavior is `CloseOnClick`, which closes the
     // menu the moment the user clicks anywhere inside — including the

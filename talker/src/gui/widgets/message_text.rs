@@ -481,9 +481,7 @@ pub(in crate::gui) fn marker_aware_text_edit(
 ) -> egui::Response {
     let stash_prev_text = ui.id().with("marker_prev").with(salt);
     let stash_prev_cursor = ui.id().with("marker_prev_cursor").with(salt);
-    // Shared (parent-independent) ids the insert-byte popup uses.
-    let shared_cursor_id = egui::Id::new("marker_target_cursor").with(salt);
-    let shared_widget_id = egui::Id::new("marker_target_widget").with(salt);
+    let (shared_cursor_id, shared_widget_id) = insert_target_ids(ui, salt);
 
     // Cloning the snapshot clones only an Arc. Leave the stored value untouched
     // on unchanged frames; actual or programmatic edits replace it below.
@@ -561,6 +559,19 @@ pub(in crate::gui) fn marker_aware_text_edit(
     resp
 }
 
+/// Where an editor leaves its cursor and widget id for its `Insert …`
+/// popup: under the parent `ui`, which the editor and its button share and
+/// which is scoped to one message of one channel. The ids were keyed by the
+/// format alone, so a popup took the cursor of whichever editor of that
+/// format last had focus, in any message of any channel, and inserted the
+/// bytes there (TD-2).
+pub(in crate::gui) fn insert_target_ids(ui: &egui::Ui, salt: &'static str) -> (egui::Id, egui::Id) {
+    (
+        ui.id().with(("marker_target_cursor", salt)),
+        ui.id().with(("marker_target_widget", salt)),
+    )
+}
+
 /// Plain bounded multiline TextEdit that stashes its cursor + widget id
 /// under the same shared ids [`marker_aware_text_edit`] uses, so the
 /// matching `Insert …` popup can find them. Use this for fields
@@ -573,8 +584,7 @@ pub(in crate::gui) fn plain_text_edit_with_cursor(
     width: f32,
     hint: &str,
 ) -> egui::Response {
-    let shared_cursor_id = egui::Id::new("marker_target_cursor").with(salt);
-    let shared_widget_id = egui::Id::new("marker_target_widget").with(salt);
+    let (shared_cursor_id, shared_widget_id) = insert_target_ids(ui, salt);
     let output =
         bounded_multiline_text_edit(ui, text, salt, MessageEditorLayout::Plain, width, hint);
     let resp = output.response.response;
@@ -770,6 +780,25 @@ mod tests {
             let (dark_text, dark_background) = replacement_highlight_colors(ui);
             assert_eq!(dark_text, egui::Color32::BLACK);
             assert_eq!(dark_background, wiredata_ui::palette::DARK.warning);
+        });
+    }
+
+    /// TD-2: two messages of one format keep their own insert target; an
+    /// editor and its button, drawn in one `ui`, share theirs.
+    #[test]
+    fn each_message_has_its_own_insert_target() {
+        egui::__run_test_ui(|ui| {
+            let first = ui
+                .push_id(0, |ui| insert_target_ids(ui, "payload_utf8"))
+                .inner;
+            let second = ui
+                .push_id(1, |ui| insert_target_ids(ui, "payload_utf8"))
+                .inner;
+            assert_ne!(first, second);
+            let again = ui
+                .push_id(0, |ui| insert_target_ids(ui, "payload_utf8"))
+                .inner;
+            assert_eq!(first, again);
         });
     }
 
