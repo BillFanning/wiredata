@@ -556,7 +556,10 @@ struct TalkerApp {
     recent_profiles: Vec<PathBuf>,
     /// A pending "remove this channel?" confirmation; `Some(index)` while
     /// the modal is up.
-    confirm_remove: Option<usize>,
+    /// The channel a Remove confirmation is open for, by its stable id: a
+    /// position goes stale when the list changes under the open dialog, and
+    /// removing by it panicked or removed another channel (TG-1).
+    confirm_remove: Option<ChannelId>,
     /// Mutations that the channel-card render loop has requested. Drained at
     /// the END of each frame (after egui's layout passes complete) — never
     /// mid-frame — so the state changes can't cause widgets to appear,
@@ -574,7 +577,8 @@ struct DeferredActions {
     stop: Option<usize>,
     start_all: bool,
     stop_all: bool,
-    remove: Option<usize>,
+    /// By stable id, resolved when the removal is carried out (TG-1).
+    remove: Option<ChannelId>,
     /// Add a channel of this kind (from the list header's `+ Add` menu).
     add_channel: Option<ConnKind>,
     refresh_ports: bool,
@@ -975,6 +979,7 @@ impl TalkerApp {
                 // Fresh slots minted fresh ids, so old entries are unreachable
                 // — clear rather than leak them.
                 self.log_counts.clear();
+                self.confirm_remove = None;
                 self.selected = if n > 0 { Some(0) } else { None };
                 self.profile = profile;
                 self.profile_path = Some(path.to_path_buf());
@@ -1034,6 +1039,7 @@ impl TalkerApp {
         self.sup.resize_slots(0);
         self.views.clear();
         self.log_counts.clear();
+        self.confirm_remove = None;
         self.selected = None;
         tracing::info!("new profile");
     }
@@ -1956,14 +1962,20 @@ impl TalkerApp {
     /// ignored; confirming queues the removal (selection then falls to the
     /// neighbour). Clicking the dimmed backdrop or pressing Escape cancels.
     fn show_remove_confirm(&mut self, ctx: &egui::Context) {
-        let Some(i) = self.confirm_remove else {
+        let Some(id) = self.confirm_remove else {
+            return;
+        };
+        // The channel may have gone while the dialog was open: a new or
+        // loaded profile replaces every channel, with new ids.
+        let Some(i) = self.sup.slot_index(id) else {
+            self.confirm_remove = None;
             return;
         };
         match wiredata_ui::dialog::confirm_remove_channel(ctx, &self.channel_name(i)) {
             wiredata_ui::dialog::Confirm::Pending => {}
             wiredata_ui::dialog::Confirm::Cancelled => self.confirm_remove = None,
             wiredata_ui::dialog::Confirm::Confirmed => {
-                self.deferred.remove = Some(i);
+                self.deferred.remove = Some(id);
                 self.confirm_remove = None;
             }
         }
@@ -1999,7 +2011,11 @@ impl TalkerApp {
         if let Some(i) = d.stop {
             self.stop_connection(i);
         }
-        if let Some(i) = d.remove {
+        if let Some(i) = d
+            .remove
+            .and_then(|id| self.sup.slot_index(id))
+            .filter(|&i| i < self.conn_drafts.len())
+        {
             // Drop the removed channel's tally by its id — the other rows'
             // tallies stay keyed to their own ids, untouched by the shift.
             if let Some(id) = self.sup.channel_id(i) {

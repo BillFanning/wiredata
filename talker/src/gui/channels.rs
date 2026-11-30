@@ -324,7 +324,7 @@ impl TalkerApp {
         // Removal confirms through the shared modal; a box click that
         // wasn't the ✕ selects the channel.
         if remove_clicked {
-            self.confirm_remove = Some(i);
+            self.confirm_remove = self.sup.channel_id(i);
         } else if box_resp.clicked() {
             self.deferred.select = Some(i);
         }

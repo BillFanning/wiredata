@@ -2569,6 +2569,19 @@ mod tests {
         poll_until(&mut sup, &mut samples, |s| !s.any_draining());
     }
 
+    /// TG-1: the window keys a pending removal by id. A new or loaded
+    /// profile replaces every slot, so an id from before it finds no slot
+    /// rather than whichever channel now holds its old position.
+    #[test]
+    fn ids_from_before_a_profile_reload_find_no_slot() {
+        let mut sup = TalkerSupervisor::new(ObserverPolicy::sampled());
+        sup.resize_slots(3);
+        let old = sup.channel_id(2).unwrap();
+        sup.resize_slots(0);
+        sup.resize_slots(3);
+        assert_eq!(sup.slot_index(old), None);
+    }
+
     #[test]
     fn channel_ids_are_stable_across_slot_removal() {
         // The whole point of ADR-020: positions shift, identity doesn't. A
