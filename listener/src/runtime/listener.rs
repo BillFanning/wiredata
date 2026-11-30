@@ -469,6 +469,10 @@ struct ManagedChannel {
     faulted: Arc<AtomicBool>,
     /// Recording faults and gaps over every run of this Channel (LC-2).
     recording_faults: RecordingFaultTally,
+    /// The name the current run started under. Its pipeline keeps it for its
+    /// recording files, their lock and its log lines until the next start,
+    /// so another Channel may not take it while this one runs (LL-3).
+    run_name: Option<String>,
     /// The last status the running pipeline answered, served (restamped) when a
     /// later request times out, so a briefly slow pipeline does not make the
     /// counters jump back to the retained figures. Cleared when a new run
@@ -761,6 +765,7 @@ impl Listener {
                 display_pause: None,
                 faulted: Arc::new(AtomicBool::new(false)),
                 recording_faults: RecordingFaultTally::default(),
+                run_name: None,
                 last_good: Mutex::new(LastGood::default()),
                 serial_control: None,
                 reconnect_state: None,
@@ -1196,6 +1201,7 @@ impl Listener {
         // on a spontaneous fault and `state()`/validation read it back.
         if let Some(channel) = self.channels.get_mut(&id) {
             channel.faulted = Arc::new(AtomicBool::new(false));
+            channel.run_name = Some(config.name.as_str().to_owned());
             channel.state = ChannelState::Starting;
             // `retained_diagnostics` is left in place: `spawn_data` reads it to seed the
             // new pipeline (§88). While Running, the live pipeline snapshot is served
@@ -1552,15 +1558,35 @@ impl Listener {
         Ok(())
     }
 
-    /// Rename a Channel in place (§6). The name is a user-facing label only and the
-    /// pipeline does not key off it, so this takes effect immediately — no restart,
-    /// no interface churn — unlike the full reconfigure path. A queued pending config
-    /// is renamed too, so applying it later does not revert the name.
+    /// Rename a Channel in place (§6), with no restart and no interface churn. A
+    /// queued pending config is renamed too, so applying it later does not revert
+    /// the name.
+    ///
+    /// A running Channel keeps the name it started under for its recording files,
+    /// their lock and its log lines until its next start (LL-3). So a rename is
+    /// refused when another Channel has the name, in its settings or as the name
+    /// its run started under: taking a running Channel's old name would make the
+    /// new owner's recording collide with the files and lock that run still holds.
     pub fn rename(
         &mut self,
         id: ChannelId,
         name: crate::core::ChannelName,
     ) -> Result<(), OrchestratorError> {
+        let wanted = crate::config::name_key(name.as_str());
+        let taken = self.channels.iter().any(|(other, channel)| {
+            *other != id
+                && (crate::config::name_key(channel.config.name.as_str()) == wanted
+                    || channel
+                        .run_name
+                        .as_deref()
+                        .filter(|_| channel.handle.is_some())
+                        .is_some_and(|run| crate::config::name_key(run) == wanted))
+        });
+        if taken {
+            return Err(OrchestratorError::Invalid(vec![
+                crate::config::ChannelConfigError::DuplicateChannelName,
+            ]));
+        }
         self.publish_checked(id, |config| config.name = name.clone())?;
         let channel = self
             .channels
@@ -3120,6 +3146,39 @@ mod tests {
         assert_eq!(listener.config(id).unwrap().name.as_str(), "Bridge feed");
         assert_eq!(listener.state(id), Some(ChannelState::Running));
 
+        listener.shutdown().await;
+    }
+
+    /// LL-3: a running Channel records and logs under the name it started
+    /// with, so another Channel cannot take that name until it stops; the
+    /// rename was accepted, and the new owner's recording then hit the lock
+    /// the run still held.
+    #[tokio::test]
+    async fn a_running_channels_start_name_is_not_free_until_it_stops() {
+        let name = |text: &str| crate::core::ChannelName::new(text);
+        let mut listener = Listener::with_default_capacities();
+        let _ = listener.take_events();
+        let mut gps = udp_channel();
+        gps.name = name("GPS");
+        let gps = listener.add_channel(checked(gps));
+        let mut other = udp_channel();
+        other.name = name("Other");
+        let other = listener.add_channel(checked(other));
+        listener.start(gps).await.unwrap();
+
+        listener.rename(gps, name("Bridge")).unwrap();
+        assert!(matches!(
+            listener.rename(other, name("gps")),
+            Err(OrchestratorError::Invalid(_))
+        ));
+        assert_eq!(listener.config(other).unwrap().name.as_str(), "Other");
+        assert!(
+            listener.rename(other, name("Bridge")).is_err(),
+            "a name another Channel has is refused"
+        );
+
+        listener.stop(gps).await.unwrap();
+        listener.rename(other, name("GPS")).unwrap();
         listener.shutdown().await;
     }
 

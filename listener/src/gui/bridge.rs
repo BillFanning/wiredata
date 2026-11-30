@@ -1379,11 +1379,26 @@ impl Driver {
                 }
             }
             UiCommand::RemoveChannel(id) => self.queue(id, [Step::StopIfLive, Step::Remove]),
-            UiCommand::Rename(id, name) => {
-                if self.listener.rename(id, name.clone()).is_ok() {
+            UiCommand::Rename(id, name) => match self.listener.rename(id, name.clone()) {
+                Ok(()) => {
                     self.push(UiUpdate::ChannelRenamed(id, name.as_str().to_string()));
                 }
-            }
+                // The window applied the name already; put the kept one back
+                // and say why (LL-3).
+                Err(error) => {
+                    if let Some(kept) = self.listener.config(id).map(|c| c.name.to_string()) {
+                        self.push(UiUpdate::ChannelRenamed(id, kept));
+                    }
+                    let _ = self.push(UiUpdate::ChannelError(
+                        id,
+                        format!(
+                            "the name \u{201C}{name}\u{201D} was not taken: {error}. A \
+                             running channel keeps the name it started under for its \
+                             recordings until it stops"
+                        ),
+                    ));
+                }
+            },
             UiCommand::PauseDisplay(id) => {
                 let _ = self.listener.pause_display(id);
             }
