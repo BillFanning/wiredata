@@ -3244,6 +3244,39 @@ open to land before it writes.
 leave duplicate Channels, and a Save writes what the window shows once its
 earlier requests have landed.
 
+## ADR-090 — Hex holds nothing back, and the view decodes as the recording does
+
+**Status:** Accepted 2026-11-30.
+
+**Context:** A review (core redesign, step 8) found the renderer's state shared
+across display modes where a mode needs its own. The renderer held back an
+incomplete UTF-8 tail before it looked at the mode, so Hex, which decodes
+nothing, showed a frame ending in a byte such as 0xE5 without it until the next
+read. And the profile's display encoding reached only the Display recording:
+the views always decoded UTF-8, so a profile set to Latin-1 showed one thing and
+recorded another. The colour scheme was stored under `foreground_color`.
+
+**Decision:**
+
+- Hex holds no bytes back; the text modes still hold back an incomplete
+  multi-byte tail (§119).
+- The view decodes with the profile's encoding, kept in its prefs and saved
+  back, so the screen and the `.disp` agree (§54, ADR-018).
+- The colour scheme's key is `color_scheme`; `foreground_color` still reads.
+
+**Boundary:** The window has no control for the encoding; a profile sets it. The
+`wrapping` and `background_color` keys still have no effect, and are left for a
+decision, since every saved profile carries `wrapping` and removing it would make
+the strict loader (ADR-048) refuse them all.
+
+**Alternatives considered:**
+
+- **Pin the `.disp` to UTF-8:** the profile's setting would then mean nothing
+  anywhere.
+
+**Consequences:** A profile with a non-UTF-8 encoding now shows its data the way
+its recording writes it.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_
