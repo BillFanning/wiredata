@@ -466,15 +466,8 @@ impl ListenerApp {
     /// event log cannot be written, or once any of its lines were lost. It is
     /// not dismissable, because the condition it reports is still true.
     fn show_event_log_banner(&mut self, ui: &mut egui::Ui) {
-        // Tending turns a failed log back on once a minute and writes the
-        // line that marks the gap; the banner shows the state either way.
-        let _ = self.event_log.tend(std::time::Instant::now());
+        // Tended in `logic`, which runs while the window is minimized too.
         let problem = self.event_log.problem();
-        if problem.is_some() {
-            // An idle window would otherwise not repaint, and so not retry.
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs(1));
-        }
         let lost = self.event_log.lost_entries();
         if problem.is_none() && lost == 0 {
             return;
@@ -497,17 +490,35 @@ impl ListenerApp {
     /// Resuming the registered profile on launch (ADR-045): the countdown with
     /// Cancel, why nothing started, or when it resumed. When the countdown
     /// runs out, the resume is sent from here.
-    fn show_resume_banner(&mut self, ui: &mut egui::Ui) {
-        if let Some(path) = self.state.resume_due(std::time::Instant::now()) {
+    /// What must happen with nobody watching: the resume countdown (ADR-045)
+    /// and turning a failed event log back on about once a minute (§118).
+    /// eframe skips `ui` while the window is minimized, and both ran there,
+    /// so a station started minimized after a reboot never resumed, and a
+    /// minimized run's event log stayed off (LG-2). `logic` runs either way.
+    fn tend_unattended(&mut self, ctx: &egui::Context) {
+        let now = std::time::Instant::now();
+        if let Some(path) = self.state.resume_due(now) {
             self.send(UiCommand::Resume(path));
         }
+        if matches!(self.state.resume(), ResumeState::Counting { .. }) {
+            // Keep the count moving without input.
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        // Tending turns a failed log back on once a minute and writes the
+        // line that marks the gap.
+        let _ = self.event_log.tend(now);
+        if self.event_log.problem().is_some() {
+            // An idle window would otherwise not wake, and so not retry.
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+    }
+
+    fn show_resume_banner(&mut self, ui: &mut egui::Ui) {
+        // The countdown itself runs in `logic`; this only draws it.
         let (message, button) = match self.state.resume() {
             ResumeState::Idle | ResumeState::Checking => return,
             ResumeState::Counting { name, until, .. } => {
                 let left = until.saturating_duration_since(std::time::Instant::now());
-                // Keep the count moving without input.
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(250));
                 (
                     format!(
                         "Resuming \u{201C}{name}\u{201D} in {} s",
@@ -807,6 +818,7 @@ impl eframe::App for ListenerApp {
             self.serial_ports = Some(ports);
         }
         self.show_popouts(ctx);
+        self.tend_unattended(ctx);
     }
 
     // This workspace's eframe surfaces a `Ui` directly (App::ui), like talker's GUI.
