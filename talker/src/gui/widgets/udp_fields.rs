@@ -23,6 +23,7 @@ pub(in crate::gui) fn show_udp_fields(
     addresses: Option<&[LocalAddress]>,
 ) -> InterfaceEdit {
     let before_mode = conn.udp_mode;
+    let before_text = udp_text(conn);
     let mut apply = false;
     let mut refresh_addresses = false;
 
@@ -52,11 +53,31 @@ pub(in crate::gui) fn show_udp_fields(
         }
     });
 
+    let mode_changed = conn.udp_mode != before_mode;
     InterfaceEdit {
-        changed: apply || (conn.udp_mode != before_mode),
+        changed: apply || mode_changed,
+        edited: mode_changed || udp_text(conn) != before_text,
         refresh_addresses,
         ..InterfaceEdit::default()
     }
+}
+
+/// Everything a UDP editor's boxes hold, to tell whether a frame changed any
+/// of it.
+fn udp_text(conn: &ConnDraft) -> [String; 9] {
+    [
+        conn.udp_unicast.addr.clone(),
+        conn.udp_unicast.port.clone(),
+        conn.udp_broadcast.addr.clone(),
+        conn.udp_broadcast.port.clone(),
+        conn.udp_multicast.addr.clone(),
+        conn.udp_multicast.port.clone(),
+        conn.local_port.clone(),
+        conn.udp_multicast_ttl.clone(),
+        conn.udp_multicast_interface
+            .map(|ip| ip.to_string())
+            .unwrap_or_default(),
+    ]
 }
 
 /// How the multicast interface choice names letting the system choose.
@@ -655,6 +676,41 @@ mod tests {
         in_pane(width, |ui| {
             show_udp_fields(ui, &mut conn, Some(&addresses));
         })
+    }
+
+    /// TG-2: text typed into a box and left without Enter marks the profile
+    /// unsaved, though only Enter commits it to a running channel.
+    #[test]
+    fn typing_without_enter_is_an_unsaved_edit() {
+        let ctx = egui::Context::default();
+        let mut conn = ConnDraft::new(ConnKind::Udp);
+        conn.udp_mode = UdpModeDraft::Unicast;
+        conn.udp_unicast.addr = "192.168.1.7".to_owned();
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut edit = None;
+            let _ = ctx.run_ui(input, |ui| {
+                edit = Some(show_udp_fields(ui, &mut conn, None));
+            });
+            edit.expect("the frame ran")
+        };
+        let quiet = frame(Vec::new());
+        assert!(!quiet.edited && !quiet.changed, "drawing is not an edit");
+        // Tab focuses the first box, the destination address.
+        let _ = frame(vec![egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let typed = frame(vec![egui::Event::Text("7".to_owned())]);
+        assert_eq!(conn.udp_unicast.addr, "192.168.1.77");
+        assert!(typed.edited, "the profile has an unsaved change");
+        assert!(!typed.changed, "nothing was committed");
     }
 
     /// A UDP channel's two lines wrap in the same pane, in every mode.

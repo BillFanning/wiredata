@@ -1085,6 +1085,9 @@ impl TalkerApp {
         if edit.changed {
             self.deferred.apply.push(i);
         }
+        if edit.edited {
+            self.dirty = true;
+        }
         if edit.refresh_ports {
             self.deferred.refresh_ports = true;
         }

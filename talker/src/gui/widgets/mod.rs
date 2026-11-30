@@ -22,6 +22,10 @@ use wiredata_ui::serial::LineClick;
 pub(in crate::gui) struct InterfaceEdit {
     /// A value was committed. A running channel takes it at once.
     pub changed: bool,
+    /// A box's text changed, committed or not, so the profile has unsaved
+    /// changes. Leaving a box without Enter kept the edit but did not mark
+    /// the profile unsaved, so Load and New discarded it unasked (TG-2).
+    pub edited: bool,
     /// The serial port list should be read again.
     pub refresh_ports: bool,
     /// This computer's network address list should be read again.
