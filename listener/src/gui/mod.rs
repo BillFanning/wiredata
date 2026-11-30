@@ -658,9 +658,10 @@ impl ListenerApp {
     /// silently "run", #3/#6). Shared by `try_start` and `start_all` so both honor the
     /// same draft-preference and validation rule.
     fn start_config(&mut self, id: ChannelId) -> Option<ChannelConfig> {
+        let stored = &self.state.channel(id)?.config;
         let config = match &self.edit_draft {
-            Some((eid, cfg)) if *eid == id => cfg.clone(),
-            _ => self.state.channel(id)?.config.clone(),
+            Some((eid, cfg)) if *eid == id => with_live_view(cfg.clone(), stored),
+            _ => stored.clone(),
         };
         if config_incomplete(&config) {
             self.complain_unconfigured(id);
@@ -864,5 +865,42 @@ impl eframe::App for ListenerApp {
             self.last_selected_sent = self.selected;
             self.send(UiCommand::Select(self.selected));
         }
+    }
+}
+
+/// `draft` with the view settings the channel has now. The view controls
+/// apply the display and the scroll buffer live, to the stored config and
+/// the runtime, and never touch the edit draft, which is seeded when the
+/// channel is selected. Starting from the draft as it was sent the
+/// template's Raw view and 64 KB back, so the runtime, the `.disp`
+/// renderer and the saved profile lost the user's choice while the screen
+/// still showed it (LG-1).
+fn with_live_view(mut draft: ChannelConfig, stored: &ChannelConfig) -> ChannelConfig {
+    draft.display.clone_from(&stored.display);
+    draft.retention.clone_from(&stored.retention);
+    draft
+}
+
+#[cfg(test)]
+mod start_config_tests {
+    use super::*;
+
+    /// LG-1: the view chosen after selecting a channel survives its Start.
+    #[test]
+    fn a_start_keeps_the_view_chosen_since_the_draft_was_made() {
+        let draft = crate::config::templates::udp_template();
+        let mut stored = draft.clone();
+        stored.display.view.mode = crate::display::DisplayMode::Hex;
+        stored.retention.byte_limit = Some(128 * 1024);
+        let mut edited = draft;
+        edited.name = crate::core::ids::ChannelName::new("edited in the draft");
+        let started = with_live_view(edited, &stored);
+        assert_eq!(started.display, stored.display);
+        assert_eq!(started.retention, stored.retention);
+        assert_eq!(
+            started.name.as_str(),
+            "edited in the draft",
+            "the draft's own edits stay"
+        );
     }
 }
