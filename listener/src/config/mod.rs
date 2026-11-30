@@ -166,41 +166,64 @@ impl Profile {
             .collect()
     }
 
-    /// Validate every channel without starting anything (§71). A channel's
-    /// validity is reported independently — one invalid channel does not
-    /// invalidate the others. Returns `(channel name, result)` per channel.
-    ///
-    /// Channel-name **uniqueness** (§6, ADR-014) is a workspace-level rule, so it is
-    /// applied here rather than in per-channel `validate_channel`: a name shared by two
-    /// or more channels marks *every* channel carrying that name as invalid (the user
-    /// must rename to disambiguate). Names compare case-insensitively, matching the
-    /// filename collision they guard against on case-insensitive filesystems.
+    /// Validate every channel without starting anything (§71): the result of
+    /// [`check_channels`](Self::check_channels) for each, by name.
     pub fn validate(&self) -> Vec<(String, Result<(), Vec<ChannelConfigError>>)> {
-        use std::collections::HashMap;
-        let mut counts: HashMap<String, usize> = HashMap::new();
-        for channel in &self.channels {
-            *counts
-                .entry(channel.name.as_str().to_ascii_lowercase())
-                .or_insert(0) += 1;
-        }
-        self.channels
-            .iter()
-            .map(|channel| {
-                let result = validate_channel(channel, &self.defaults);
-                let duplicated = counts
-                    .get(&channel.name.as_str().to_ascii_lowercase())
-                    .is_some_and(|&n| n > 1);
-                let result = if duplicated {
-                    let mut errors = result.err().unwrap_or_default();
-                    errors.push(ChannelConfigError::DuplicateChannelName);
-                    Err(errors)
-                } else {
-                    result
-                };
-                (channel.name.as_str().to_string(), result)
+        self.clone()
+            .check_channels()
+            .into_iter()
+            .map(|result| match result {
+                Ok(checked) => (checked.get().name.as_str().to_string(), Ok(())),
+                Err(skipped) => (skipped.name, Err(skipped.errors)),
             })
             .collect()
     }
+
+    /// Check every channel as it will run (§71), in order. Each is judged on
+    /// its own, so one invalid channel does not stop the others.
+    ///
+    /// Channel-name **uniqueness** (§6, ADR-014) is a rule across channels, so
+    /// it is applied here rather than in [`check_channel`]: a name shared by two
+    /// or more channels marks *every* channel carrying it, since the user must
+    /// rename to tell them apart. Names compare case-insensitively, matching
+    /// the filename collision they guard against.
+    pub fn check_channels(self) -> Vec<Result<CheckedChannel, SkippedChannel>> {
+        use std::collections::HashMap;
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for channel in &self.channels {
+            *counts.entry(name_key(channel.name.as_str())).or_insert(0) += 1;
+        }
+        let defaults = self.defaults;
+        self.channels
+            .into_iter()
+            .map(|channel| {
+                let name = channel.name.as_str().to_string();
+                let duplicated = counts.get(&name_key(&name)).is_some_and(|&n| n > 1);
+                match check_channel(channel, &defaults) {
+                    Ok(checked) if !duplicated => Ok(checked),
+                    result => {
+                        let mut errors = result.err().unwrap_or_default();
+                        if duplicated {
+                            errors.push(ChannelConfigError::DuplicateChannelName);
+                        }
+                        Err(SkippedChannel { name, errors })
+                    }
+                }
+            })
+            .collect()
+    }
+}
+
+/// A channel of a profile that could not be checked, and why (§71).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkippedChannel {
+    pub name: String,
+    pub errors: Vec<ChannelConfigError>,
+}
+
+/// The form in which two channel names count as the same (§6, ADR-014).
+pub fn name_key(name: &str) -> String {
+    name.to_ascii_lowercase()
 }
 
 /// A channel with each profile default written in where the channel leaves
@@ -219,9 +242,6 @@ fn effective_channel(mut channel: ChannelConfig, defaults: &DefaultConfig) -> Ch
     channel
 }
 
-/// Validate one channel's configuration (§71). Resource existence (e.g. whether
-/// a COM port is present) is deferred to Start; this checks only structural
-/// validity.
 /// Whether a Channel's name must be filesystem-safe (§59, §71). When a
 /// recording rotates, the name becomes part of its generated filenames;
 /// non-rotating recordings use a fixed destination path and do not constrain
@@ -233,13 +253,51 @@ pub fn name_must_be_filesystem_safe(channel: &ChannelConfig) -> bool {
         || channel.display_recording.file_rotation != FileRotationPolicy::None
 }
 
+/// Whether one channel passes [`check_channel`] (§71), without keeping the
+/// checked copy.
 pub fn validate_channel(
     channel: &ChannelConfig,
     defaults: &DefaultConfig,
 ) -> Result<(), Vec<ChannelConfigError>> {
+    check_channel(channel.clone(), defaults).map(|_| ())
+}
+
+/// A channel that passed every per-channel check of §71, with the profile
+/// defaults written in. Only [`check_channel`] makes one, so the runtime, whose
+/// entry points take this type, never holds a channel that skipped the check.
+/// Rules across channels, such as unique names, are the owner's to apply.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckedChannel(ChannelConfig);
+
+impl CheckedChannel {
+    pub fn get(&self) -> &ChannelConfig {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> ChannelConfig {
+        self.0
+    }
+}
+
+/// Check one channel as it will run (§71): `defaults` written in, then every
+/// structural rule and limit. Resource existence (whether a COM port is
+/// present) is left to Start. Every problem is returned, not just the first.
+pub fn check_channel(
+    channel: ChannelConfig,
+    defaults: &DefaultConfig,
+) -> Result<CheckedChannel, Vec<ChannelConfigError>> {
+    let channel = effective_channel(channel, defaults);
+    let errors = channel_errors(&channel);
+    if errors.is_empty() {
+        Ok(CheckedChannel(channel))
+    } else {
+        Err(errors)
+    }
+}
+
+/// Every per-channel problem of `channel`, which already has its defaults.
+fn channel_errors(channel: &ChannelConfig) -> Vec<ChannelConfigError> {
     let mut errors = Vec::new();
-    // Judge the channel as it will run.
-    let channel = &effective_channel(channel.clone(), defaults);
 
     // The Channel Kind must match its interface.
     let kind_matches = matches!(
@@ -319,12 +377,7 @@ pub fn validate_channel(
             channel.display_recording.size_cap,
         ));
     errors.extend(limits.map(ChannelConfigError::Limit));
-
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors)
-    }
+    errors
 }
 
 /// Write `text` to a new temp file beside `path` and return its path.

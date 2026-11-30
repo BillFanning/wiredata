@@ -10,6 +10,12 @@ use listener::core::{ChannelId, ChannelState, RuntimeEvent};
 use listener::runtime::{ChannelSnapshot, Listener};
 use tokio::sync::mpsc::Receiver;
 
+/// A test config that passes the channel check, as the runtime requires.
+fn checked(config: listener::config::ChannelConfig) -> listener::config::CheckedChannel {
+    listener::config::check_channel(config, &listener::config::DefaultConfig::default())
+        .expect("test config passes the check")
+}
+
 /// Reserve a loopback port for a channel to bind, without the classic
 /// bind-drop-rebind race.
 ///
@@ -118,7 +124,7 @@ async fn udp_channel_receives_datagrams_and_stops_cleanly() {
     }
 
     let mut listener = Listener::with_default_capacities();
-    let id = listener.add_channel(config);
+    let id = listener.add_channel(checked(config));
     listener.start(id).await.unwrap();
     assert_eq!(listener.state(id), Some(ChannelState::Running));
 
@@ -147,7 +153,7 @@ async fn talker_live_nmea_advances_over_udp_into_listener() {
     }
 
     let mut listener = Listener::with_default_capacities();
-    let id = listener.add_channel(config);
+    let id = listener.add_channel(checked(config));
     listener.start(id).await.unwrap();
 
     let message = MessageConfig::new(
@@ -273,7 +279,7 @@ async fn talker_input_gets_zda_in_live_mark_and_disp_but_never_raw() {
     };
 
     let mut listener = Listener::with_default_capacities();
-    let id = listener.add_channel(config);
+    let id = listener.add_channel(checked(config));
     listener.start(id).await.unwrap();
 
     let message = MessageConfig::new(
@@ -344,7 +350,7 @@ async fn udp_channel_match_rule_fires_an_action_and_is_observable() {
 
     let mut listener = Listener::with_default_capacities();
     let mut events = listener.take_events().unwrap();
-    let id = listener.add_channel(config);
+    let id = listener.add_channel(checked(config));
     listener.start(id).await.unwrap();
 
     let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -390,7 +396,7 @@ async fn snapshot_exposes_the_verbatim_stream_of_a_running_channel() {
     }
 
     let mut listener = Listener::with_default_capacities();
-    let id = listener.add_channel(config);
+    let id = listener.add_channel(checked(config));
     listener.start(id).await.unwrap();
 
     let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -465,7 +471,7 @@ async fn rotation_writes_a_named_period_file_through_the_orchestrator() {
     };
 
     let mut listener = Listener::with_default_capacities();
-    let id = listener.add_channel(config);
+    let id = listener.add_channel(checked(config));
     listener.start(id).await.unwrap();
 
     let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -527,7 +533,7 @@ async fn set_recording_toggles_raw_recording_live_through_the_orchestrator() {
     };
 
     let mut listener = Listener::with_default_capacities();
-    let id = listener.add_channel(config);
+    let id = listener.add_channel(checked(config));
     listener.start(id).await.unwrap();
 
     let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -605,7 +611,7 @@ async fn set_display_recording_toggles_display_recording_live_through_the_orches
     };
 
     let mut listener = Listener::with_default_capacities();
-    let id = listener.add_channel(config);
+    let id = listener.add_channel(checked(config));
     listener.start(id).await.unwrap();
 
     let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -706,7 +712,7 @@ async fn raw_and_display_recording_run_to_independent_destinations() {
     };
 
     let mut listener = Listener::with_default_capacities();
-    let id = listener.add_channel(config);
+    let id = listener.add_channel(checked(config));
     listener.start(id).await.unwrap();
 
     let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -737,7 +743,7 @@ async fn snapshot_surfaces_channel_liveness() {
         udp.port = port;
     }
     let mut listener = Listener::with_default_capacities();
-    let id = listener.add_channel(config);
+    let id = listener.add_channel(checked(config));
     listener.start(id).await.unwrap();
 
     let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -766,7 +772,7 @@ async fn pausing_the_display_freezes_only_the_stream_display() {
     }
 
     let mut listener = Listener::with_default_capacities();
-    let id = listener.add_channel(config);
+    let id = listener.add_channel(checked(config));
     listener.start(id).await.unwrap();
 
     // Pausing the view freezes the shared scrollback (§50).

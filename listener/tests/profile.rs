@@ -8,6 +8,12 @@ use listener::config::{templates, HexGrouping, Profile, RetentionConfig};
 use listener::core::ChannelState;
 use listener::runtime::Listener;
 
+/// A test config that passes the channel check, as the runtime requires.
+fn checked(config: listener::config::ChannelConfig) -> listener::config::CheckedChannel {
+    listener::config::check_channel(config, &listener::config::DefaultConfig::default())
+        .expect("test config passes the check")
+}
+
 /// A unique temp path per call. Tests in one binary run concurrently, so the
 /// path must not collide — a wall-clock stamp is unsafe (Windows clock resolution
 /// is coarse enough for two parallel tests to share a nanosecond). A monotonic
@@ -46,7 +52,7 @@ fn loading_a_profile_does_not_start_channels() {
 
     let mut listener = Listener::with_default_capacities();
     for config in loaded.channels {
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked(config));
         assert_eq!(listener.state(id), Some(ChannelState::Stopped));
     }
 

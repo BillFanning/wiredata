@@ -16,6 +16,12 @@ use listener::config::{InterfaceConfig, RawRecordingConfig};
 use listener::record::{FileRotationPolicy, OverwritePolicy};
 use listener::runtime::Listener;
 
+/// A test config that passes the channel check, as the runtime requires.
+fn checked(config: listener::config::ChannelConfig) -> listener::config::CheckedChannel {
+    listener::config::check_channel(config, &listener::config::DefaultConfig::default())
+        .expect("test config passes the check")
+}
+
 fn soak_secs() -> u64 {
     std::env::var("WIREDATA_SOAK_SECS")
         .ok()
@@ -58,7 +64,7 @@ async fn sustained_recording_records_every_byte() {
     };
 
     let mut listener = Listener::with_default_capacities();
-    let id = listener.add_channel(config);
+    let id = listener.add_channel(checked(config));
     listener.start(id).await.unwrap();
 
     // Sender: 64-byte datagrams on a 1 ms tick for the soak window.

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 
 use crate::config::schema::InterfaceConfig;
-use crate::config::ChannelConfig;
+use crate::config::{check_channel, ChannelConfig, CheckedChannel, DefaultConfig};
 use crate::core::{lock_recover, ChannelId, ChannelState, RuntimeEvent};
 use crate::display::DisplayView;
 use crate::transport::serial::{OpenSerialTransport, SerialTransport};
@@ -683,6 +683,10 @@ pub enum OrchestratorError {
     /// A setting outside its limit (ADR-048): the Channel is not built.
     #[error(transparent)]
     Limit(#[from] crate::config::LimitError),
+    /// A change that would leave the Channel's config failing its check
+    /// (§71); nothing was changed.
+    #[error("{}", crate::config::describe_channel_errors(.0))]
+    Invalid(Vec<crate::config::ChannelConfigError>),
 }
 
 /// The runtime orchestrator (§97.1). Owns channels; drives their lifecycle.
@@ -738,12 +742,12 @@ impl Listener {
     /// Register a configured Channel (Stopped). The runtime mints its
     /// `ChannelId` (§97.1); the persisted `StableConfigId` in the config is a
     /// separate identity.
-    pub fn add_channel(&mut self, config: ChannelConfig) -> ChannelId {
+    pub fn add_channel(&mut self, config: CheckedChannel) -> ChannelId {
         let id = ChannelId::new();
         self.channels.insert(
             id,
             ManagedChannel {
-                config,
+                config: config.into_inner(),
                 pending: None,
                 state: ChannelState::Stopped,
                 handle: None,
@@ -799,11 +803,32 @@ impl Listener {
         id: ChannelId,
         display: crate::config::DisplayConfig,
         retention: crate::config::RetentionConfig,
-    ) {
-        if let Some(channel) = self.channels.get_mut(&id) {
-            channel.config.display = display;
-            channel.config.retention = retention;
-        }
+    ) -> Result<(), OrchestratorError> {
+        self.publish_checked(id, |config| {
+            config.display = display;
+            config.retention = retention;
+        })
+    }
+
+    /// Change a copy of a Channel's stored config with `edit`, check the whole
+    /// result (§71), and store it only if it passes, so two valid edits can
+    /// never combine into an invalid channel. Unknown id is an error.
+    fn publish_checked(
+        &mut self,
+        id: ChannelId,
+        edit: impl FnOnce(&mut ChannelConfig),
+    ) -> Result<(), OrchestratorError> {
+        let channel = self
+            .channels
+            .get_mut(&id)
+            .ok_or(OrchestratorError::UnknownChannel(id))?;
+        let mut candidate = channel.config.clone();
+        edit(&mut candidate);
+        // The stored config already carries its defaults, so none apply here.
+        let checked = check_channel(candidate, &DefaultConfig::default())
+            .map_err(OrchestratorError::Invalid)?;
+        channel.config = checked.into_inner();
+        Ok(())
     }
 
     /// Update a Channel's stored **Raw recording** config in place, without a restart
@@ -815,10 +840,8 @@ impl Listener {
         &mut self,
         id: ChannelId,
         raw: crate::config::RawRecordingConfig,
-    ) {
-        if let Some(channel) = self.channels.get_mut(&id) {
-            channel.config.raw_recording = raw;
-        }
+    ) -> Result<(), OrchestratorError> {
+        self.publish_checked(id, |config| config.raw_recording = raw)
     }
 
     /// Update a Channel's stored **Display recording** config in place, without a
@@ -830,10 +853,8 @@ impl Listener {
         &mut self,
         id: ChannelId,
         display: crate::config::DisplayRecordingConfig,
-    ) {
-        if let Some(channel) = self.channels.get_mut(&id) {
-            channel.config.display_recording = display;
-        }
+    ) -> Result<(), OrchestratorError> {
+        self.publish_checked(id, |config| config.display_recording = display)
     }
 
     /// Request an on-demand snapshot of a Channel's *small* observable state (§137,
@@ -1163,8 +1184,8 @@ impl Listener {
             // instead (the handle exists), so this stale copy is never shown; the next
             // stop replaces it with the new run's log.
         }
-        let prepared = Self::check_limits(&config)
-            .and_then(|()| self.channel_caps(&config))
+        let prepared = self
+            .channel_caps(&config)
             .and_then(|caps| Ok((caps, Self::build_interface(id, &config.interface)?)));
         Ok(StartTicket {
             id,
@@ -1403,13 +1424,13 @@ impl Listener {
     pub fn set_pending_config(
         &mut self,
         id: ChannelId,
-        config: ChannelConfig,
+        config: CheckedChannel,
     ) -> Result<(), OrchestratorError> {
         let channel = self
             .channels
             .get_mut(&id)
             .ok_or(OrchestratorError::UnknownChannel(id))?;
-        channel.pending = Some(config);
+        channel.pending = Some(config.into_inner());
         Ok(())
     }
 
@@ -1474,7 +1495,7 @@ impl Listener {
     pub async fn commit_and_start(
         &mut self,
         id: ChannelId,
-        config: Option<ChannelConfig>,
+        config: Option<CheckedChannel>,
         start: bool,
     ) -> Result<(), OrchestratorError> {
         if !self.channels.contains_key(&id) {
@@ -1502,14 +1523,14 @@ impl Listener {
     pub fn commit_config(
         &mut self,
         id: ChannelId,
-        config: ChannelConfig,
+        config: CheckedChannel,
     ) -> Result<(), OrchestratorError> {
         let channel = self
             .channels
             .get_mut(&id)
             .ok_or(OrchestratorError::UnknownChannel(id))?;
         channel.pending = None;
-        channel.config = config;
+        channel.config = config.into_inner();
         Ok(())
     }
 
@@ -1522,11 +1543,11 @@ impl Listener {
         id: ChannelId,
         name: crate::core::ChannelName,
     ) -> Result<(), OrchestratorError> {
+        self.publish_checked(id, |config| config.name = name.clone())?;
         let channel = self
             .channels
             .get_mut(&id)
             .ok_or(OrchestratorError::UnknownChannel(id))?;
-        channel.config.name = name.clone();
         if let Some(pending) = &mut channel.pending {
             pending.name = name;
         }
@@ -1791,16 +1812,6 @@ impl Listener {
     /// Refuse to build a Channel whose settings break a limit the runtime
     /// cannot otherwise hold to (ADR-048, §71): match rules. Capacities are
     /// checked as they are made.
-    fn check_limits(config: &ChannelConfig) -> Result<(), OrchestratorError> {
-        let first = crate::config::limits::match_rule_errors(&config.match_rules)
-            .into_iter()
-            .next();
-        match first {
-            Some(error) => Err(error.into()),
-            None => Ok(()),
-        }
-    }
-
     /// Build a Channel's interface for a start (§8.2), without opening it.
     fn build_interface(
         id: ChannelId,
@@ -2105,6 +2116,11 @@ async fn drain_handle(handle: Option<MonitoredChannel>) -> Drained {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A test config that passes the channel check, as the runtime requires.
+    fn checked(config: ChannelConfig) -> CheckedChannel {
+        check_channel(config, &DefaultConfig::default()).expect("test config passes the check")
+    }
     use crate::config::{schema::InterfaceConfig, templates};
     use crate::record::FileRotationPolicy;
     use crate::runtime::CapacityRequest;
@@ -2160,7 +2176,7 @@ mod tests {
             }
         }
 
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         let faulted = listener.channels[&id].faulted.clone();
         let (notice_tx, notice_rx) = mpsc::channel(TRANSPORT_NOTICES);
         let handle = spawn_monitored_channel(
@@ -2216,7 +2232,7 @@ mod tests {
 
         let mut listener = Listener::with_default_capacities();
         let _ = listener.take_events();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         let faulted = listener.channels[&id].faulted.clone();
         let (notice_tx, notice_rx) = mpsc::channel(TRANSPORT_NOTICES);
         let handle = spawn_monitored_channel(
@@ -2381,7 +2397,7 @@ mod tests {
 
         let mut listener = Listener::with_default_capacities();
         let _ = listener.take_events();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         let faulted = listener.channels[&id].faulted.clone();
         let (cue, cue_rx) = tokio::sync::oneshot::channel();
         let (notice_tx, notice_rx) = mpsc::channel(TRANSPORT_NOTICES);
@@ -2485,7 +2501,7 @@ mod tests {
     async fn a_line_command_for_a_serial_reader_with_a_full_inbox_gives_up_within_the_limit() {
         let mut listener = Listener::with_default_capacities();
         let _ = listener.take_events();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         // An inbox of one that nothing reads, already holding a command.
         let (commands, _unread) = mpsc::channel(1);
         commands
@@ -2513,7 +2529,7 @@ mod tests {
         // live; it must read the port as not open instead.
         let mut listener = Listener::with_default_capacities();
         let _events = listener.take_events();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         listener.start(id).await.unwrap();
         let (commands, _unread) = mpsc::channel(1);
         listener.channels.get_mut(&id).unwrap().serial_control = Some(SerialControl {
@@ -2611,7 +2627,7 @@ mod tests {
         let mut listener = Listener::with_default_capacities();
         let mut config = udp_channel();
         config.name = crate::core::ChannelName::new("GPS");
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked(config));
         assert_eq!(listener.note_finalization_incomplete(id), "GPS");
         let retained = &listener.channels[&id].retained_diagnostics;
         assert!(
@@ -2703,19 +2719,33 @@ mod tests {
     /// ADR-048: the runtime refuses what validation refuses, so a Channel
     /// built without a profile cannot run past a limit either.
     #[tokio::test]
-    async fn a_channel_past_a_limit_is_not_started() {
-        let mut listener = Listener::with_default_capacities();
+    async fn a_channel_past_a_limit_never_reaches_the_runtime() {
         let mut config = udp_channel();
         config.retention.byte_limit = Some(crate::config::limits::MAX_SCROLLBACK_BYTES + 1);
-        let id = listener.add_channel(config);
-        let err = listener.start(id).await.unwrap_err();
+        let errors = check_channel(config, &DefaultConfig::default()).unwrap_err();
         assert!(
-            matches!(
-                err,
-                OrchestratorError::Limit(crate::config::LimitError::Scrollback { .. })
-            ),
-            "{err}"
+            errors.iter().any(|e| matches!(
+                e,
+                crate::config::ChannelConfigError::Limit(
+                    crate::config::LimitError::Scrollback { .. }
+                )
+            )),
+            "{errors:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_live_edit_that_fails_the_check_changes_nothing() {
+        let mut listener = Listener::with_default_capacities();
+        let id = listener.add_channel(checked(udp_channel()));
+        let before = listener.config(id).unwrap().clone();
+        let mut retention = before.retention.clone();
+        retention.byte_limit = Some(crate::config::limits::MAX_SCROLLBACK_BYTES + 1);
+        let err = listener
+            .set_view_config(id, before.display.clone(), retention)
+            .unwrap_err();
+        assert!(matches!(err, OrchestratorError::Invalid(_)), "{err}");
+        assert_eq!(listener.config(id), Some(&before));
     }
 
     #[test]
@@ -2754,7 +2784,7 @@ mod tests {
     #[tokio::test]
     async fn remove_channel_drops_it_from_the_registry() {
         let mut listener = Listener::with_default_capacities();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         assert_eq!(listener.state(id), Some(ChannelState::Stopped));
 
         listener.remove_channel(id).await.unwrap();
@@ -2770,7 +2800,7 @@ mod tests {
         // snapshot carries the prior run's "Channel stopped" alongside a fresh
         // "Channel started".
         let mut listener = Listener::with_default_capacities();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
 
         listener.start(id).await.unwrap();
         listener.stop(id).await.unwrap();
@@ -2812,7 +2842,7 @@ mod tests {
         };
 
         let mut listener = Listener::with_default_capacities();
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked(config));
         listener.start(id).await.unwrap();
         assert_eq!(
             listener.state(id),
@@ -2846,7 +2876,7 @@ mod tests {
         if let InterfaceConfig::Udp(udp) = &mut config.interface {
             udp.bind_address = "not-an-ip-address".to_string();
         }
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked(config));
 
         assert!(listener.start(id).await.is_err());
         assert_eq!(listener.state(id), Some(ChannelState::Faulted));
@@ -2869,7 +2899,7 @@ mod tests {
     #[tokio::test]
     async fn remove_running_channel_stops_then_drops_it() {
         let mut listener = Listener::with_default_capacities();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         listener.start(id).await.unwrap();
         assert_eq!(listener.state(id), Some(ChannelState::Running));
 
@@ -2881,7 +2911,7 @@ mod tests {
     async fn start_then_stop_drives_state_and_emits_events() {
         let mut listener = Listener::with_default_capacities();
         let mut events = listener.take_events().unwrap();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         assert_eq!(listener.state(id), Some(ChannelState::Stopped));
 
         listener.start(id).await.unwrap();
@@ -2903,7 +2933,7 @@ mod tests {
     async fn illegal_transitions_are_rejected() {
         let mut listener = Listener::with_default_capacities();
         let _ = listener.take_events();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
 
         // Stop from Stopped is illegal.
         assert!(matches!(
@@ -2928,7 +2958,7 @@ mod tests {
         if let InterfaceConfig::Udp(udp) = &mut config.interface {
             udp.bind_address = "not-an-ip-address".to_string();
         }
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked(config));
 
         assert!(listener.start(id).await.is_err());
         assert_eq!(listener.state(id), Some(ChannelState::Faulted));
@@ -2958,7 +2988,7 @@ mod tests {
         if let InterfaceConfig::Udp(udp) = &mut bad.interface {
             udp.bind_address = "not-an-ip-address".to_string();
         }
-        let id = listener.add_channel(bad);
+        let id = listener.add_channel(checked(bad));
         assert!(listener.start(id).await.is_err());
         assert_eq!(listener.state(id), Some(ChannelState::Faulted));
 
@@ -2966,7 +2996,7 @@ mod tests {
         assert!(listener.start(id).await.is_err());
         // ...but commit_and_start with a good config recovers and comes up Running.
         listener
-            .commit_and_start(id, Some(udp_channel()), true)
+            .commit_and_start(id, Some(checked(udp_channel())), true)
             .await
             .unwrap();
         assert_eq!(listener.state(id), Some(ChannelState::Running));
@@ -2976,13 +3006,13 @@ mod tests {
     async fn commit_and_start_restarts_a_running_channel_onto_the_new_config() {
         let mut listener = Listener::with_default_capacities();
         let _ = listener.take_events();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         listener.start(id).await.unwrap();
         assert_eq!(listener.state(id), Some(ChannelState::Running));
 
         // Commit a fresh (still-valid) config and restart in one call.
         listener
-            .commit_and_start(id, Some(udp_channel()), true)
+            .commit_and_start(id, Some(checked(udp_channel())), true)
             .await
             .unwrap();
         assert_eq!(listener.state(id), Some(ChannelState::Running));
@@ -2992,7 +3022,7 @@ mod tests {
     async fn stop_if_live_is_a_noop_on_a_stopped_channel() {
         let mut listener = Listener::with_default_capacities();
         let _ = listener.take_events();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
 
         // Stopped → no stop happened, and no IllegalTransition error to swallow.
         assert!(!listener.stop_if_live(id).await.unwrap());
@@ -3010,7 +3040,7 @@ mod tests {
         // ends Stopped with a ChannelStopped emitted (see the cancel-vs-drain split).
         let mut listener = Listener::with_default_capacities();
         let mut events = listener.take_events().unwrap();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         listener.start(id).await.unwrap();
         assert_eq!(
             events.recv().await.unwrap(),
@@ -3029,13 +3059,13 @@ mod tests {
     async fn apply_pending_restarts_with_the_new_config() {
         let mut listener = Listener::with_default_capacities();
         let _ = listener.take_events();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         listener.start(id).await.unwrap();
 
         // Accept a renamed config; the running channel is unaffected until applied.
         let mut updated = udp_channel();
         updated.name = crate::core::ChannelName::new("renamed");
-        listener.set_pending_config(id, updated).unwrap();
+        listener.set_pending_config(id, checked(updated)).unwrap();
         assert!(listener.has_pending(id));
         assert_eq!(listener.config(id).unwrap().name.as_str(), "UDP_Channel");
 
@@ -3053,7 +3083,7 @@ mod tests {
     async fn rename_takes_effect_immediately_without_restarting() {
         let mut listener = Listener::with_default_capacities();
         let _ = listener.take_events();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         listener.start(id).await.unwrap();
 
         listener
@@ -3070,14 +3100,14 @@ mod tests {
     fn rename_also_updates_a_queued_pending_config() {
         let mut listener = Listener::with_default_capacities();
         let _ = listener.take_events();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
 
         // A pending edit is queued (e.g. a port change the user has not applied).
         let mut pending = udp_channel();
         if let InterfaceConfig::Udp(udp) = &mut pending.interface {
             udp.port = 9100;
         }
-        listener.set_pending_config(id, pending).unwrap();
+        listener.set_pending_config(id, checked(pending)).unwrap();
 
         // Renaming updates the live config and the pending one, so applying the
         // pending edit later does not revert the new name.
@@ -3092,7 +3122,7 @@ mod tests {
     async fn the_display_can_be_paused_only_while_running() {
         let mut listener = Listener::with_default_capacities();
         let _ = listener.take_events();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         // Stopped: there is no display to pause.
         assert!(matches!(
             listener.pause_display(id),
@@ -3130,7 +3160,7 @@ mod tests {
         // monitor leaves) and assert the orchestrator reconciles without a command.
         let mut listener = Listener::with_default_capacities();
         let _ = listener.take_events();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         listener.start(id).await.unwrap();
         assert_eq!(listener.state(id), Some(ChannelState::Running));
 
@@ -3164,7 +3194,7 @@ mod tests {
         };
         let mut config = udp_channel();
         config.reconnect = ReconnectPolicy { enabled: true };
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked(config));
         listener.start(id).await.unwrap();
 
         // Simulate a spontaneous fault (trip the flag, ADR-006).
@@ -3243,7 +3273,7 @@ mod tests {
         let _events = listener.take_events();
         let mut config = udp_channel();
         config.reconnect = reconnect_on();
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked(config));
         listener.start(id).await.unwrap();
         let t0 = Instant::now();
         let at = |secs| t0 + Duration::from_secs(secs);
@@ -3278,7 +3308,7 @@ mod tests {
         let _events = listener.take_events();
         let mut config = udp_channel();
         config.reconnect = reconnect_on();
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked(config));
         listener.start(id).await.unwrap();
         let t0 = Instant::now();
         let at = |secs| t0 + Duration::from_secs(secs);
@@ -3319,7 +3349,7 @@ mod tests {
         let _events = listener.take_events();
         let mut config = udp_channel();
         config.reconnect = reconnect_on();
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked(config));
         listener.start(id).await.unwrap();
         let t0 = Instant::now();
         let at = |secs| t0 + Duration::from_secs(secs);
@@ -3347,7 +3377,7 @@ mod tests {
         let _events = listener.take_events();
         let mut config = udp_channel();
         config.reconnect = reconnect_on();
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked(config));
         listener.start(id).await.unwrap();
         let t0 = Instant::now();
         let at = |secs| t0 + Duration::from_secs(secs);
@@ -3381,7 +3411,7 @@ mod tests {
         let _events = listener.take_events();
         let mut config = udp_channel();
         config.reconnect = reconnect_on();
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked(config));
         listener.start(id).await.unwrap();
         let t0 = Instant::now();
         let at = |secs| t0 + Duration::from_secs(secs);
@@ -3416,7 +3446,7 @@ mod tests {
             max: Duration::from_secs(60),
         };
         config.reconnect = ReconnectPolicy { enabled: true };
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked(config));
         assert!(listener.start(id).await.is_err());
         listener.reconnect_tick().await; // arms the first retry
         match listener.channel_stats(id).await.unwrap().reconnect {
@@ -3446,7 +3476,7 @@ mod tests {
         use crate::diagnostics::Diagnostic;
         let mut listener = Listener::with_default_capacities();
         let _events = listener.take_events();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         let t0 = Instant::now();
         let at = |secs| t0 + Duration::from_secs(secs);
         let busy = Diagnostic::error("GPS: the port is in use");
@@ -3504,7 +3534,7 @@ mod tests {
             udp.bind_address = "not-an-ip-address".to_string(); // start always fails
         }
         config.reconnect = reconnect_on();
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked(config));
         assert!(listener.start(id).await.is_err());
         let t0 = Instant::now();
         let at = |secs| t0 + Duration::from_secs(secs);
@@ -3532,7 +3562,7 @@ mod tests {
         let _events = listener.take_events();
         let mut config = udp_channel();
         config.reconnect = reconnect_on();
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked(config));
         listener.start(id).await.unwrap();
         let t0 = Instant::now();
         let at = |secs| t0 + Duration::from_secs(secs);
@@ -3584,7 +3614,7 @@ mod tests {
             max: Duration::from_millis(5),
         };
         config.reconnect = ReconnectPolicy { enabled: true };
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked(config));
         assert!(listener.start(id).await.is_err(), "the port is taken");
         assert_eq!(listener.state(id), Some(ChannelState::Faulted));
         for _ in 0..3 {
@@ -3618,7 +3648,7 @@ mod tests {
         if let InterfaceConfig::Udp(udp) = &mut config.interface {
             udp.bind_address = "not-an-ip-address".to_string(); // start always fails
         }
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked(config));
         // Stop then Start, as `reconnect_tick` does.
         for _ in 0..1000 {
             let _ = listener.stop(id).await;
@@ -3645,7 +3675,7 @@ mod tests {
         // Different faults in a row each get an entry, but the severity's limit
         // still bounds them, oldest evicted first (§88, §89).
         let mut listener = Listener::with_default_capacities();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         let channel = listener.channels.get_mut(&id).unwrap();
         for n in 0..10 {
             channel.retain_diagnostic(
@@ -3667,7 +3697,7 @@ mod tests {
         // Channels; a UDP channel reports it has no serial control.
         let mut listener = Listener::with_default_capacities();
         let _ = listener.take_events();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         listener.start(id).await.unwrap();
 
         assert!(matches!(
@@ -3711,7 +3741,7 @@ mod tests {
             file_rotation: FileRotationPolicy::None,
             size_cap: None,
         };
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked(config));
 
         // Start succeeds: reception runs despite the failed recording enable.
         listener.start(id).await.unwrap();
@@ -3759,7 +3789,7 @@ mod tests {
             udp.mode = UdpMode::Broadcast;
             udp.shared_port = true;
         }
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked(config));
         listener.start(id).await.unwrap();
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -3793,7 +3823,7 @@ mod tests {
             udp.bind_address = "127.0.0.1".to_string();
             udp.port = port;
         }
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked(config));
         listener.start(id).await.unwrap();
 
         let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -3894,7 +3924,7 @@ mod tests {
     ) -> ListenerRunSummary {
         let mut listener = Listener::with_default_capacities();
         let _ = listener.take_events();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         listener.start(id).await.unwrap();
         let handle = listener.take_for_stop(id).unwrap();
         let drained = drain_handle(handle).await;
@@ -3954,7 +3984,7 @@ mod tests {
     async fn a_drain_that_panicked_lands_as_incomplete_and_is_named_and_logged_once() {
         let mut listener = Listener::with_default_capacities();
         let _ = listener.take_events();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         listener.start(id).await.unwrap();
         let handle = listener.take_for_stop(id).unwrap();
         drop(handle);
@@ -3987,7 +4017,7 @@ mod tests {
     async fn no_pipeline_lands_complete_and_logs_nothing() {
         let mut listener = Listener::with_default_capacities();
         let _ = listener.take_events();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         listener.start(id).await.unwrap();
         let handle = listener.take_for_stop(id).unwrap();
         drop(handle);
@@ -4006,7 +4036,7 @@ mod tests {
     ) -> (ChannelStats, ChannelSnapshot) {
         let mut listener = Listener::with_default_capacities();
         let _ = listener.take_events();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         listener.start(id).await.unwrap();
         let handle = listener.take_for_stop(id).unwrap();
         let mut drained = drain_handle(handle).await;
@@ -4053,7 +4083,7 @@ mod tests {
     async fn a_first_run_without_a_final_snapshot_serves_default_figures_as_retained() {
         let mut listener = Listener::with_default_capacities();
         let _ = listener.take_events();
-        let id = listener.add_channel(udp_channel());
+        let id = listener.add_channel(checked(udp_channel()));
         listener.start(id).await.unwrap();
         drop(listener.take_for_stop(id).unwrap());
         listener.finish_drained(id, None);
@@ -4087,12 +4117,12 @@ mod tests {
         let mut first = udp_channel();
         first.name = crate::core::ChannelName::new("First");
         first.raw_recording = raw_to(&dir);
-        let first_id = listener.add_channel(first);
+        let first_id = listener.add_channel(checked(first));
 
         let mut second = udp_channel();
         second.name = crate::core::ChannelName::new("Second");
         second.raw_recording = raw_to(&dir); // same destination
-        let second_id = listener.add_channel(second);
+        let second_id = listener.add_channel(checked(second));
 
         // Both channels start fine (reception runs); the second's recording faults on the
         // lock. The first file opens in its recorder's task, so wait for it to start

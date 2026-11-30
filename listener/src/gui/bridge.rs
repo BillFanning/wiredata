@@ -17,9 +17,9 @@ use std::time::Duration;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
 use crate::config::{
-    describe_channel_errors, ChannelConfig, DataBits, DisplayConfig, DisplayRecordingConfig,
-    FlowControl, InterfaceConfig, Parity, Profile, RawRecordingConfig, ReconnectPolicy,
-    RetentionConfig, StopBits,
+    check_channel, describe_channel_errors, ChannelConfig, CheckedChannel, DataBits, DefaultConfig,
+    DisplayConfig, DisplayRecordingConfig, FlowControl, InterfaceConfig, Parity, Profile,
+    RawRecordingConfig, ReconnectPolicy, RetentionConfig, StopBits,
 };
 use crate::core::{ChannelId, ChannelName, ChannelState, RuntimeEvent};
 use crate::runtime::{
@@ -500,7 +500,7 @@ enum Step {
     /// first (§8.5).
     StartIfDown,
     /// Adopt a configuration (§13) and echo it to the UI.
-    Commit(Box<ChannelConfig>),
+    Commit(Box<CheckedChannel>),
     /// Drop the Channel from the runtime and the UI.
     Remove,
     /// Record how a reconnect attempt went (§9.1).
@@ -868,15 +868,30 @@ impl Driver {
 
     /// The steps of "optionally adopt `config`, optionally start" (§13): a live
     /// Channel stops first, so it comes back up on the new configuration.
-    fn commit_steps(config: Option<Box<ChannelConfig>>, start: bool) -> Vec<Step> {
+    ///
+    /// `config` is checked here, before anything is queued (§71). One that
+    /// fails queues nothing: the reasons go to the Channel, and a live Channel
+    /// keeps running on the configuration it has.
+    fn commit_steps(
+        &self,
+        id: ChannelId,
+        config: Option<Box<ChannelConfig>>,
+        start: bool,
+    ) -> Option<Vec<Step>> {
         let mut steps = Vec::new();
         if let Some(config) = config {
-            steps.extend([Step::StopIfLive, Step::Commit(config)]);
+            match check_channel(*config, &DefaultConfig::default()) {
+                Ok(checked) => steps.extend([Step::StopIfLive, Step::Commit(Box::new(checked))]),
+                Err(errors) => {
+                    self.push_channel_error(id, OrchestratorError::Invalid(errors));
+                    return None;
+                }
+            }
         }
         if start {
             steps.push(Step::StartIfDown);
         }
-        steps
+        Some(steps)
     }
 
     /// Stop and remove every Channel.
@@ -953,10 +968,12 @@ impl Driver {
     /// commit and start "Apply & Restart" runs (§13).
     fn queue_linemon(&mut self, id: ChannelId, request: LinemonRequest) {
         let steps = match request {
-            LinemonRequest::Open(config) => Self::commit_steps(Some(config), true),
-            LinemonRequest::Close => vec![Step::StopIfLive],
+            LinemonRequest::Open(config) => self.commit_steps(id, Some(config), true),
+            LinemonRequest::Close => Some(vec![Step::StopIfLive]),
         };
-        self.queue(id, steps);
+        if let Some(steps) = steps {
+            self.queue(id, steps);
+        }
     }
 
     /// Take a request from Linemon's window. The hidden Channel is registered on
@@ -966,7 +983,15 @@ impl Driver {
         let id = match (&self.linemon, &request) {
             (Some(linemon), _) => linemon.id,
             (None, LinemonRequest::Open(config)) => {
-                let id = self.listener.add_channel((**config).clone());
+                let checked = match check_channel((**config).clone(), &DefaultConfig::default()) {
+                    Ok(checked) => checked,
+                    Err(errors) => {
+                        let why = OrchestratorError::Invalid(errors).to_string();
+                        self.push(UiUpdate::Linemon(LinemonUpdate::Error(why)));
+                        return;
+                    }
+                };
+                let id = self.listener.add_channel(checked);
                 self.linemon = Some(LinemonChannel {
                     id,
                     open: false,
@@ -1025,9 +1050,10 @@ impl Driver {
                     }
                 }
             }
-            Step::Commit(config) => {
+            Step::Commit(checked) => {
+                let config = Box::new(checked.get().clone());
                 let details = describe_interface(&config);
-                match self.listener.commit_config(id, (*config).clone()) {
+                match self.listener.commit_config(id, *checked) {
                     // The window knows what it asked for.
                     Ok(()) if self.is_linemon(id) => {}
                     Ok(()) => {
@@ -1298,7 +1324,17 @@ impl Driver {
                 let name = config.name.as_str().to_string();
                 let details = describe_interface(&config);
                 let echo = config.clone();
-                let id = self.listener.add_channel(*config);
+                let checked = match check_channel(*config, &DefaultConfig::default()) {
+                    Ok(checked) => checked,
+                    Err(errors) => {
+                        let why = describe_channel_errors(&errors);
+                        self.push(UiUpdate::ProfileError(format!(
+                            "the channel was not added: {why}"
+                        )));
+                        return true;
+                    }
+                };
+                let id = self.listener.add_channel(checked);
                 self.channels.push(id);
                 self.push(UiUpdate::ChannelAdded(id, name, details, echo));
             }
@@ -1309,11 +1345,15 @@ impl Driver {
             UiCommand::Start(id) => self.queue(id, [Step::Start { report: true }]),
             UiCommand::Stop(id) => self.queue(id, [Step::Stop]),
             UiCommand::CommitAndStart { id, config, start } => {
-                self.queue(id, Self::commit_steps(config, start));
+                if let Some(steps) = self.commit_steps(id, config, start) {
+                    self.queue(id, steps);
+                }
             }
             UiCommand::StartAll(batch) => {
                 for (id, config) in batch {
-                    self.queue(id, Self::commit_steps(Some(config), true));
+                    if let Some(steps) = self.commit_steps(id, Some(config), true) {
+                        self.queue(id, steps);
+                    }
                 }
             }
             // A Channel already Stopped is skipped, so only a genuine problem
@@ -1362,7 +1402,9 @@ impl Driver {
                 // Persist the Raw recording settings into the stored config (no restart),
                 // so a profile save captures them. Arming the live recorder is separate
                 // (SetRecording).
-                self.listener.set_raw_recording_config(id, *raw);
+                if let Err(err) = self.listener.set_raw_recording_config(id, *raw) {
+                    self.push_channel_error(id, err);
+                }
             }
             UiCommand::SetDisplayRecording(id, enabled, display) => {
                 // The Raw toggle's sibling (§54): arm from click-time settings; a begin
@@ -1381,7 +1423,9 @@ impl Driver {
                 }
             }
             UiCommand::SetDisplayRecordingConfig(id, display) => {
-                self.listener.set_display_recording_config(id, *display);
+                if let Err(err) = self.listener.set_display_recording_config(id, *display) {
+                    self.push_channel_error(id, err);
+                }
             }
             UiCommand::SetReconnect(id, policy) => {
                 self.listener.set_reconnect_policy(id, policy);
@@ -1390,7 +1434,9 @@ impl Driver {
                 // View settings render GUI-side and the scroll buffer is capped GUI-side
                 // live, so this just keeps the stored config current (no restart): for a
                 // profile save, and so the runtime adopts the retention on next start.
-                self.listener.set_view_config(id, *display, *retention);
+                if let Err(err) = self.listener.set_view_config(id, *display, *retention) {
+                    self.push_channel_error(id, err);
+                }
             }
             UiCommand::Select(id) => {
                 // Each channel retains its own cursor, so revisiting a tab fetches only
@@ -1465,24 +1511,30 @@ impl Driver {
     /// addition emits the usual update, so the App folds the swap with no
     /// special-casing.
     fn register_profile(&mut self, profile: Profile, warnings: &[String]) -> Vec<ChannelId> {
-        // Validate before registering (§71, ADR-014): a hand-edited profile can carry an
+        // Check before registering (§71, ADR-014): a hand-edited profile can carry an
         // invalid channel (e.g. a duplicate name) — skip those and load the rest, like
-        // the CLI. Validation is workspace-level (`Profile::validate`), so duplicate
-        // names flag every carrier.
-        let results = profile.validate();
+        // the CLI. The check covers rules across channels too, so duplicate names flag
+        // every carrier.
         let mut skipped: Vec<String> = Vec::new();
         let mut added = Vec::new();
         let profile_name = profile.name.clone();
-        let channels = profile.into_effective_channels();
-        for (config, (name, result)) in channels.into_iter().zip(results) {
-            if let Err(errors) = result {
-                skipped.push(format!("\"{name}\": {}", describe_channel_errors(&errors)));
-                continue;
-            }
+        for result in profile.check_channels() {
+            let checked = match result {
+                Ok(checked) => checked,
+                Err(gone) => {
+                    skipped.push(format!(
+                        "\"{}\": {}",
+                        gone.name,
+                        describe_channel_errors(&gone.errors)
+                    ));
+                    continue;
+                }
+            };
+            let config = checked.get();
             let name = config.name.as_str().to_string();
-            let details = describe_interface(&config);
+            let details = describe_interface(config);
             let echo = config.clone();
-            let id = self.listener.add_channel(config);
+            let id = self.listener.add_channel(checked);
             self.channels.push(id);
             added.push(id);
             self.push(UiUpdate::ChannelAdded(id, name, details, Box::new(echo)));
@@ -2965,6 +3017,70 @@ mod tests {
             }
         }
 
+        cmd_tx.send(UiCommand::Shutdown).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    }
+
+    /// LP-1: the rule editor's "+ Add rule" makes an empty pattern, which the
+    /// check refuses. Committing it must change nothing: no stop, no restart,
+    /// the reasons on the Channel, and the stored config still the old one.
+    #[tokio::test]
+    async fn a_commit_that_fails_the_check_queues_nothing() {
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (upd_tx, mut upd_rx) = update_lanes(64);
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        let driver = Driver::new(listener, events, cmd_rx, upd_tx, Box::new(|| {}));
+        let handle = tokio::spawn(driver.run());
+        async fn next(rx: &mut UpdateReceiver) -> UiUpdate {
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("driver update timed out")
+                .expect("update stream closed")
+        }
+
+        let good = udp_config(free_udp_port());
+        cmd_tx
+            .send(UiCommand::AddChannel(Box::new(good.clone())))
+            .await
+            .unwrap();
+        let id = loop {
+            if let UiUpdate::ChannelAdded(id, ..) = next(&mut upd_rx).await {
+                break id;
+            }
+        };
+        let mut bad = good.clone();
+        bad.match_rules.push(crate::config::MatchRule {
+            name: "new rule".into(),
+            enabled: true,
+            condition: crate::config::MatchCondition::BytePattern {
+                pattern: Vec::new(),
+            },
+            actions: Vec::new(),
+        });
+        cmd_tx
+            .send(UiCommand::CommitAndStart {
+                id,
+                config: Some(Box::new(bad)),
+                start: true,
+            })
+            .await
+            .unwrap();
+        loop {
+            match next(&mut upd_rx).await {
+                UiUpdate::ChannelError(eid, msg) if eid == id => {
+                    assert!(msg.contains("pattern is empty"), "{msg}");
+                    break;
+                }
+                UiUpdate::ChannelReconfigured(rid, ..) if rid == id => {
+                    panic!("an invalid config was committed")
+                }
+                UiUpdate::Event(RuntimeEvent::ChannelStarted(sid)) if sid == id => {
+                    panic!("a refused commit still started the channel")
+                }
+                _ => {}
+            }
+        }
         cmd_tx.send(UiCommand::Shutdown).await.unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
     }

@@ -16,7 +16,10 @@ use clap::Parser;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use crate::config::{describe_channel_errors, templates, ChannelConfig, InterfaceConfig, Profile};
+use crate::config::{
+    check_channel, describe_channel_errors, templates, ChannelConfig, CheckedChannel,
+    DefaultConfig, InterfaceConfig, Profile,
+};
 use crate::core::{ChannelId, ChannelState, RuntimeEvent};
 use crate::diagnostics::{Console, EventLogChange, EventLogStatus};
 use crate::runtime::{
@@ -397,7 +400,7 @@ enum StartEnd {
 /// reached are not started.
 async fn start_channels(
     listener: &mut Listener,
-    configs: Vec<ChannelConfig>,
+    configs: Vec<CheckedChannel>,
     require_all: bool,
     health: &mut HealthWatch<ChannelId>,
     console: &Console,
@@ -408,13 +411,14 @@ async fn start_channels(
         ids: Vec::new(),
         running: 0,
     };
-    for config in configs {
-        if let Some(warning) = reconnect_off_warning(&config) {
+    for checked in configs {
+        let config = checked.get();
+        if let Some(warning) = reconnect_off_warning(config) {
             console.err(warning);
         }
         let name = config.name.as_str().to_string();
         let retries = config.reconnect.enabled;
-        let id = listener.add_channel(config);
+        let id = listener.add_channel(checked);
         run.names.insert(id, name.clone());
         run.ids.push(id);
         health.add(id, &name, retries);
@@ -641,21 +645,21 @@ async fn latest_error(listener: &Listener, id: ChannelId, name: &str) -> String 
 
 /// Build the channels to run from the profile or the quick-start flags. Per §71,
 /// invalid channels in a profile are reported and skipped, not fatal.
-fn build_channel_configs(cli: &Cli, console: &Console) -> Result<Vec<ChannelConfig>> {
+fn build_channel_configs(cli: &Cli, console: &Console) -> Result<Vec<CheckedChannel>> {
     if let Some(path) = &cli.profile {
         let (profile, warnings) = Profile::load_with_warnings(path)
             .with_context(|| format!("loading profile {}", path.display()))?;
         for warning in warnings {
             console.err(format_args!("warning: {warning}"));
         }
-        let results = profile.validate();
         let mut valid = Vec::new();
-        for (config, (name, result)) in profile.into_effective_channels().into_iter().zip(results) {
+        for result in profile.check_channels() {
             match result {
-                Ok(()) => valid.push(config),
-                Err(errors) => console.err(format_args!(
-                    "skipping invalid channel \"{name}\": {}",
-                    describe_channel_errors(&errors)
+                Ok(checked) => valid.push(checked),
+                Err(skipped) => console.err(format_args!(
+                    "skipping invalid channel \"{}\": {}",
+                    skipped.name,
+                    describe_channel_errors(&skipped.errors)
                 )),
             }
         }
@@ -679,7 +683,13 @@ fn build_channel_configs(cli: &Cli, console: &Console) -> Result<Vec<ChannelConf
         bail!("specify --profile, --udp, or --serial (see --help)");
     };
 
-    Ok(vec![config])
+    match check_channel(config, &DefaultConfig::default()) {
+        Ok(checked) => Ok(vec![checked]),
+        Err(errors) => bail!(
+            "the channel from these flags is not valid: {}",
+            describe_channel_errors(&errors)
+        ),
+    }
 }
 
 /// One line for a runtime event, naming the Channel (§3.1). An id with no name
@@ -721,6 +731,11 @@ fn format_event(event: &RuntimeEvent, names: &HashMap<ChannelId, String>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A test config that passes the channel check, as the runtime requires.
+    fn checked(config: ChannelConfig) -> CheckedChannel {
+        check_channel(config, &DefaultConfig::default()).expect("test config passes the check")
+    }
     use std::time::Duration;
 
     /// A test's stop requests: each string sent is one request.
@@ -786,7 +801,7 @@ mod tests {
         let (_tx, mut stops) = no_stops();
         let (run, end) = start_channels(
             &mut listener,
-            vec![late, free_udp_channel("AIS")],
+            vec![checked(late), checked(free_udp_channel("AIS"))],
             false,
             &mut health,
             &Console::discard(),
@@ -808,7 +823,7 @@ mod tests {
         let (_tx, mut stops) = no_stops();
         let (_, end) = start_channels(
             &mut listener,
-            vec![down],
+            vec![checked(down)],
             false,
             &mut health,
             &Console::discard(),
@@ -831,7 +846,7 @@ mod tests {
         let (_tx, mut stops) = no_stops();
         let (_, end) = start_channels(
             &mut listener,
-            vec![late, free_udp_channel("AIS")],
+            vec![checked(late), checked(free_udp_channel("AIS"))],
             true,
             &mut health,
             &Console::discard(),
@@ -864,7 +879,10 @@ mod tests {
             Duration::from_secs(5),
             start_channels(
                 &mut listener,
-                vec![free_udp_channel("GPS"), free_udp_channel("AIS")],
+                vec![
+                    checked(free_udp_channel("GPS")),
+                    checked(free_udp_channel("AIS")),
+                ],
                 false,
                 &mut health,
                 &Console::discard(),
@@ -901,7 +919,7 @@ mod tests {
         let (tx, mut stops) = no_stops();
         let (run, end) = start_channels(
             &mut listener,
-            vec![late, free_udp_channel("AIS")],
+            vec![checked(late), checked(free_udp_channel("AIS"))],
             false,
             &mut health,
             &Console::discard(),
@@ -1051,7 +1069,7 @@ mod tests {
         };
         let configs = build_channel_configs(&cli, &Console::discard()).unwrap();
         assert_eq!(configs.len(), 1);
-        match &configs[0].interface {
+        match &configs[0].get().interface {
             InterfaceConfig::Udp(udp) => assert_eq!(udp.port, 9000),
             other => panic!("expected UDP, got {other:?}"),
         }
@@ -1065,7 +1083,7 @@ mod tests {
             ..base_cli()
         };
         let configs = build_channel_configs(&cli, &Console::discard()).unwrap();
-        match &configs[0].interface {
+        match &configs[0].get().interface {
             InterfaceConfig::Serial(serial) => {
                 assert_eq!(serial.port, "COM7");
                 assert_eq!(serial.baud_rate, 4800);
@@ -1193,8 +1211,8 @@ mod tests {
             ..base_cli()
         };
         let configs = build_channel_configs(&cli, &Console::discard()).unwrap();
-        assert_eq!(configs[0].retention.byte_limit, Some(4_096));
-        assert_eq!(configs[1].retention.byte_limit, Some(1_000));
+        assert_eq!(configs[0].get().retention.byte_limit, Some(4_096));
+        assert_eq!(configs[1].get().retention.byte_limit, Some(1_000));
 
         let _ = std::fs::remove_file(&path);
     }
