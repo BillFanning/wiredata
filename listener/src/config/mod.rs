@@ -45,6 +45,21 @@ pub struct Profile {
     pub channels: Vec<ChannelConfig>,
     #[serde(default)]
     pub defaults: DefaultConfig,
+    /// Channels that could not load, kept as their settings were read so a
+    /// save writes them back unchanged (§71). Not a TOML key of its own: they
+    /// are written into `channels`.
+    #[serde(skip)]
+    pub kept: Vec<KeptChannel>,
+}
+
+/// A channel of a profile that could not load, kept with its settings as read
+/// and the reason, so it can be repaired in the file or removed, but is never
+/// lost by a save (§71).
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeptChannel {
+    pub name: String,
+    pub why: String,
+    pub settings: toml::Table,
 }
 
 impl Profile {
@@ -55,6 +70,7 @@ impl Profile {
             name: name.into(),
             channels: Vec::new(),
             defaults: DefaultConfig::default(),
+            kept: Vec::new(),
         }
     }
 
@@ -103,7 +119,16 @@ impl Profile {
                 // file's own, reported with the line it is on.
                 let upgraded = legacy::upgrade(&mut doc);
                 if !upgraded.changed {
-                    return Err(error.into());
+                    // A channel that cannot be read is kept aside, so the
+                    // others still load (§71); a problem outside the channels
+                    // is the file's own.
+                    return match keeping_unreadable_channels(doc) {
+                        Some(profile) => {
+                            check_version(profile.schema_version)?;
+                            Ok((profile, tcp_warnings))
+                        }
+                        None => Err(error.into()),
+                    };
                 }
                 let profile: Profile = toml::Value::Table(doc).try_into()?;
                 (profile, upgraded.warnings)
@@ -114,9 +139,24 @@ impl Profile {
         Ok((profile, warnings))
     }
 
-    /// Serialize this profile to TOML text.
+    /// Serialize this profile to TOML text. Kept channels are written after
+    /// the others, with their settings as they were read.
     pub fn to_toml(&self) -> Result<String, ConfigError> {
-        Ok(toml::to_string_pretty(self)?)
+        if self.kept.is_empty() {
+            return Ok(toml::to_string_pretty(self)?);
+        }
+        let mut doc = toml::Table::try_from(self)?;
+        let channels = doc
+            .entry("channels")
+            .or_insert_with(|| toml::Value::Array(Vec::new()));
+        if let toml::Value::Array(channels) = channels {
+            channels.extend(
+                self.kept
+                    .iter()
+                    .map(|kept| toml::Value::Table(kept.settings.clone())),
+            );
+        }
+        Ok(toml::to_string_pretty(&doc)?)
     }
 
     /// Load a profile from a file (§70). Does not start channels or touch
@@ -194,31 +234,84 @@ impl Profile {
             *counts.entry(name_key(channel.name.as_str())).or_insert(0) += 1;
         }
         let defaults = self.defaults;
-        self.channels
-            .into_iter()
-            .map(|channel| {
-                let name = channel.name.as_str().to_string();
-                let duplicated = counts.get(&name_key(&name)).is_some_and(|&n| n > 1);
-                match check_channel(channel, &defaults) {
-                    Ok(checked) if !duplicated => Ok(checked),
-                    result => {
-                        let mut errors = result.err().unwrap_or_default();
-                        if duplicated {
-                            errors.push(ChannelConfigError::DuplicateChannelName);
-                        }
-                        Err(SkippedChannel { name, errors })
+        let checked = self.channels.into_iter().map(|channel| {
+            let name = channel.name.as_str().to_string();
+            let duplicated = counts.get(&name_key(&name)).is_some_and(|&n| n > 1);
+            // The settings as the profile wrote them, before the defaults, so a
+            // channel kept for repair is saved back unchanged. A channel that
+            // was read from TOML always serializes back.
+            let settings = toml::Table::try_from(&channel).unwrap_or_default();
+            match check_channel(channel, &defaults) {
+                Ok(checked) if !duplicated => Ok(checked),
+                result => {
+                    let mut errors = result.err().unwrap_or_default();
+                    if duplicated {
+                        errors.push(ChannelConfigError::DuplicateChannelName);
                     }
+                    Err(SkippedChannel {
+                        name,
+                        errors,
+                        settings,
+                    })
                 }
+            }
+        });
+        let unreadable = self.kept.into_iter().map(|kept| {
+            Err(SkippedChannel {
+                name: kept.name,
+                errors: vec![ChannelConfigError::Unreadable(kept.why)],
+                settings: kept.settings,
             })
-            .collect()
+        });
+        checked.chain(unreadable).collect()
     }
 }
 
-/// A channel of a profile that could not be checked, and why (§71).
+/// A channel of a profile that could not be checked, why, and its settings as
+/// the profile wrote them (§71).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SkippedChannel {
     pub name: String,
     pub errors: Vec<ChannelConfigError>,
+    pub settings: toml::Table,
+}
+
+impl SkippedChannel {
+    /// This channel, kept for a save to write back unchanged.
+    pub fn into_kept(self) -> KeptChannel {
+        KeptChannel {
+            why: describe_channel_errors(&self.errors),
+            name: self.name,
+            settings: self.settings,
+        }
+    }
+}
+
+/// `doc` as a profile with each channel that cannot be read kept aside, or
+/// `None` when the problem is outside the channels.
+fn keeping_unreadable_channels(mut doc: toml::Table) -> Option<Profile> {
+    let channels = match doc.remove("channels") {
+        Some(toml::Value::Array(channels)) => channels,
+        _ => return None,
+    };
+    let mut profile: Profile = toml::Value::Table(doc).try_into().ok()?;
+    for (index, value) in channels.into_iter().enumerate() {
+        let toml::Value::Table(settings) = value else {
+            return None;
+        };
+        match settings.clone().try_into::<ChannelConfig>() {
+            Ok(channel) => profile.channels.push(channel),
+            Err(error) => profile.kept.push(KeptChannel {
+                name: settings
+                    .get("name")
+                    .and_then(toml::Value::as_str)
+                    .map_or_else(|| format!("channel {}", index + 1), str::to_owned),
+                why: format!("its settings could not be read: {}", error.message()),
+                settings,
+            }),
+        }
+    }
+    Some(profile)
 }
 
 /// The form in which two channel names count as the same (§6, ADR-014).
@@ -536,6 +629,9 @@ pub enum ChannelConfigError {
     EmptyByteSet,
     #[error("the {field} \"{value}\" is not a valid address here")]
     InvalidAddress { field: &'static str, value: String },
+    /// The channel's TOML could not be read as a channel at all.
+    #[error("{0}")]
+    Unreadable(String),
     #[error("invalid NMEA ZDA Mark talker ID: {0}")]
     InvalidZdaTalkerId(crate::core::ZdaTalkerIdError),
     /// A setting outside its limit (ADR-048, §71).
@@ -1013,6 +1109,44 @@ mod tests {
         }
     }
 
+    /// A channel that cannot be read no longer fails the whole profile: the
+    /// others load, and a save writes it back as it was read.
+    #[test]
+    fn an_unreadable_channel_is_kept_and_saved_back() {
+        let mut profile = Profile::new("kept");
+        profile.channels = vec![templates::udp_template()];
+        let mut text = profile.to_toml().unwrap();
+        text.push_str("\n[[channels]]\nname = \"Broken\"\nkind = \"Udp\"\nno_such_key = 1\n");
+        let loaded = Profile::from_toml(&text).unwrap();
+        assert_eq!(loaded.channels.len(), 1);
+        assert_eq!(loaded.kept.len(), 1);
+        assert_eq!(loaded.kept[0].name, "Broken");
+
+        let saved = loaded.to_toml().unwrap();
+        let again = Profile::from_toml(&saved).unwrap();
+        assert_eq!(again.kept[0].settings, loaded.kept[0].settings);
+        let results = again.check_channels();
+        assert!(results[0].is_ok());
+        assert!(matches!(
+            &results[1],
+            Err(skipped) if skipped.name == "Broken"
+        ));
+    }
+
+    /// A channel that reads but fails its check keeps its settings as the
+    /// profile wrote them, for a save to write back.
+    #[test]
+    fn a_channel_that_fails_its_check_keeps_its_settings() {
+        let mut bad = templates::udp_template();
+        bad.retention = RetentionConfig::default();
+        let mut profile = Profile::new("kept");
+        profile.channels = vec![bad.clone()];
+        let skipped = profile.check_channels().remove(0).unwrap_err();
+        let kept = skipped.into_kept();
+        assert_eq!(kept.settings, toml::Table::try_from(&bad).unwrap());
+        assert!(kept.why.contains("retention"), "{}", kept.why);
+    }
+
     /// LP-2: the editor stores a destination as typed; the check keeps it
     /// without the surrounding whitespace, and a space inside it survives.
     #[test]
@@ -1377,6 +1511,22 @@ actions = [{ kind = "PauseDisplay", view = 1 }, { kind = "Notify", severity = "E
                 .unwrap_or_else(|| panic!("{kind}: {path} is not a table"))
                 .insert("misspelled_key".to_owned(), toml::Value::Integer(1));
             let text = toml::to_string(&misspelled).unwrap();
+            // Inside a channel, the key keeps that channel from loading and
+            // the reason names it; the others still load (§71). Anywhere
+            // else it is the file's own problem, refused with its line.
+            if path.starts_with("channels.") {
+                let profile = Profile::from_toml(&text)
+                    .unwrap_or_else(|e| panic!("{kind}: the other channels load: {e}"));
+                assert_eq!(profile.kept.len(), 1, "{kind}: the channel is kept");
+                assert!(
+                    profile.kept[0]
+                        .why
+                        .contains("unknown field `misspelled_key`"),
+                    "{kind}: {}",
+                    profile.kept[0].why
+                );
+                continue;
+            }
             let err = Profile::from_toml(&text)
                 .expect_err(&format!("{kind} accepted an unknown key"))
                 .to_string();

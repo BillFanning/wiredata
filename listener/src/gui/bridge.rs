@@ -18,8 +18,8 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 
 use crate::config::{
     check_channel, describe_channel_errors, ChannelConfig, CheckedChannel, DataBits, DefaultConfig,
-    DisplayConfig, DisplayRecordingConfig, FlowControl, InterfaceConfig, Parity, Profile,
-    RawRecordingConfig, ReconnectPolicy, RetentionConfig, StopBits,
+    DisplayConfig, DisplayRecordingConfig, FlowControl, InterfaceConfig, KeptChannel, Parity,
+    Profile, RawRecordingConfig, ReconnectPolicy, RetentionConfig, StopBits,
 };
 use crate::core::{ChannelId, ChannelName, ChannelState, RuntimeEvent};
 use crate::runtime::{
@@ -135,6 +135,9 @@ pub enum UiCommand {
     /// profile at `path` (§67–§71). The driver replies with `ProfileSaved` or, on an
     /// I/O/serialization error, `ProfileError`.
     SaveProfile(std::path::PathBuf),
+    /// Stop keeping the loaded profile's `index`th channel that could not load,
+    /// so the next save leaves it out.
+    ForgetKept(usize),
     /// Replace the current workspace with the profile loaded from `path` (§70): every
     /// existing channel is stopped and removed, then the profile's channels are
     /// registered Stopped (load never starts a channel). The driver emits the usual
@@ -214,6 +217,9 @@ pub enum UiUpdate {
     /// A profile save or load failed; carries a human-readable reason. The current
     /// workspace is unchanged.
     ProfileError(String),
+    /// The loaded profile's channels that could not load, by name and why, in
+    /// the order a save writes them back (§71). Empty once none are left.
+    KeptChannels(Vec<(String, String)>),
     /// Whether a registered profile can resume: its name, or why not (ADR-045).
     ResumeChecked(std::path::PathBuf, Result<String, String>),
     /// A registered profile resumed, at this time (ADR-045).
@@ -273,6 +279,7 @@ impl UiUpdate {
             | Self::ProfileSaved(_)
             | Self::ProfileLoaded(_)
             | Self::ProfileError(_)
+            | Self::KeptChannels(_)
             | Self::ResumeChecked(..)
             | Self::Resumed(..)
             | Self::LocalAddresses(_)
@@ -742,6 +749,9 @@ enum WorkspaceStep {
 
 pub struct Driver {
     listener: Listener,
+    /// The loaded profile's channels that could not load, which a save writes
+    /// back unchanged until they are removed (§71).
+    kept: Vec<KeptChannel>,
     events: Receiver<RuntimeEvent>,
     commands: Receiver<UiCommand>,
     updates: UpdateSender,
@@ -793,6 +803,7 @@ impl Driver {
         let (done_tx, done_rx) = mpsc::unbounded_channel();
         Self {
             listener,
+            kept: Vec::new(),
             events,
             commands,
             updates,
@@ -1239,6 +1250,10 @@ impl Driver {
     fn run_workspace(&mut self, change: WorkspaceStep) {
         match change {
             WorkspaceStep::Clear => {
+                if !self.kept.is_empty() {
+                    self.kept.clear();
+                    self.push(UiUpdate::KeptChannels(Vec::new()));
+                }
                 self.selected = None;
                 self.popouts.clear();
                 self.stream_cursors.clear();
@@ -1452,6 +1467,12 @@ impl Driver {
             // Profile file work runs off the loop, one piece at a time (see
             // `ProfileWork`).
             UiCommand::SaveProfile(path) => self.save_profile(path),
+            UiCommand::ForgetKept(index) => {
+                if index < self.kept.len() {
+                    self.kept.remove(index);
+                    self.push(UiUpdate::KeptChannels(self.kept_list()));
+                }
+            }
             UiCommand::LoadProfile(path) => self.profile_work.push_back(ProfileWork::Load { path }),
             UiCommand::CheckResume(path) => {
                 self.profile_work
@@ -1485,10 +1506,19 @@ impl Driver {
             .iter()
             .filter_map(|id| self.listener.config(*id).cloned())
             .collect();
+        profile.kept = self.kept.clone();
         self.profile_work.push_back(ProfileWork::Save {
             path,
             profile: Box::new(profile),
         });
+    }
+
+    /// Each kept channel's name and why it could not load, for the list.
+    fn kept_list(&self) -> Vec<(String, String)> {
+        self.kept
+            .iter()
+            .map(|kept| (kept.name.clone(), kept.why.clone()))
+            .collect()
     }
 
     /// Tear the workspace down and leave it empty: every Channel is stopped
@@ -1527,6 +1557,7 @@ impl Driver {
                         gone.name,
                         describe_channel_errors(&gone.errors)
                     ));
+                    self.kept.push(gone.into_kept());
                     continue;
                 }
             };
@@ -1542,6 +1573,9 @@ impl Driver {
         // The skip notice goes after ProfileLoaded: both set the one status
         // line, so the other way round "Loaded" replaced the reasons at once.
         self.push(UiUpdate::ProfileLoaded(profile_name.clone()));
+        if !self.kept.is_empty() {
+            self.push(UiUpdate::KeptChannels(self.kept_list()));
+        }
         if !warnings.is_empty() {
             self.push(UiUpdate::ProfileError(format!(
                 "Loaded “{}” with changes to its old settings:\n{}",
@@ -2356,6 +2390,87 @@ mod tests {
             "listener-bridge-profile-{}-{n}.toml",
             std::process::id()
         ))
+    }
+
+    /// A channel that could not load is listed, written back unchanged by a
+    /// save, and left out of the next save once removed (§71). Before, the
+    /// first save after the load dropped it from the file.
+    #[tokio::test]
+    async fn a_channel_that_could_not_load_is_kept_until_removed() {
+        async fn next(rx: &mut UpdateReceiver) -> UiUpdate {
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("driver update timed out")
+                .expect("update stream closed")
+        }
+        async fn save(cmd_tx: &mpsc::Sender<UiCommand>, rx: &mut UpdateReceiver) -> Profile {
+            let path = temp_profile_path();
+            cmd_tx
+                .send(UiCommand::SaveProfile(path.clone()))
+                .await
+                .unwrap();
+            loop {
+                match next(rx).await {
+                    UiUpdate::ProfileSaved(_) => break,
+                    // The load's own notice of the channel it skipped.
+                    UiUpdate::ProfileError(e) if e.starts_with("Loaded") => {}
+                    UiUpdate::ProfileError(e) => panic!("save errored: {e}"),
+                    _ => {}
+                }
+            }
+            let saved = Profile::load(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            saved
+        }
+
+        let mut good = udp_config(free_udp_port());
+        good.name = crate::core::ChannelName::new("Good");
+        let mut bad = udp_config(free_udp_port());
+        bad.name = crate::core::ChannelName::new("Bad");
+        bad.retention = crate::config::RetentionConfig::default(); // unbounded: invalid
+        let mut profile = Profile::new("kept");
+        profile.channels = vec![good, bad.clone()];
+        let path = temp_profile_path();
+        profile.save(&path).unwrap();
+
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (upd_tx, mut upd_rx) = update_lanes(64);
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        let handle =
+            tokio::spawn(Driver::new(listener, events, cmd_rx, upd_tx, Box::new(|| {})).run());
+        cmd_tx
+            .send(UiCommand::LoadProfile(path.clone()))
+            .await
+            .unwrap();
+        loop {
+            if let UiUpdate::KeptChannels(kept) = next(&mut upd_rx).await {
+                assert_eq!(kept.len(), 1);
+                assert_eq!(kept[0].0, "Bad");
+                break;
+            }
+        }
+        let saved = save(&cmd_tx, &mut upd_rx).await;
+        assert_eq!(
+            saved.channels.len(),
+            2,
+            "the save writes the kept channel back"
+        );
+        assert!(saved.channels.contains(&bad), "unchanged");
+
+        cmd_tx.send(UiCommand::ForgetKept(0)).await.unwrap();
+        loop {
+            if let UiUpdate::KeptChannels(kept) = next(&mut upd_rx).await {
+                assert!(kept.is_empty());
+                break;
+            }
+        }
+        let saved = save(&cmd_tx, &mut upd_rx).await;
+        assert_eq!(saved.channels.len(), 1, "a removed channel is left out");
+
+        let _ = std::fs::remove_file(&path);
+        cmd_tx.send(UiCommand::Shutdown).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
     }
 
     /// Save the workspace through the driver, then load it into a fresh driver: the

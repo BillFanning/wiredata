@@ -366,6 +366,8 @@ pub struct AppState {
     /// A transient workspace-level status line — the result of the last profile
     /// Save/Load (e.g. "Saved profile.toml" or an error). `None` until one happens.
     workspace_status: Option<String>,
+    /// The loaded profile's channels that could not load: name and why.
+    kept: Vec<(String, String)>,
     /// Resuming a registered profile on launch (ADR-045).
     resume: ResumeState,
     /// The host's local addresses, for the UDP bind choice (§15).
@@ -636,6 +638,7 @@ impl AppState {
             UiUpdate::ProfileError(message) => {
                 self.workspace_status = Some(message);
             }
+            UiUpdate::KeptChannels(kept) => self.kept = kept,
         }
     }
 
@@ -670,6 +673,11 @@ impl AppState {
             }
             _ => None,
         }
+    }
+
+    /// The loaded profile's channels that could not load: name and why.
+    pub(crate) fn kept_channels(&self) -> &[(String, String)] {
+        &self.kept
     }
 
     /// The last profile Save/Load status line, if any (shown in the UI).

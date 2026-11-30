@@ -161,8 +161,34 @@ impl ListenerApp {
             })
             .collect();
 
+        // Channels the profile holds but could not load (§71): listed by name,
+        // kept for a save to write back until removed. A glyph and words mark
+        // them, never colour alone.
+        let kept = self.state.kept_channels().to_vec();
+        for (index, (name, why)) in kept.iter().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("\u{26A0} {name} could not load"))
+                    .on_hover(&Hover::from_paragraphs([
+                        format!("{name} could not load"),
+                        why.clone(),
+                        "Save writes its settings back unchanged. Correct them in the \
+                         profile file and load it again, or remove the channel."
+                            .to_owned(),
+                    ]));
+                if ui
+                    .small_button("Remove")
+                    .on_hover_text("Leave this channel out of the next save.")
+                    .clicked()
+                {
+                    self.send(UiCommand::ForgetKept(index));
+                }
+            });
+        }
+
         if rows.is_empty() {
-            ui.label("No channels yet — use “+ Add”.");
+            if kept.is_empty() {
+                ui.label("No channels yet — use “+ Add”.");
+            }
             return None;
         }
 
