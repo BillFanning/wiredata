@@ -1,15 +1,21 @@
-# Listener Specification v2.6.18
+# Listener Specification v2.6.19
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-11-28) — the marker line:
+Revision note (2026-11-30) — one check for every channel:
 
-- **§50.2 (ADR-086).** A bare Mark's line names its rule,
-  `‹MARK rule='<name>' offset=<n>›`, and the view shows it where the Display
-  recording has it.
+- **§71 (ADR-088).** Every way a Channel's configuration enters the runtime goes
+  through one check, and a live edit is checked whole before it is stored. A
+  Channel that cannot be read, or fails the check, is kept with its settings
+  and shown as "could not load"; Save writes it back until it is removed. An
+  unknown key inside a Channel keeps only that Channel from loading. New limits:
+  a match rule name, the Idle timeout and the font size; one address parser;
+  names compare in Unicode lower case.
+- **§3.1 (ADR-088).** A profile Channel that fails its check counts in the run,
+  and flags that would be ignored are refused.
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -89,6 +95,12 @@ ADR-046:
   Channel is down, a line reports each recovery, and a final summary names every
   Channel's outcome and every recording gap (§56.1).
 - **At start,** a warning names each recording Channel that has reconnect off.
+- **A profile Channel that fails its check counts** (ADR-088). It gets a
+  WARNING, a "never started" summary line and makes the run degraded (exit 3);
+  with `--require-all` the run does not start (exit 2).
+- **Flags that would be ignored are refused** (exit 2): a second source
+  (`--profile`, `--udp`, `--serial`), a source with `--gui`, `--baud` without
+  `--serial`, and `--udp 0`.
 - **Channels are named by name,** never by UUID.
 - **Console output never holds up reception** (ADR-055). Every line printed
   while Channels run, log lines included, goes through a bounded queue. When
@@ -1530,11 +1542,29 @@ UDP Feed           Valid
 
 Resources that cannot be validated until Start shall be validated during Start.
 
-**Strict parsing (ADR-048).** An unknown key, or a missing `schema_version`, is
-a parse error rather than a Channel error: the profile does not load, and the
-message names the key and where it is (for a missing version, "add
-`schema_version = 3`"). A misspelled key would otherwise silently become a
-default, which an unattended run would carry unseen.
+**Strict parsing (ADR-048, ADR-088).** An unknown key is never taken as a
+default: a misspelled key would otherwise silently become one, which an
+unattended run would carry unseen. Inside a Channel, it keeps that Channel from
+loading, and the reason names the key and where it is; the other Channels
+load. Anywhere else, and for a missing `schema_version`, it is a parse error:
+the profile does not load, and the message names the key and its line (for a
+missing version, "add `schema_version = 3`").
+
+**One check (ADR-088).** Every way a Channel's configuration enters the
+runtime, whether a profile load, the GUI's commit, a live edit or the CLI's
+flags, goes through the same check, which applies the profile's defaults and
+every rule of this section. The runtime keeps only configurations that passed
+it. A live edit changes a copy, which is checked whole and stored only if it
+passes, so two valid edits cannot combine into an invalid Channel. The GUI's
+commit is checked before anything is queued: one that fails changes nothing,
+and its reasons are shown on the Channel. Save therefore writes only Channels
+that passed, and those it kept (below).
+
+**Channels that could not load (ADR-088).** A Channel that cannot be read is
+kept exactly as the profile wrote it; one that reads but fails the check is kept
+with the same settings, written out in full. Each is kept with the reason. The GUI lists it as "could not load", with the reason, and
+Save writes it back unchanged, after the other Channels, until it is corrected
+in the file and loaded again, or removed. The CLI counts it in the run (§3.1).
 
 **Limits (ADR-048).** Validation shall reject a value outside these limits, and
 the runtime's constructors shall enforce the same limits:
@@ -1547,7 +1577,16 @@ the runtime's constructors shall enforce the same limits:
 | Match rules | ≤ 64 per Channel |
 | Actions on one match rule | ≤ 16 |
 | Mark `separator` | ≤ 256 bytes |
+| Match rule name | ≤ 128 bytes |
+| `Idle` timeout | 0.1 s to one day |
+| Font size | 6 to 72 points |
 | Recording `size_cap` | ≥ 64 MiB (§59) |
+
+Address settings are read by one parser, which the transport uses too: IPv4, or
+IPv6 with or without brackets (`::`, `[::]`). A multicast group must be a
+multicast address, and a multicast interface an IPv4 address. A recording
+destination is kept without surrounding whitespace. A UDP port of 0 is valid
+configuration: it is a Channel whose port has not been chosen.
 
 Validation shall reject Record triggers that would record different bytes
 depending on how the data arrived (ADR-064): a Stop pattern whose match can end
@@ -1562,7 +1601,9 @@ rejected, not silently sanitized.
 
 Validation shall also reject a `ChannelName` that **duplicates** another Channel's
 name in the same workspace (§6, ADR-014): names must be unique because they generate
-recording filenames (§59). On profile load, a duplicate-named Channel is rejected
+recording filenames (§59). Names that differ only in letter case, Unicode's
+included, are duplicates, as they are one file on NTFS and on case-insensitive
+APFS. On profile load, a duplicate-named Channel is rejected
 like any other invalid Channel (valid Channels still load). The GUI prevents
 duplicates at add-channel and rename time.
 

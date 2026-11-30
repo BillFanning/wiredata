@@ -12,6 +12,12 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-11-28) — the marker line:
+
+- **§50.2 (ADR-086).** A bare Mark's line names its rule,
+  `‹MARK rule='<name>' offset=<n>›`, and the view shows it where the Display
+  recording has it.
+
 Revision note (2026-11-27) — a trigger on any byte from a set:
 
 - **§50.2 (ADR-084).** A rule can trigger on any one byte from a set, once at

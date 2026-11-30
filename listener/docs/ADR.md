@@ -3146,6 +3146,54 @@ reported, not dropped (ADR-048).
 **Consequences:** A later release that removes a setting costs Linemon users
 that setting alone. Two removed keys in one section reset that section.
 
+## ADR-088 — A channel is checked once, and one that cannot load is kept
+
+**Status:** Accepted 2026-11-30. Amends ADR-048. Step 1 of the core
+redesign, whose evidence is in `evidence/` at the workspace root.
+
+**Context:** A channel's configuration was validated in several places, each
+with its own subset: at profile load, by the limits, and again at Start. The
+GUI's commit and its live edits checked nothing, so the rule editor's
+"+ Add rule" committed an empty pattern that Save wrote and the next load
+dropped. Values that never worked (a NaN font size, a rule name of any length,
+a quiet time of 0, an unparseable address) passed every path until they
+failed at run time. A channel that failed its check vanished from the next
+Save, and one that could not be read failed the whole profile. The same class
+of finding had been fixed one path at a time in earlier reviews.
+
+**Decision:**
+
+- One check, `check_channel`, applies the defaults and every rule of §71, and
+  returns a `CheckedChannel`, which only it makes. The runtime's entry points
+  take that type. A live edit changes a copy, which is checked whole and
+  stored only if it passes. The GUI's commit is checked before its steps are
+  queued, so a refused one does not stop a running channel.
+- The check adds the limits of §71's table and one address parser, which the
+  transport build uses too. Names compare in Unicode lower case. A UDP port of
+  0 stays valid: the GUI creates a channel before its port is chosen.
+- A channel that cannot be read is kept exactly as the profile wrote it, and
+  one that fails the check with the same settings written out in full; each
+  with why. Save writes it back after the other
+  channels until it is removed. An unknown key inside a channel keeps that
+  channel from loading; elsewhere the profile does not load (amends ADR-048,
+  which refused the whole profile for any unknown key).
+- The CLI refuses flags it would ignore, and counts a channel that fails its
+  check in the run (§3.1).
+
+**Boundary:** Configuration only. Whether a port, socket or file can be opened
+is still found at Start (§71). Talker's profiles are step 2 of the redesign.
+
+**Alternatives considered:**
+
+- **Newtypes in the profile schema:** the raw form of a channel must still
+  deserialize when it is invalid, so that it can be kept for repair; the checked
+  type sits beside the schema instead.
+- **Validate on each path, as before:** the class of defect this replaces.
+
+**Consequences:** A profile that holds a kept channel saves it at the end of
+the channel list, so its position moves once. Resume still refuses a profile
+whose channels do not all load (ADR-045).
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_
