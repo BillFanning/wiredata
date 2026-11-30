@@ -611,6 +611,16 @@ enum ProfileWork {
     },
 }
 
+/// One entry of the profile queue, taken in the order the window asked.
+enum ProfileTurn {
+    /// File work, run off the loop.
+    Run(ProfileWork),
+    /// A Save. When its turn comes, every Load asked before it has read its
+    /// file and queued its workspace change, so it joins the workspace queue
+    /// behind them and gathers what they leave (LG-4).
+    Save(std::path::PathBuf),
+}
+
 type LoadedProfile = Result<(Profile, Vec<String>), String>;
 
 /// What finished [`ProfileWork`] hands back to the loop.
@@ -745,6 +755,10 @@ enum WorkspaceStep {
     },
     /// Announce a resume, after the runtime events of its starts.
     Resumed(String),
+    /// Write the workspace to this path. Queued like the other changes, so it
+    /// saves what was asked before it, such as an Apply still waiting behind
+    /// a slow open (LG-4).
+    Save(std::path::PathBuf),
 }
 
 pub struct Driver {
@@ -777,7 +791,7 @@ pub struct Driver {
     done_tx: mpsc::UnboundedSender<StepDone>,
     done_rx: mpsc::UnboundedReceiver<StepDone>,
     /// Profile file work waiting its turn behind the piece running now.
-    profile_work: VecDeque<ProfileWork>,
+    profile_work: VecDeque<ProfileTurn>,
     /// A piece of profile file work is running off the loop. It is not a
     /// Channel step: Shutdown does not wait for it.
     profile_running: bool,
@@ -1155,11 +1169,17 @@ impl Driver {
     /// Start the next piece of profile file work unless one is running, off
     /// the loop.
     fn start_profile_work(&mut self) {
-        if self.profile_running {
-            return;
-        }
-        let Some(work) = self.profile_work.pop_front() else {
-            return;
+        let work = loop {
+            if self.profile_running {
+                return;
+            }
+            match self.profile_work.pop_front() {
+                None => return,
+                Some(ProfileTurn::Save(path)) => {
+                    self.workspace.push_back(WorkspaceStep::Save(path));
+                }
+                Some(ProfileTurn::Run(work)) => break work,
+            }
         };
         self.profile_running = true;
         let done = self.done_tx.clone();
@@ -1211,6 +1231,7 @@ impl Driver {
         start: bool,
         resumed: Option<String>,
     ) {
+        self.supersede_queued_loads();
         self.queue_removal_of_all();
         self.workspace.push_back(WorkspaceStep::Clear);
         self.workspace.push_back(WorkspaceStep::Load {
@@ -1274,6 +1295,28 @@ impl Driver {
                 self.drain_events();
                 self.push(UiUpdate::Resumed(name, std::time::SystemTime::now()));
             }
+            WorkspaceStep::Save(path) => self.save_profile(path),
+        }
+    }
+
+    /// Drop a Load, and the resume it belongs to, that has not run yet: a newer
+    /// Load or New replaces the workspace it would have filled. Left queued,
+    /// a second Load registered both profiles' Channels, and New left the
+    /// first profile's in place (LG-4). A Save queued before it stays.
+    fn supersede_queued_loads(&mut self) {
+        let mut cancelled = Vec::new();
+        self.workspace.retain(|step| match step {
+            WorkspaceStep::Load { .. } => false,
+            WorkspaceStep::Resumed(name) => {
+                cancelled.push(name.clone());
+                false
+            }
+            WorkspaceStep::Clear | WorkspaceStep::Save(_) => true,
+        });
+        for name in cancelled {
+            self.push(UiUpdate::ProfileError(format!(
+                "resuming \u{201C}{name}\u{201D} was replaced by a later request"
+            )));
         }
     }
 
@@ -1481,19 +1524,24 @@ impl Driver {
             }
             // Profile file work runs off the loop, one piece at a time (see
             // `ProfileWork`).
-            UiCommand::SaveProfile(path) => self.save_profile(path),
+            // After every load and step asked for before it (LG-4).
+            UiCommand::SaveProfile(path) => self.profile_work.push_back(ProfileTurn::Save(path)),
             UiCommand::ForgetKept(index) => {
                 if index < self.kept.len() {
                     self.kept.remove(index);
                     self.push(UiUpdate::KeptChannels(self.kept_list()));
                 }
             }
-            UiCommand::LoadProfile(path) => self.profile_work.push_back(ProfileWork::Load { path }),
+            UiCommand::LoadProfile(path) => self
+                .profile_work
+                .push_back(ProfileTurn::Run(ProfileWork::Load { path })),
             UiCommand::CheckResume(path) => {
                 self.profile_work
-                    .push_back(ProfileWork::CheckResume { path });
+                    .push_back(ProfileTurn::Run(ProfileWork::CheckResume { path }));
             }
-            UiCommand::Resume(path) => self.profile_work.push_back(ProfileWork::Resume { path }),
+            UiCommand::Resume(path) => self
+                .profile_work
+                .push_back(ProfileTurn::Run(ProfileWork::Resume { path })),
             UiCommand::ListLocalAddresses => {
                 self.push(UiUpdate::LocalAddresses(local_addresses()));
             }
@@ -1522,10 +1570,11 @@ impl Driver {
             .filter_map(|id| self.listener.config(*id).cloned())
             .collect();
         profile.kept = self.kept.clone();
-        self.profile_work.push_back(ProfileWork::Save {
-            path,
-            profile: Box::new(profile),
-        });
+        self.profile_work
+            .push_back(ProfileTurn::Run(ProfileWork::Save {
+                path,
+                profile: Box::new(profile),
+            }));
     }
 
     /// Each kept channel's name and why it could not load, for the list.
@@ -1539,6 +1588,7 @@ impl Driver {
     /// Tear the workspace down and leave it empty: every Channel is stopped
     /// (§8.5) and removed, then the selection and cursors are cleared.
     fn new_profile(&mut self) {
+        self.supersede_queued_loads();
         self.queue_removal_of_all();
         self.workspace.push_back(WorkspaceStep::Clear);
     }
@@ -1974,6 +2024,60 @@ mod tests {
             });
         }
         (cmd_tx, upd_rx, ids, handle)
+    }
+
+    /// LG-4: while a start held the workspace, a second Load queued a second
+    /// registration of the same profile, so its Channels were added twice.
+    /// The later Load replaces the earlier one, and a Save sent after both
+    /// writes the one profile they leave.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_load_during_a_slow_start_replaces_the_first() {
+        let (cmd_tx, mut upd_rx, ids, handle) = slow_driver(Duration::from_secs(10), 1).await;
+        cmd_tx.send(UiCommand::Start(ids[0])).await.unwrap();
+
+        let mut profile = Profile::new("twice");
+        let mut a = udp_config(free_udp_port());
+        a.name = crate::core::ChannelName::new("A");
+        let mut b = udp_config(free_udp_port());
+        b.name = crate::core::ChannelName::new("B");
+        profile.channels = vec![a, b];
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("listener-twice-{}.toml", uuid::Uuid::new_v4()));
+        let saved = dir.join(format!(
+            "listener-twice-saved-{}.toml",
+            uuid::Uuid::new_v4()
+        ));
+        profile.save(&path).unwrap();
+
+        cmd_tx
+            .send(UiCommand::LoadProfile(path.clone()))
+            .await
+            .unwrap();
+        cmd_tx
+            .send(UiCommand::LoadProfile(path.clone()))
+            .await
+            .unwrap();
+        cmd_tx
+            .send(UiCommand::SaveProfile(saved.clone()))
+            .await
+            .unwrap();
+        let mut added = 0;
+        loop {
+            match upd_rx.recv().await.expect("the driver keeps running") {
+                UiUpdate::ChannelAdded(..) => added += 1,
+                UiUpdate::ProfileSaved(_) => break,
+                UiUpdate::ProfileError(e) if e.starts_with("Loaded") => {}
+                UiUpdate::ProfileError(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+        assert_eq!(added, 2, "the profile's Channels were registered once");
+        assert_eq!(Profile::load(&saved).unwrap().channels.len(), 2);
+
+        cmd_tx.send(UiCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&saved);
     }
 
     /// ADR-052: a Stop sent while the Channel is still starting waits its
