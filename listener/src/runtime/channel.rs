@@ -20,7 +20,7 @@
 //! - forced (§111, §113): cancel both halves at once without guaranteeing the
 //!   backlog is drained.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,7 +29,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::MatchRule;
-use crate::core::{ChannelId, RuntimeEvent};
+use crate::core::{ChannelId, RecordingTap, RuntimeEvent};
 use crate::display::{DisplayView, RenderedOutput};
 use crate::record::Recording;
 use crate::transport::{
@@ -48,6 +48,8 @@ use super::snapshot::{ChannelSnapshot, ChannelStats, PipelineRequest, StreamDelt
 /// recording. Bundled so the long `spawn_*` signatures gain one parameter, not two.
 pub(crate) struct MatchSetup {
     pub(crate) rules: Vec<MatchRule>,
+    /// The Channel's recording-fault tally, which outlives this run.
+    pub(crate) recording_faults: RecordingFaultTally,
     pub(crate) recording_settings: Option<RawRecordingSettings>,
     /// Display sibling of `recording_settings` (§50.2/§54): what a match-triggered
     /// `Record { target: Display | Both }` needs to lazily create the `.disp`.
@@ -66,12 +68,40 @@ pub(crate) struct MatchSetup {
     pub(crate) channel_name: Option<String>,
 }
 
+/// The recording faults and gaps a Channel has had, Raw then Display,
+/// counted where the pipeline raises them rather than from the event queue
+/// (LC-2). That queue is shared by every Channel and drops an event when it
+/// is full, so a summary that counted events under-reported exactly the
+/// runs that were busiest. The Channel's record holds it and each run's
+/// pipeline adds to it, so it spans reconnects.
+#[derive(Clone, Debug, Default)]
+pub struct RecordingFaultTally(Arc<[AtomicU64; 2]>);
+
+impl RecordingFaultTally {
+    pub(crate) fn note(&self, tap: RecordingTap) {
+        let slot = match tap {
+            RecordingTap::Raw => 0,
+            RecordingTap::Display => 1,
+        };
+        self.0[slot].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Faults and gaps so far, Raw then Display.
+    pub fn counts(&self) -> [u64; 2] {
+        [
+            self.0[0].load(Ordering::Relaxed),
+            self.0[1].load(Ordering::Relaxed),
+        ]
+    }
+}
+
 impl MatchSetup {
     /// No Match Rules (test-only standalone channels).
     #[cfg(test)]
     pub(crate) fn none() -> Self {
         Self {
             rules: Vec::new(),
+            recording_faults: RecordingFaultTally::default(),
             recording_settings: None,
             display_recording_settings: None,
             auto_begin_recording: false,
@@ -208,7 +238,9 @@ pub(crate) fn spawn_channel_tasks<R: DataTransportRunner>(
     // reader (§97.1, §99). No unbounded intermediate queue is introduced (§97.2).
     let (ingest_tx, ingest_rx) = mpsc::channel(caps.ingest);
 
-    let mut pipeline = ChannelPipeline::new(channel_id, caps).with_event_sender(events);
+    let mut pipeline = ChannelPipeline::new(channel_id, caps)
+        .with_event_sender(events)
+        .with_recording_fault_tally(match_setup.recording_faults.clone());
     if let Some(name) = match_setup.channel_name {
         pipeline = pipeline.with_channel_name(name);
     }

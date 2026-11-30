@@ -35,7 +35,7 @@ use super::activity::ChannelActivity;
 use super::build::{build_display_view, build_serial, build_udp, BuildError};
 use super::channel::{
     hand_off, spawn_monitored_channel, HandOffError, MatchSetup, MonitoredChannel,
-    TRANSPORT_NOTICES,
+    RecordingFaultTally, TRANSPORT_NOTICES,
 };
 use super::pipeline::{
     DisplayExtra, DisplayPause, DisplayRecordingSettings, PipelineCapacities, RawExtra,
@@ -462,6 +462,8 @@ struct ManagedChannel {
     /// from that task, so it reads the flag to keep `state()` and command
     /// validation honest. A fresh flag is installed at each `start`.
     faulted: Arc<AtomicBool>,
+    /// Recording faults and gaps over every run of this Channel (LC-2).
+    recording_faults: RecordingFaultTally,
     /// The last status the running pipeline answered, served (restamped) when a
     /// later request times out, so a briefly slow pipeline does not make the
     /// counters jump back to the retained figures. Cleared when a new run
@@ -753,6 +755,7 @@ impl Listener {
                 handle: None,
                 display_pause: None,
                 faulted: Arc::new(AtomicBool::new(false)),
+                recording_faults: RecordingFaultTally::default(),
                 last_good: Mutex::new(LastGood::default()),
                 serial_control: None,
                 reconnect_state: None,
@@ -855,6 +858,16 @@ impl Listener {
         display: crate::config::DisplayRecordingConfig,
     ) -> Result<(), OrchestratorError> {
         self.publish_checked(id, |config| config.display_recording = display)
+    }
+
+    /// The recording faults and gaps Channel `id` has had over all its runs,
+    /// Raw then Display: what the CLI's summary reports. Counted where they
+    /// happen, so none is lost with an event the queue dropped (LC-2).
+    pub fn recording_faults(&self, id: ChannelId) -> [u64; 2] {
+        self.channels
+            .get(&id)
+            .map(|channel| channel.recording_faults.counts())
+            .unwrap_or_default()
     }
 
     /// Request an on-demand snapshot of a Channel's *small* observable state (§137,
@@ -1920,6 +1933,11 @@ impl Listener {
             // until a match fires).
             MatchSetup {
                 rules: config.match_rules.clone(),
+                recording_faults: self
+                    .channels
+                    .get(&id)
+                    .map(|channel| channel.recording_faults.clone())
+                    .unwrap_or_default(),
                 recording_settings: self.recording_settings(config),
                 // ... and the Display settings a `Record { Display | Both }` needs
                 // (§54): same lazy-create-from-destination contract as Raw.

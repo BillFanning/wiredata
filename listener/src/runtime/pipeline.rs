@@ -331,6 +331,9 @@ pub struct ChannelPipeline {
     /// Reader-owned Serial stall truth. `None` for non-Serial transports.
     serial_stall_state: Option<SerialStallState>,
     events: Option<Sender<RuntimeEvent>>,
+    /// Every recording fault and gap this run raises, counted whether or not
+    /// its event reaches the queue (LC-2).
+    recording_faults: super::channel::RecordingFaultTally,
     /// Compiled find/trigger rules (§50.2, §165); empty when none are configured.
     match_rules: MatchRuleSet,
     /// Whether this run has already noted a boundary split (§50.2). Only the
@@ -548,6 +551,7 @@ impl ChannelPipeline {
             transport_health: TransportHealth::default(),
             serial_stall_state: None,
             events: None,
+            recording_faults: super::channel::RecordingFaultTally::default(),
             match_rules: MatchRuleSet::compile(&[]),
             boundary_split_noted: false,
             recent_matches: DropOldestQueue::with_capacity(RECENT_MATCHES_CAP),
@@ -647,6 +651,25 @@ impl ChannelPipeline {
     /// lives in recording/diagnostics, not the event stream.
     pub fn with_event_sender(mut self, events: Sender<RuntimeEvent>) -> Self {
         self.events = Some(events);
+        self
+    }
+
+    /// Count a recording fault in the Channel's tally, then tell observers.
+    /// The count does not depend on the event, which a full queue drops
+    /// (LC-2).
+    fn raise_recording_fault(&self, tap: RecordingTap) {
+        self.recording_faults.note(tap);
+        if let Some(events) = &self.events {
+            let _ = events.try_send(RuntimeEvent::RecordingFaulted(self.channel_id, tap));
+        }
+    }
+
+    /// Count this run's recording faults in the Channel's tally.
+    pub(crate) fn with_recording_fault_tally(
+        mut self,
+        tally: super::channel::RecordingFaultTally,
+    ) -> Self {
+        self.recording_faults = tally;
         self
     }
 
@@ -975,6 +998,9 @@ impl ChannelPipeline {
         };
         if let Some(diagnostic) = diagnostic {
             self.diagnostics.record(diagnostic);
+        }
+        if let Some(RuntimeEvent::RecordingFaulted(_, tap)) = &event {
+            self.recording_faults.note(*tap);
         }
         if let (Some(event), Some(events)) = (event, &self.events) {
             let _ = events.try_send(event);
@@ -1485,12 +1511,7 @@ impl ChannelPipeline {
                 "can't begin Raw recording: no destination is set — set one in the Raw \
                  recording setup, then press Record again",
             ));
-            if let Some(events) = &self.events {
-                let _ = events.try_send(RuntimeEvent::RecordingFaulted(
-                    self.channel_id,
-                    RecordingTap::Raw,
-                ));
-            }
+            self.raise_recording_fault(RecordingTap::Raw);
             return;
         };
         // "started" — or why it could not — arrives as a report once the first
@@ -1598,9 +1619,7 @@ impl ChannelPipeline {
                     "{what} faulted while stopping on channel {}: {why}",
                     self.channel_name
                 )));
-                if let Some(events) = &self.events {
-                    let _ = events.try_send(RuntimeEvent::RecordingFaulted(self.channel_id, tap));
-                }
+                self.raise_recording_fault(tap);
             }
         }
     }
@@ -1664,12 +1683,7 @@ impl ChannelPipeline {
                 "can't begin Display recording: no destination is set — set one in the \
                  Record Display setup, then press Record again",
             ));
-            if let Some(events) = &self.events {
-                let _ = events.try_send(RuntimeEvent::RecordingFaulted(
-                    self.channel_id,
-                    RecordingTap::Display,
-                ));
-            }
+            self.raise_recording_fault(RecordingTap::Display);
             return;
         };
         let recording = start_recording(
@@ -4851,6 +4865,19 @@ mod tests {
             "only the toggled span is recorded: {written:?}"
         );
         let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    /// LC-2: a recording fault is counted even when its event cannot be
+    /// delivered; this pipeline has no event queue at all.
+    #[tokio::test]
+    async fn a_recording_fault_is_counted_without_its_event() {
+        let cid = ChannelId::new();
+        let tally = super::super::channel::RecordingFaultTally::default();
+        let mut p =
+            pipeline(cid, PipelineCapacities::default()).with_recording_fault_tally(tally.clone());
+        p.set_display_recording(true, None).await;
+        p.set_display_recording(true, None).await;
+        assert_eq!(tally.counts(), [0, 2]);
     }
 
     #[tokio::test]

@@ -148,7 +148,7 @@ fn run_exit_status(outcome: &ShutdownOutcome, degraded: bool) -> u8 {
 
 /// The summary's note on a Channel's recording faults and gaps, Raw then
 /// Display; empty when there were none.
-fn recording_note(faults: [u32; 2]) -> String {
+fn recording_note(faults: [u64; 2]) -> String {
     let mut note = String::new();
     for (tap, count) in [("Raw", faults[0]), ("Display", faults[1])] {
         if count > 0 {
@@ -357,7 +357,6 @@ async fn run_cli(
         health,
         names,
         ids,
-        recording_faults: HashMap::new(),
     };
     let stop_reason = match start_end {
         StartEnd::CannotStart(why) => {
@@ -379,7 +378,6 @@ async fn run_cli(
     let Serving {
         mut listener,
         health,
-        recording_faults,
         ..
     } = serving;
 
@@ -403,7 +401,9 @@ async fn run_cli(
     closing.push(Closing::Out("stopped".to_owned()));
     closing.push(Closing::Out("summary:".to_owned()));
     for (id, line) in health.summary(Instant::now()) {
-        let note = recording_note(recording_faults.get(&id).copied().unwrap_or_default());
+        // From the runtime's own tally: counting RecordingFaulted events here
+        // lost those the shared queue dropped (LC-2).
+        let note = recording_note(listener.recording_faults(id));
         closing.push(Closing::Out(format!("  {line}{note}")));
     }
     let lost = event_log.lost_entries();
@@ -515,8 +515,6 @@ struct Serving {
     names: HashMap<ChannelId, String>,
     /// In start order, for the health lines and the summary.
     ids: Vec<ChannelId>,
-    /// Recording faults per Channel, raw then display, for the summary.
-    recording_faults: HashMap<ChannelId, [u32; 2]>,
 }
 
 /// A reconnect attempt's open, run off the loop, and the attempt it belongs to.
@@ -576,13 +574,6 @@ impl Serving {
                 }
                 maybe = self.events.recv() => match maybe {
                     Some(event) => {
-                        if let RuntimeEvent::RecordingFaulted(id, tap) = event {
-                            let slot = match tap {
-                                crate::core::RecordingTap::Raw => 0,
-                                crate::core::RecordingTap::Display => 1,
-                            };
-                            self.recording_faults.entry(id).or_default()[slot] += 1;
-                        }
                         if let Some(line) = format_event(&event, &self.names) {
                             console.out(line);
                         }
@@ -1014,7 +1005,6 @@ mod tests {
             health,
             names: run.names,
             ids: run.ids,
-            recording_faults: HashMap::new(),
         };
         // The first reconnect check arms GPS's retry, the next one 500 ms later
         // makes the attempt; the stop comes while its open is outstanding.
