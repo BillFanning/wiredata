@@ -3187,6 +3187,93 @@ refuses cannot be saved. Some CLI errors change from "channel 1 message 1" to
 "channel 1: message 1", and a channel the CLI used to retry for ever now stops
 it with code 2.
 
+## ADR-080 — A runner answers every command, and a channel is running only once open
+
+**Status:** Accepted 2026-11-30.
+
+**Context:** A review (core redesign, step 5) found the runner and the window
+disagreeing about a channel that had not opened. While a channel retried its open
+(ADR-074) the window counted it as running and sent live changes; the runner's
+retry wait read each one and threw it away without a result, so an edit was lost
+and its pending command was resolved only by Stop, with a message about no real
+event. The same channel, or a restart waiting behind a runner stuck in a driver
+call, read "running" at 0 msg/s. The retry countdown was anchored when the
+window read the status, not when the runner started waiting.
+
+**Decision:**
+
+- **Every command read is answered.** A runner waiting to open answers a live
+  change as failed, saying the channel has not opened and that Apply & Restart
+  applies it.
+- **The window sends live changes only to an open channel**
+  (`TalkerSupervisor::takes_live_changes`). Before the open, an edit stays in the
+  draft and shows as pending for Apply & Restart.
+- **The supervisor reports a `ChannelPhase`**: stopped, waiting for the previous
+  run, opening, retrying, or running. Only an open interface is running; the
+  row, the header, the status bar and each message's status strip say which.
+- **The runner states when it tries again**, as an instant, and the window
+  counts down to that.
+
+**Boundary:** A change made before the open is not applied to the open that
+follows. Doing so would need the supervisor's start record and the runner's
+configuration changed together, and Apply & Restart already does that with one
+action the user sees.
+
+**Alternatives considered:**
+
+- **Apply the change before the open** and retry at once: rejected, see the
+  boundary.
+- **Have the new runner report before joining its predecessor:** not needed. The
+  supervisor already holds the predecessor's control lane, which tells it the
+  restart is waiting.
+
+**Consequences:** A pending command always resolves with what happened. Some
+words change: a slow first open reads "opening", and the status bar counts
+channels starting and retrying apart from those running.
+
+---
+
+## ADR-081 — A long serial message is written in parts, and a stop ends it between them
+
+**Status:** Accepted 2026-11-30.
+
+**Context:** `WRITE_TIMEOUT` limits one write call that makes no progress, not a
+whole send. On Windows each `WriteFile` returns a partial write after 1 s and the
+loop called again while bytes trickled out; on Linux and macOS one write blocks
+for the message's whole transmit time. A 2,000-byte message at 4,800 baud takes
+about 4 s, so a stop during it overran `STOP_LIMIT`, and the CLI reported a send
+blocked in the operating system and exited 4 although the port was sending
+normally.
+
+**Decision:**
+
+- A serial message is written in parts of about 100 ms on the wire, at least 16
+  and at most 1024 bytes.
+- Between parts the runner reads its own command queue. A Stop ends the send
+  there; any other command read on the way is held and carried out first, in the
+  order it came.
+- A message a stop cut short counts as possibly partial (§4.4), and the log says
+  how many of its bytes were sent. It is not a send failure.
+
+**Boundary:** A message that fits in one part goes out in one call, as before,
+so its timing on the wire is unchanged; a longer one may show a gap between parts
+on a driver that completes each write only once it is sent. On Linux and macOS a
+write that has started still blocks until its part is in the driver's buffer, so
+a flow-control stall that begins inside a part holds the stop for as long as it
+lasts. UDP sends one datagram per call and is unchanged.
+
+**Alternatives considered:**
+
+- **A shared stop flag set by the owner:** rejected. It needs a new handle beside
+  the command channel in the CLI and the supervisor, while the runner can read
+  the queue it already owns.
+- **Non-blocking serial writes:** would close the stall gap in the boundary, but
+  the `serialport` crate does not offer them.
+
+**Consequences:** A stop waits for one part, so `STOP_LIMIT` holds for a long
+message at a low baud rate. The device may receive the start of a message
+without its end, which the log records.
+
 ## Open questions
 
 The following decisions are deferred until the relevant module is written. They are recorded here so they are not forgotten and so the eventual decision (in a future ADR or commit) can reference the context.
