@@ -108,7 +108,7 @@ impl ColorScheme {
     }
 
     /// A stable token for persisting the preset in a profile. The scheme bundles fg+bg,
-    /// so it round-trips as one token (stored in `DisplayViewConfig.foreground_color`)
+    /// so it round-trips as one token (stored in `DisplayViewConfig.color_scheme`)
     /// rather than two free color strings. Pairs with [`from_name`](Self::from_name).
     pub(super) fn name(self) -> &'static str {
         match self {

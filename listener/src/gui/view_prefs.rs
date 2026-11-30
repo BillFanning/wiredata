@@ -12,7 +12,7 @@
 //! `ColorScheme::name`), not free strings.
 
 use crate::config::schema::{DisplayViewConfig, HexGrouping};
-use crate::display::{CharacterRendering, DisplayMode};
+use crate::display::{CharacterRendering, DisplayEncoding, DisplayMode};
 
 use super::widgets::ColorScheme;
 use wiredata_ui::fonts::MonoFont;
@@ -72,6 +72,11 @@ pub(crate) struct ViewPrefs {
     pub font_text: String,
     pub mono: MonoFont,
     pub colors: ColorScheme,
+    /// How bytes are decoded into characters (§47): the profile's, so the
+    /// screen shows what the Display recording writes. The views always
+    /// decoded UTF-8, so a profile set to Latin-1 showed UTF-8 on screen and
+    /// wrote Latin-1 to the `.disp` (LC-4).
+    pub encoding: DisplayEncoding,
     /// Hex byte grouping and line length (§45). Only the Hex mode reads it, but
     /// it persists regardless, so switching modes back and forth does not lose
     /// the setting.
@@ -93,6 +98,7 @@ impl Default for ViewPrefs {
             font_text: format!("{DEFAULT_FONT_SIZE:.0}"),
             mono: MonoFont::Cascadia,
             colors: ColorScheme::BlackOnWhite,
+            encoding: DisplayEncoding::Utf8,
             hex_grouping: HexGrouping::default(),
             scroll_buffer_bytes: DEFAULT_SCROLL_BUFFER_BYTES,
         }
@@ -108,6 +114,7 @@ impl ViewPrefs {
             && self.font_size == other.font_size
             && self.mono == other.mono
             && self.colors == other.colors
+            && self.encoding == other.encoding
             && self.hex_grouping == other.hex_grouping
             && self.scroll_buffer_bytes == other.scroll_buffer_bytes
     }
@@ -132,7 +139,8 @@ impl ViewPrefs {
             font_size,
             font_text: format!("{font_size:.0}"),
             mono: MonoFont::from_name(view.font.as_deref()),
-            colors: ColorScheme::from_name(view.foreground_color.as_deref()),
+            colors: ColorScheme::from_name(view.color_scheme.as_deref()),
+            encoding: view.encoding,
             hex_grouping: view.hex_grouping,
             scroll_buffer_bytes,
         }
@@ -153,7 +161,8 @@ fn apply_to_view(prefs: &ViewPrefs, view: &mut DisplayViewConfig) {
     view.character_rendering = prefs.chars;
     view.font_size = Some(prefs.font_size);
     view.font = Some(prefs.mono.name().to_string());
-    view.foreground_color = Some(prefs.colors.name().to_string());
+    view.color_scheme = Some(prefs.colors.name().to_string());
+    view.encoding = prefs.encoding;
     view.hex_grouping = prefs.hex_grouping;
 }
 
@@ -161,6 +170,33 @@ fn apply_to_view(prefs: &ViewPrefs, view: &mut DisplayViewConfig) {
 mod tests {
     use super::*;
     use crate::config::templates;
+
+    /// LC-4: the view decodes with the profile's encoding, the one the
+    /// Display recording uses, and saving keeps it.
+    #[test]
+    fn the_view_uses_the_profiles_encoding() {
+        let mut config = templates::udp_template();
+        config.display.view.encoding = DisplayEncoding::Latin1;
+        let prefs = ViewPrefs::from_config(&config);
+        assert_eq!(prefs.encoding, DisplayEncoding::Latin1);
+        let mut saved = templates::udp_template();
+        prefs.apply_to_config(&mut saved);
+        assert_eq!(saved.display.view.encoding, DisplayEncoding::Latin1);
+    }
+
+    /// LC-4: the colour scheme was stored under `foreground_color`; that key
+    /// still reads, and a save writes `color_scheme`.
+    #[test]
+    fn the_colour_scheme_reads_its_old_key_and_saves_its_new_one() {
+        let mut view = DisplayViewConfig::default();
+        view.color_scheme = Some("GreenOnBlack".to_owned());
+        let written = toml::to_string(&view).unwrap();
+        assert!(written.contains("color_scheme"), "{written}");
+        assert!(!written.contains("foreground_color"), "{written}");
+        let old = written.replace("color_scheme", "foreground_color");
+        let read: DisplayViewConfig = toml::from_str(&old).unwrap();
+        assert_eq!(read.color_scheme.as_deref(), Some("GreenOnBlack"));
+    }
 
     /// LG-7: a scroll buffer outside the presets' range is shown and saved
     /// as it is, not clamped and silently rewritten on the next edit.

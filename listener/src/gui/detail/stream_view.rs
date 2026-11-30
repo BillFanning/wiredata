@@ -6,8 +6,8 @@
 
 use crate::core::ChannelId;
 use crate::display::{
-    AnnotationPlacement, CharacterRendering, DisplayEncoding, DisplayMode, DisplayView,
-    RenderAnnotation, StreamRenderer, WrappingMode,
+    AnnotationPlacement, CharacterRendering, DisplayMode, DisplayView, RenderAnnotation,
+    StreamRenderer, WrappingMode,
 };
 
 use super::super::bridge::UiCommand;
@@ -352,7 +352,8 @@ pub(in crate::gui) fn show_stream_rows(
     let hex_grouping = prefs.hex_grouping;
     let mut renderer = DisplayView {
         mode: msg_mode,
-        encoding: DisplayEncoding::Utf8,
+        // The profile's encoding, which the Display recording also uses (LC-4).
+        encoding: prefs.encoding,
         character_rendering: msg_chars,
         wrapping: WrappingMode::NoWrap,
         wrap_width: None,
@@ -1053,7 +1054,7 @@ mod tests {
     fn view(mode: DisplayMode) -> DisplayView {
         DisplayView {
             mode,
-            encoding: DisplayEncoding::Utf8,
+            encoding: crate::display::DisplayEncoding::Utf8,
             character_rendering: CharacterRendering::Native,
             wrapping: WrappingMode::NoWrap,
             wrap_width: None,

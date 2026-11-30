@@ -194,8 +194,10 @@ pub struct DisplayViewConfig {
     /// (`#[serde(default)]`), so profiles written before this field round-trip (§78).
     #[serde(default)]
     pub font_size: Option<f32>,
-    #[serde(default)]
-    pub foreground_color: Option<String>,
+    /// The colour scheme's name, such as `BlackOnWhite`. It was written as
+    /// `foreground_color`, which it never was (LC-4); that key still reads.
+    #[serde(default, alias = "foreground_color")]
+    pub color_scheme: Option<String>,
     #[serde(default)]
     pub background_color: Option<String>,
     pub wrapping: WrappingMode,
@@ -215,7 +217,7 @@ impl Default for DisplayViewConfig {
             character_rendering: CharacterRendering::Glyph,
             font: None,
             font_size: None,
-            foreground_color: None,
+            color_scheme: None,
             background_color: None,
             wrapping: WrappingMode::NoWrap,
             hex_grouping: HexGrouping::default(),
