@@ -179,7 +179,9 @@ When the platform supplies a local-data directory, the GUI file destination is
 its fixed `talker/logs` location. Otherwise file logging and **Open folder** are
 unavailable. Open folder creates the directory if needed and invokes the
 platform folder opener on a separate, single-in-flight helper thread. It waits
-there for the opener's result so a non-zero exit remains visible and retryable.
+there for the opener's result so a non-zero exit remains visible and retryable,
+except on Windows, where explorer.exe exits non-zero even when the folder opens,
+so a successful start is the result there (correction, 2026-11-30).
 The action never enables file logging and never occupies the UI or file-worker
 thread. GUI files rotate daily by time and have no retention or disk-use bound.
 

@@ -98,19 +98,25 @@ fn create_and_open_directory(path: &Path) -> anyhow::Result<()> {
     launch_directory(path)
 }
 
+/// explorer.exe hands the request to the running shell and exits with code 1
+/// even when the folder opens, so its exit code says nothing: judged by it,
+/// every Open folder that worked was reported as failed (TI-1). Starting it
+/// is the success there is to check.
 #[cfg(target_os = "windows")]
 fn launch_directory(path: &Path) -> anyhow::Result<()> {
-    launch("explorer.exe", path)
+    launch("explorer.exe", path).map(drop)
 }
 
+/// `open` exits 0 when the folder opens.
 #[cfg(target_os = "macos")]
 fn launch_directory(path: &Path) -> anyhow::Result<()> {
-    launch("open", path)
+    succeeded(launch("open", path)?, path)
 }
 
+/// `xdg-open` exits 0 when the folder opens.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn launch_directory(path: &Path) -> anyhow::Result<()> {
-    launch("xdg-open", path)
+    succeeded(launch("xdg-open", path)?, path)
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
@@ -118,12 +124,18 @@ fn launch_directory(_path: &Path) -> anyhow::Result<()> {
     anyhow::bail!("opening a folder is not supported on this platform")
 }
 
+/// Run a folder opener on `path` and wait for it.
 #[cfg(any(target_os = "windows", target_os = "macos", unix))]
-fn launch(program: &str, path: &Path) -> anyhow::Result<()> {
-    let status = Command::new(program)
+fn launch(program: &str, path: &Path) -> anyhow::Result<std::process::ExitStatus> {
+    Command::new(program)
         .arg(path.as_os_str())
         .status()
-        .with_context(|| format!("opening the log folder {}", path.display()))?;
+        .with_context(|| format!("opening the log folder {}", path.display()))
+}
+
+/// An opener whose exit code says whether the folder opened.
+#[cfg(all(unix, not(target_os = "windows")))]
+fn succeeded(status: std::process::ExitStatus, path: &Path) -> anyhow::Result<()> {
     anyhow::ensure!(
         status.success(),
         "opening the log folder {} returned {status}",
