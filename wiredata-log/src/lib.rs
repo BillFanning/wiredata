@@ -4,7 +4,7 @@
 //! flushing, rotating and closing the file happen only on a dedicated worker
 //! behind a bounded, non-blocking handoff. When that handoff is full the event is
 //! dropped and counted, and the worker writes a gap line once the records queued
-//! ahead of the loss have drained. A failed open or write is published as a
+//! ahead of the loss are written, with the time of the first loss it covers. A failed open or write is published as a
 //! state the application shows; it never stops the application.
 //!
 //! The crate owns only that mechanism, plus rotation. It never deletes a log
@@ -19,7 +19,7 @@ use std::{
         Arc, Mutex, RwLock,
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::Context;
@@ -274,7 +274,8 @@ pub struct FileSink {
 /// Start a file-log worker, with no file open yet.
 ///
 /// `label` names the application in the worker thread's name and in gap lines,
-/// such as "--- Talker file log gap: 3 earlier log entries were not saved. ---".
+/// such as "--- Talker file log gap: 3 earlier log entries were not saved; the
+/// first was lost at 2026-11-30T17:22:03.512-05:00. ---".
 pub fn spawn(label: &'static str) -> anyhow::Result<FileSink> {
     spawn_with(
         label,
@@ -405,6 +406,7 @@ fn run_worker(
                                 generation,
                                 writer: opened,
                                 marker_baseline: 0,
+                                marker_wait: None,
                                 drops,
                             });
                             accepting.store(true, Ordering::Release);
@@ -484,6 +486,7 @@ fn run_worker(
                         if event.generation == active.generation {
                             active.writer.write_all(&event.bytes)?;
                         }
+                        note_record_taken(active);
                         write_ready_gap_markers(&events, active)?;
                         Ok(())
                     })();
@@ -510,6 +513,12 @@ struct ActiveFile {
     writer: FileWriter,
     drops: Arc<GenerationDrops>,
     marker_baseline: u64,
+    /// The claimed marker target, and how many queued records are still to
+    /// be written before it. They were queued when the loss was claimed, so
+    /// they were accepted before it, and the line follows them. Waiting for
+    /// an empty queue instead held the line until a flood ended, possibly
+    /// hours later (SH-7).
+    marker_wait: Option<(u64, usize)>,
 }
 
 struct GenerationDrops {
@@ -528,6 +537,11 @@ struct GenerationDropState {
     /// emptiness. Later losses go to `pending_target`, so their marker cannot
     /// move ahead of the records that were queued before them.
     claimed_target: Option<u64>,
+    /// When the first loss of the pending batch, and of the claimed one,
+    /// happened: the gap line says it, so a reader can place the loss
+    /// (talker ADR-067).
+    pending_since: Option<SystemTime>,
+    claimed_since: Option<SystemTime>,
     closed: bool,
 }
 
@@ -539,6 +553,8 @@ impl GenerationDrops {
                 total: 0,
                 pending_target: None,
                 claimed_target: None,
+                pending_since: None,
+                claimed_since: None,
                 closed: false,
             }),
         }
@@ -549,21 +565,27 @@ impl GenerationDrops {
         lock_generation_drop_state(&self.state).total
     }
 
-    fn claim_marker_target(&self) -> Option<u64> {
+    /// The claimed marker target and when its first loss happened.
+    fn claim_marker_target(&self) -> Option<(u64, Option<SystemTime>)> {
         let mut state = lock_generation_drop_state(&self.state);
         if state.claimed_target.is_none() {
             state.claimed_target = state.pending_target.take();
+            state.claimed_since = state.pending_since.take();
         }
-        state.claimed_target
+        state
+            .claimed_target
+            .map(|target| (target, state.claimed_since))
     }
 
-    /// Close this generation and return the complete, now-stable drop count.
-    fn close(&self) -> u64 {
+    /// Close this generation and return the complete, now-stable drop count,
+    /// and when the earliest loss not yet marked happened.
+    fn close(&self) -> (u64, Option<SystemTime>) {
         let mut state = lock_generation_drop_state(&self.state);
         state.closed = true;
         state.pending_target = None;
         state.claimed_target = None;
-        state.total
+        let since = state.claimed_since.take().or(state.pending_since.take());
+        (state.total, since)
     }
 
     /// Release one fixed marker batch and report whether loss arrived while it
@@ -572,6 +594,7 @@ impl GenerationDrops {
         let mut state = lock_generation_drop_state(&self.state);
         debug_assert_eq!(state.claimed_target, Some(target));
         state.claimed_target = None;
+        state.claimed_since = None;
         !state.closed && state.pending_target.is_some()
     }
 }
@@ -590,13 +613,13 @@ fn finish_file(
 ) -> io::Result<()> {
     let result = match file.as_mut() {
         Some(active) => (|| {
-            let final_drop_target = active.drops.close();
+            let (final_drop_target, since) = active.drops.close();
             for event in events.try_iter() {
                 if event.generation == active.generation {
                     active.writer.write_all(&event.bytes)?;
                 }
             }
-            write_gap_marker(active, final_drop_target)?;
+            write_gap_marker(active, final_drop_target, since)?;
             active.writer.flush()
         })(),
         None => {
@@ -608,37 +631,57 @@ fn finish_file(
     result
 }
 
-/// Write every marker batch whose causal queue records have already drained.
+/// Write every marker batch whose records ahead have been written.
 ///
-/// The target is copied before checking queue emptiness. A later loss therefore
-/// belongs to a later target and cannot place its marker before the accepted
-/// record that filled the queue ahead of it.
+/// When a target is first claimed, the records then queued were accepted
+/// before its loss, and its marker waits for them alone, counted down as the
+/// worker takes them; a later loss belongs to a later target. The marker
+/// therefore never comes before a record accepted ahead of its loss, and is
+/// not held up by records accepted after it (SH-7).
 fn write_ready_gap_markers(
     events: &crossbeam_channel::Receiver<FileEvent>,
     active: &mut ActiveFile,
 ) -> io::Result<()> {
     loop {
-        let Some(target) = active.drops.claim_marker_target() else {
+        let Some((target, since)) = active.drops.claim_marker_target() else {
             return Ok(());
         };
-        if !events.is_empty() {
+        let ahead = match active.marker_wait {
+            Some((waiting, ahead)) if waiting == target => ahead,
+            _ => events.len(),
+        };
+        if ahead > 0 {
+            active.marker_wait = Some((target, ahead));
             return Ok(());
         }
+        active.marker_wait = None;
 
-        write_gap_marker(active, target)?;
+        write_gap_marker(active, target, since)?;
         if !active.drops.marker_written(target) {
             return Ok(());
         }
     }
 }
 
-fn write_gap_marker(active: &mut ActiveFile, target: u64) -> io::Result<()> {
+/// One queued record was taken off the queue: one fewer ahead of a waiting
+/// marker.
+fn note_record_taken(active: &mut ActiveFile) {
+    if let Some((_, ahead)) = active.marker_wait.as_mut() {
+        *ahead = ahead.saturating_sub(1);
+    }
+}
+
+fn write_gap_marker(
+    active: &mut ActiveFile,
+    target: u64,
+    since: Option<SystemTime>,
+) -> io::Result<()> {
     let delta = target.saturating_sub(active.marker_baseline);
     if delta == 0 {
         return Ok(());
     }
 
-    let marker = gap_marker_line(active.label, delta);
+    let marker = gap_marker_line(active.label, delta, since);
     active.writer.write_all(marker.as_bytes())?;
     active.marker_baseline = target;
     Ok(())
@@ -650,12 +693,41 @@ fn close_active_file(file: &mut Option<ActiveFile>) {
     }
 }
 
-fn gap_marker_line(label: &str, dropped: u64) -> String {
-    if dropped == 1 {
-        format!("--- {label} file log gap: 1 earlier log entry was not saved. ---\n")
+fn gap_marker_line(label: &str, dropped: u64, since: Option<SystemTime>) -> String {
+    let what = if dropped == 1 {
+        "1 earlier log entry was not saved".to_owned()
     } else {
-        format!("--- {label} file log gap: {dropped} earlier log entries were not saved. ---\n")
-    }
+        format!("{dropped} earlier log entries were not saved")
+    };
+    let when = since
+        .map(|at| format!("; the first was lost at {}", local_iso(at)))
+        .unwrap_or_default();
+    format!("--- {label} file log gap: {what}{when}. ---\n")
+}
+
+/// `at` as ISO 8601 local time with milliseconds and the zone's offset, as
+/// both applications stamp their log lines (talker ADR-067), such as
+/// `2026-11-30T17:22:03.512-05:00`.
+fn local_iso(at: SystemTime) -> String {
+    let Ok(at) = jiff::Timestamp::try_from(at) else {
+        return "an unknown time".to_owned();
+    };
+    let offset = jiff::tz::TimeZone::system().to_offset(at);
+    let t = offset.to_datetime(at);
+    let minutes = offset.seconds().unsigned_abs() / 60;
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}{}{:02}:{:02}",
+        t.year(),
+        t.month(),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second(),
+        t.subsec_nanosecond() / 1_000_000,
+        if offset.seconds() < 0 { '-' } else { '+' },
+        minutes / 60,
+        minutes % 60
+    )
 }
 
 fn lock_state(state: &Mutex<FileLogState>) -> std::sync::MutexGuard<'_, FileLogState> {
@@ -837,6 +909,9 @@ fn record_full_queue_drop(
         state.total += 1;
         dropped_events.fetch_add(1, Ordering::Relaxed);
         let should_notify = state.pending_target.is_none() && state.claimed_target.is_none();
+        if state.pending_target.is_none() {
+            state.pending_since = Some(SystemTime::now());
+        }
         state.pending_target = Some(state.total);
         should_notify
     };
@@ -939,8 +1014,22 @@ mod tests {
         super::spawn_with_capacity(LABEL, open, cap)
     }
 
+    /// A gap line as the tests compare it: without its time, which
+    /// [`untimed`] takes out of what was written.
     fn gap_marker_line(dropped: u64) -> String {
-        super::gap_marker_line(LABEL, dropped)
+        super::gap_marker_line(LABEL, dropped, None)
+    }
+
+    /// What `written` holds, with each gap line's time taken out.
+    fn untimed(written: &Mutex<Vec<u8>>) -> String {
+        let mut text = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+        while let Some(start) = text.find("; the first was lost at ") {
+            let end = text[start..]
+                .find(". ---")
+                .map_or(text.len(), |end| start + end);
+            text.replace_range(start..end, "");
+        }
+        text
     }
 
     fn config() -> LogFileConfig {
@@ -1039,7 +1128,7 @@ mod tests {
     fn wait_for_text(written: &Mutex<Vec<u8>>, wanted: &str) -> String {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let text = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+            let text = untimed(&written);
             if text.contains(wanted) {
                 return text;
             }
@@ -1169,7 +1258,7 @@ mod tests {
         });
 
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
-        let text = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+        let text = untimed(&written);
         assert!(text.contains("written after retry"), "{text}");
     }
 
@@ -1218,7 +1307,7 @@ mod tests {
             matches!(state, FileLogState::Disabled)
         });
 
-        let text = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+        let text = untimed(&written);
         assert!(text.contains("accepted by the final destination"), "{text}");
     }
 
@@ -1333,7 +1422,7 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let text = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+            let text = untimed(&written);
             if text.contains("trace at trace threshold") {
                 assert!(text.contains("info at info threshold"));
                 assert!(text.contains("debug at debug threshold"));
@@ -1529,7 +1618,7 @@ mod tests {
             &dropped_events,
             &commands,
         );
-        assert_eq!(before_close.close(), 1);
+        assert_eq!(before_close.close().0, 1);
         assert_eq!(dropped_events.load(Ordering::Relaxed), 1);
         assert!(matches!(
             command_receiver.try_recv(),
@@ -1537,7 +1626,7 @@ mod tests {
         ));
 
         let after_close = Arc::new(GenerationDrops::new(1));
-        assert_eq!(after_close.close(), 0);
+        assert_eq!(after_close.close().0, 0);
         record_full_queue_drop(
             &accepting,
             &current_generation,
@@ -1567,7 +1656,7 @@ mod tests {
             &dropped_events,
             &commands,
         );
-        let first_target = drops.claim_marker_target().unwrap();
+        let (first_target, _) = drops.claim_marker_target().unwrap();
         assert_eq!(first_target, 1);
         assert!(matches!(
             command_receiver.try_recv(),
@@ -1586,7 +1675,10 @@ mod tests {
             &commands,
         );
         assert_eq!(drops.dropped(), 2);
-        assert_eq!(drops.claim_marker_target(), Some(first_target));
+        assert_eq!(
+            drops.claim_marker_target().map(|(t, _)| t),
+            Some(first_target)
+        );
         assert_eq!(
             lock_generation_drop_state(&drops.state).pending_target,
             Some(2)
@@ -1594,7 +1686,7 @@ mod tests {
         assert!(command_receiver.try_recv().is_err());
 
         assert!(drops.marker_written(first_target));
-        assert_eq!(drops.claim_marker_target(), Some(2));
+        assert_eq!(drops.claim_marker_target().map(|(t, _)| t), Some(2));
         assert!(!drops.marker_written(2));
         assert_eq!(drops.claim_marker_target(), None);
     }
@@ -1636,6 +1728,100 @@ mod tests {
             text,
             format!("block first record\naccepted queued record\n{marker}")
         );
+    }
+
+    /// SH-7: under a flood the queue never empties, and the gap line waited
+    /// for it to, coming after records accepted later than the loss. It now
+    /// follows the records that were ahead of the loss, and says when the
+    /// loss happened.
+    #[test]
+    fn a_gap_line_follows_the_records_ahead_of_the_loss_even_in_a_flood() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (started_tx, started_rx) = crossbeam_channel::unbounded();
+        let (release_tx, release_rx) = crossbeam_channel::unbounded();
+        let worker_written = Arc::clone(&written);
+        let sink = spawn_with_capacity(
+            Box::new(move |_| {
+                Ok(Box::new(GatedWriter {
+                    bytes: Arc::clone(&worker_written),
+                    started: started_tx.clone(),
+                    releases: release_rx.clone(),
+                }))
+            }),
+            2,
+        )
+        .unwrap();
+        sink.toggle.enable(config()).unwrap();
+        wait_for_state(&sink.toggle, |state| {
+            matches!(state, FileLogState::Enabled { .. })
+        });
+
+        emit(
+            &sink.writer,
+            b"block first
+",
+        );
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("file worker did not enter the gated write");
+        emit(
+            &sink.writer,
+            b"block ahead one
+",
+        );
+        emit(
+            &sink.writer,
+            b"ahead two
+",
+        );
+        emit(
+            &sink.writer,
+            b"lost
+",
+        );
+        assert_eq!(sink.toggle.dropped_events(), 1);
+        release_tx.send(()).unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("file worker did not take the next record");
+        // Keep the queue from emptying: a record accepted after the loss.
+        emit(
+            &sink.writer,
+            b"after the loss
+",
+        );
+        release_tx.send(()).unwrap();
+
+        let text = wait_for_text(
+            &written,
+            "after the loss
+",
+        );
+        let marker = gap_marker_line(1);
+        assert_eq!(
+            text,
+            format!(
+                "block first
+block ahead one
+ahead two
+{marker}after the loss
+"
+            )
+        );
+        let raw = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+        assert!(
+            raw.contains("1 earlier log entry was not saved; the first was lost at 20"),
+            "{raw}"
+        );
+    }
+
+    /// The time on a gap line is local, to the millisecond, with its offset.
+    #[test]
+    fn a_gap_line_time_is_iso_8601_with_its_offset() {
+        let text = super::local_iso(SystemTime::now());
+        assert_eq!(text.len(), "2026-11-30T17:22:03.512-05:00".len(), "{text}");
+        assert_eq!(&text[10..11], "T", "{text}");
+        assert!(matches!(&text[23..24], "+" | "-"), "{text}");
     }
 
     #[test]
@@ -1689,7 +1875,7 @@ mod tests {
         );
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let text = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+            let text = untimed(&written);
             if text == expected {
                 break;
             }
@@ -1741,7 +1927,7 @@ mod tests {
         });
 
         let marker = gap_marker_line(1);
-        let text = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+        let text = untimed(&written);
         assert_eq!(
             text,
             format!("block before disable\naccepted tail\n{marker}")
@@ -1781,7 +1967,7 @@ mod tests {
         shutdown.join().unwrap();
 
         let marker = gap_marker_line(1);
-        let text = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+        let text = untimed(&written);
         assert_eq!(
             text,
             format!("block before shutdown\naccepted shutdown tail\n{marker}")
@@ -1866,7 +2052,7 @@ mod tests {
         });
 
         assert_eq!(sink.toggle.dropped_events(), 3);
-        let text = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+        let text = untimed(&written);
         assert_eq!(text.matches(&gap_marker_line(1)).count(), 1, "{text}");
         assert_eq!(text.matches(&gap_marker_line(2)).count(), 1, "{text}");
     }
@@ -1917,8 +2103,8 @@ mod tests {
             matches!(state, FileLogState::Disabled)
         });
 
-        let first = String::from_utf8_lossy(&first_file.lock().unwrap()).into_owned();
-        let second = String::from_utf8_lossy(&second_file.lock().unwrap()).into_owned();
+        let first = untimed(&first_file);
+        let second = untimed(&second_file);
         assert!(first.contains(&gap_marker_line(1)), "{first}");
         assert_eq!(second, "fresh file record\n");
         assert_eq!(sink.toggle.dropped_events(), 1);
@@ -1946,7 +2132,7 @@ mod tests {
             matches!(state, FileLogState::Disabled)
         });
 
-        let text = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+        let text = untimed(&written);
         assert!(text.contains("first accepted record"), "{text}");
         assert!(text.contains("tail record"), "{text}");
     }
@@ -1996,7 +2182,7 @@ mod tests {
         }
         drop(sink.guard);
 
-        let text = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+        let text = untimed(&written);
         assert!(text.contains("last event before shutdown"), "{text}");
     }
 
@@ -2051,7 +2237,7 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let text = String::from_utf8_lossy(&second_file.lock().unwrap()).into_owned();
+            let text = untimed(&second_file);
             if text.contains("belongs to new session") {
                 assert!(!text.contains("belongs to old session"), "{text}");
                 assert!(!text.contains("late old-generation record"), "{text}");
@@ -2116,7 +2302,7 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let text = String::from_utf8_lossy(&second_file.lock().unwrap()).into_owned();
+            let text = untimed(&second_file);
             if text.contains("fresh record") {
                 assert!(!text.contains("stale queued record"));
                 break;
@@ -2229,7 +2415,7 @@ mod tests {
                 let _ = self.record_started.send(());
                 let _ = self.record_release.recv();
             }
-            if self.first_marker && buf.starts_with(b"--- Talker file log gap:") {
+            if self.first_marker && buf.starts_with(b"--- Talker file log gap") {
                 self.first_marker = false;
                 let _ = self.marker_started.send(());
                 let _ = self.marker_release.recv();
@@ -2254,7 +2440,7 @@ mod tests {
                 let _ = self.started.send(());
                 let _ = self.releases.recv();
             }
-            if buf.starts_with(b"--- Talker file log gap:") {
+            if buf.starts_with(b"--- Talker file log gap") {
                 return Err(io::Error::other("marker denied"));
             }
             Ok(buf.len())
