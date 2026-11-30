@@ -62,6 +62,8 @@ pub struct ListenerRunSummary {
     pub total_bytes: u64,
     pub chunk_shape: ChunkShape,
     pub match_boundary_saves: u64,
+    /// Reads cut off at the match firing limit (§50.2, LR-6).
+    pub match_limit_hits: u64,
     pub diagnostics_events: usize,
     pub diagnostics_warnings: usize,
     pub diagnostics_errors: usize,
@@ -102,6 +104,7 @@ impl ListenerRunSummary {
             total_bytes: snapshot.map_or(0, |snap| snap.activity.total_bytes),
             chunk_shape: snapshot.map_or_else(ChunkShape::default, |snap| snap.chunk_shape),
             match_boundary_saves: snapshot.map_or(0, |snap| snap.match_boundary_saves),
+            match_limit_hits: snapshot.map_or(0, |snap| snap.match_limit_hits),
             diagnostics_events: snapshot.map_or(0, |snap| snap.diagnostics.events.len()),
             diagnostics_warnings: snapshot.map_or(0, |snap| snap.diagnostics.warnings.len()),
             diagnostics_errors: snapshot.map_or(0, |snap| snap.diagnostics.errors.len()),
@@ -177,6 +180,7 @@ impl ListenerRunSummary {
         write_byte_histogram(&mut out, "chunk_size", self.chunk_shape.sizes);
         write_duration_histogram(&mut out, "inter_read_gap", self.chunk_shape.inter_read_gaps);
         let _ = writeln!(out, "match_boundary_saves={}", self.match_boundary_saves);
+        let _ = writeln!(out, "match_limit_hits={}", self.match_limit_hits);
         let _ = writeln!(out, "diagnostic_events={}", self.diagnostics_events);
         let _ = writeln!(out, "diagnostic_warnings={}", self.diagnostics_warnings);
         let _ = writeln!(out, "diagnostic_errors={}", self.diagnostics_errors);
@@ -421,6 +425,7 @@ mod tests {
             total_bytes: 1_024,
             chunk_shape,
             match_boundary_saves: 2,
+            match_limit_hits: 3,
             diagnostics_events: 3,
             diagnostics_warnings: 1,
             diagnostics_errors: 0,

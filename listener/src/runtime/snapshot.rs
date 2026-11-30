@@ -212,6 +212,10 @@ pub struct ChannelStats {
     /// rising count tells an operator that read boundaries are routinely splitting
     /// the patterns they search for (the "how often").
     pub match_boundary_saves: u64,
+    /// Reads that matched more often than one read may fire (§50.2): the
+    /// matches past the limit in each were not acted on. The warning names
+    /// the first; this counts them all (LR-6).
+    pub match_limit_hits: u64,
     /// Delay from the transport's post-read timestamp (captured before payload
     /// copying) until the pipeline began processing the chunk.
     pub ingest_delay: DurationHistogram,
@@ -284,6 +288,8 @@ pub struct ChannelSnapshot {
     /// a read-chunk boundary (§50.2). The aggregate "how often" of the cross-chunk
     /// measurement; per-occurrence detail (where/why) is in `diagnostics`.
     pub match_boundary_saves: u64,
+    /// Reads cut off at the firing limit; see [`ChannelStats::match_limit_hits`].
+    pub match_limit_hits: u64,
     /// Transport post-read to pipeline-start delay; see [`ChannelStats::ingest_delay`].
     pub ingest_delay: DurationHistogram,
     /// Approximate last-ten-seconds view; see [`ChannelStats::recent_ingest_delay`].

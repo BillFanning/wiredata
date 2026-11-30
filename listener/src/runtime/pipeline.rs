@@ -1440,7 +1440,8 @@ impl ChannelPipeline {
         self.diagnostics.record(Diagnostic::warning(format!(
             "one read on channel {} matched the match rules more than {} times. The \
              matches after that many, later in the read, were not acted on. Later \
-             reads like this are counted, not listed",
+             reads like this are counted, not listed; the count is in the channel's \
+             run summary",
             self.channel_name,
             thousands(super::matchrule::MAX_FIRINGS_PER_READ as u64)
         )));
@@ -2098,6 +2099,7 @@ impl ChannelPipeline {
             display_recording_status: self.recording_status(RecordingTap::Display),
             display_paused: self.display_pause.is_paused(),
             match_boundary_saves: self.match_rules.boundary_saves(),
+            match_limit_hits: self.match_rules.limit_hits(),
             ingest_delay: self.ingest_delay,
             recent_ingest_delay: self.recent_ingest_delay.snapshot_at(now),
             ingest_processing: self.ingest_processing,
@@ -2208,6 +2210,7 @@ impl ChannelPipeline {
             activity: self.activity.snapshot(now),
             matches: self.recent_matches.iter().cloned().collect(),
             match_boundary_saves: self.match_rules.boundary_saves(),
+            match_limit_hits: self.match_rules.limit_hits(),
             ingest_delay: self.ingest_delay,
             recent_ingest_delay: self.recent_ingest_delay.snapshot_at(now),
             ingest_processing: self.ingest_processing,
@@ -3830,6 +3833,29 @@ mod tests {
         );
         assert!(text.contains("channel=GPS"), "{text}");
         assert!(text.contains(&cid.to_string()), "{text}");
+    }
+
+    /// LR-6: every read cut off at the firing limit is counted where an
+    /// operator can see it; the warning names only the first.
+    #[test]
+    fn every_read_cut_off_at_the_firing_limit_is_counted() {
+        let cid = ChannelId::new();
+        let rules: Vec<MatchRule> = (0..64)
+            .map(|i| byte_rule(&i.to_string(), b"A", Vec::new()))
+            .collect();
+        let mut p = pipeline(cid, PipelineCapacities::default()).with_match_rules(&rules);
+        for _ in 0..3 {
+            p.ingest(bytes_chunk(cid, &[b'A'; 4_096]));
+        }
+        p.ingest(bytes_chunk(cid, b"A"));
+        assert_eq!(p.snapshot().match_limit_hits, 3);
+        assert_eq!(p.stats().match_limit_hits, 3);
+        let warnings = p
+            .diagnostics()
+            .warnings()
+            .filter(|d| d.message.contains("more than"))
+            .count();
+        assert_eq!(warnings, 1, "named once a run");
     }
 
     #[test]

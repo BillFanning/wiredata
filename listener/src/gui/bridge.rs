@@ -3310,6 +3310,7 @@ mod tests {
                 display_recording: None,
                 display_paused: false,
                 match_boundary_saves: 0,
+                match_limit_hits: 0,
                 ingest_delay: DurationHistogram::default(),
                 recent_ingest_delay: DurationHistogram::default(),
                 ingest_processing: DurationHistogram::default(),
