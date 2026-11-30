@@ -18,7 +18,7 @@ use tokio::task::JoinSet;
 
 use crate::config::{
     check_channel, describe_channel_errors, templates, ChannelConfig, CheckedChannel,
-    DefaultConfig, InterfaceConfig, Profile,
+    DefaultConfig, InterfaceConfig, Profile, SkippedChannel,
 };
 use crate::core::{ChannelId, ChannelState, RuntimeEvent};
 use crate::diagnostics::{Console, EventLogChange, EventLogStatus};
@@ -30,25 +30,35 @@ use wiredata_cli::{exit_status, HealthWatch, EXIT_CANNOT_START};
 use wiredata_stop::StopRequests;
 use wiredata_ui::format::{compact_duration, thousands};
 
+/// The baud rate of a quick-start serial channel when --baud is not given.
+const DEFAULT_BAUD: u32 = 9600;
+
 /// Receive and inspect byte-oriented data from serial and network sources.
 #[derive(Parser, Debug)]
 #[command(name = "listener", version, about)]
 pub struct Cli {
     /// Load a workspace profile (TOML) and start all its valid channels.
-    #[arg(long, value_name = "PATH")]
+    ///
+    /// One source per run: a second one was silently ignored (LC-8).
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["udp", "serial"])]
     profile: Option<PathBuf>,
 
     /// Quick start: receive UDP datagrams on this port (binds 0.0.0.0).
-    #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+    #[arg(
+        long,
+        value_name = "PORT",
+        value_parser = clap::value_parser!(u16).range(1..),
+        conflicts_with = "serial"
+    )]
     udp: Option<u16>,
 
     /// Quick start: open this serial port (e.g. COM3 or /dev/ttyUSB0).
     #[arg(long, value_name = "PORT")]
     serial: Option<String>,
 
-    /// Serial baud rate (used with --serial).
-    #[arg(long, default_value_t = 9600)]
-    baud: u32,
+    /// Serial baud rate for --serial [default: 9600].
+    #[arg(long)]
+    baud: Option<u32>,
 
     /// Stop and exit with code 2 unless every channel starts. Without it, a
     /// channel that fails to start is retried under its reconnect policy
@@ -58,7 +68,9 @@ pub struct Cli {
 
     /// Launch the graphical interface. Also the default for a bare invocation
     /// (no source given) — e.g. double-clicking the executable.
-    #[arg(short = 'g', long)]
+    /// The GUI loads no source from the command line, so one given with it
+    /// is refused rather than ignored.
+    #[arg(short = 'g', long, conflicts_with_all = ["profile", "udp", "serial"])]
     pub gui: bool,
 
     /// Force the headless CLI runner, overriding the bare-invocation GUI default.
@@ -97,7 +109,25 @@ impl Cli {
 /// Parse the process arguments into a [`Cli`]. Kept separate from [`run`] so the
 /// entry point can branch to the GUI before building the async runtime.
 pub fn parse() -> Cli {
-    Cli::parse()
+    match Cli::try_parse().and_then(Cli::refuse_ignored) {
+        Ok(cli) => cli,
+        Err(error) => error.exit(),
+    }
+}
+
+impl Cli {
+    /// Refuse `--baud` without `--serial`, which would be ignored (LC-8).
+    /// clap's `requires` cannot say this: it is dropped while a flag that
+    /// conflicts with `--serial`, such as `--udp`, is present.
+    fn refuse_ignored(self) -> Result<Self, clap::Error> {
+        if self.baud.is_some() && self.serial.is_none() {
+            return Err(<Self as clap::CommandFactory>::command().error(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "--baud is used only with --serial",
+            ));
+        }
+        Ok(self)
+    }
 }
 
 /// How a Channel that is down is being retried, for its WARNING line (§3.1).
@@ -271,24 +301,45 @@ async fn run_cli(
     console: &Console,
     stop_requests: &mut impl StopSource,
 ) -> Result<RunEnd> {
-    let configs = match build_channel_configs(&cli, console) {
-        Ok(configs) if configs.is_empty() => {
-            console.err("ERROR: the profile has no valid channels");
-            return Ok(RunEnd::cannot_start());
-        }
-        Ok(configs) => configs,
+    let (configs, skipped) = match build_channel_configs(&cli, console) {
+        Ok(built) => built,
         Err(err) => {
             console.err(format_args!("ERROR: {}", describe_error(&err)));
             return Ok(RunEnd::cannot_start());
         }
     };
+    // A channel that failed its check is part of the run (LC-1): it gets a
+    // WARNING, a summary line and makes the run degraded, and --require-all
+    // refuses to start without it.
+    let mut health = health_watch();
+    for gone in &skipped {
+        let reason = format!(
+            "its settings are not valid: {}",
+            describe_channel_errors(&gone.errors)
+        );
+        console.err(format_args!(
+            "WARNING: [{}] not loaded: {reason}",
+            gone.name
+        ));
+        let id = ChannelId::new();
+        health.add(id, &gone.name, false);
+        // The WARNING above says it in this case's words.
+        let _ = health.down(id, &reason, RETRYING, Instant::now());
+    }
+    if configs.is_empty() {
+        console.err("ERROR: the profile has no valid channels");
+        return Ok(RunEnd::cannot_start());
+    }
+    if cli.require_all && !skipped.is_empty() {
+        console.err("ERROR: --require-all, and a channel of the profile is not valid");
+        return Ok(RunEnd::cannot_start());
+    }
 
     let mut listener = Listener::with_default_capacities();
     let events = listener
         .take_events()
         .expect("the event stream is available exactly once");
 
-    let mut health = health_watch();
     let (run, start_end) = start_channels(
         &mut listener,
         configs,
@@ -321,7 +372,7 @@ async fn run_cli(
         StartEnd::Go => {
             console.out(format_args!(
                 "listening on {running} of {} channel(s) — press Ctrl-C to stop",
-                serving.ids.len()
+                serving.ids.len() + skipped.len()
             ));
             serving
                 .until_stopped(console, &event_log, stop_requests)
@@ -643,27 +694,27 @@ async fn latest_error(listener: &Listener, id: ChannelId, name: &str) -> String 
     }
 }
 
-/// Build the channels to run from the profile or the quick-start flags. Per §71,
-/// invalid channels in a profile are reported and skipped, not fatal.
-fn build_channel_configs(cli: &Cli, console: &Console) -> Result<Vec<CheckedChannel>> {
+/// Build the channels to run from the profile or the quick-start flags, and
+/// the profile's channels that failed their check. Per §71 those are skipped,
+/// not fatal; the run counts them (LC-1).
+fn build_channel_configs(
+    cli: &Cli,
+    console: &Console,
+) -> Result<(Vec<CheckedChannel>, Vec<SkippedChannel>)> {
     if let Some(path) = &cli.profile {
         let (profile, warnings) = Profile::load_with_warnings(path)
             .with_context(|| format!("loading profile {}", path.display()))?;
         for warning in warnings {
             console.err(format_args!("warning: {warning}"));
         }
-        let mut valid = Vec::new();
-        for result in profile.check_channels() {
-            match result {
-                Ok(checked) => valid.push(checked),
-                Err(skipped) => console.err(format_args!(
-                    "skipping invalid channel \"{}\": {}",
-                    skipped.name,
-                    describe_channel_errors(&skipped.errors)
-                )),
-            }
-        }
-        return Ok(valid);
+        let (valid, skipped): (Vec<_>, Vec<_>) = profile
+            .check_channels()
+            .into_iter()
+            .partition(Result::is_ok);
+        return Ok((
+            valid.into_iter().filter_map(Result::ok).collect(),
+            skipped.into_iter().filter_map(Result::err).collect(),
+        ));
     }
 
     let config = if let Some(port) = cli.udp {
@@ -676,7 +727,7 @@ fn build_channel_configs(cli: &Cli, console: &Console) -> Result<Vec<CheckedChan
         let mut config = templates::serial_template();
         if let InterfaceConfig::Serial(serial) = &mut config.interface {
             serial.port = port.clone();
-            serial.baud_rate = cli.baud;
+            serial.baud_rate = cli.baud.unwrap_or(DEFAULT_BAUD);
         }
         config
     } else {
@@ -684,7 +735,7 @@ fn build_channel_configs(cli: &Cli, console: &Console) -> Result<Vec<CheckedChan
     };
 
     match check_channel(config, &DefaultConfig::default()) {
-        Ok(checked) => Ok(vec![checked]),
+        Ok(checked) => Ok((vec![checked], Vec::new())),
         Err(errors) => bail!(
             "the channel from these flags is not valid: {}",
             describe_channel_errors(&errors)
@@ -753,6 +804,28 @@ mod tests {
         mpsc::unbounded_channel()
     }
 
+    /// LC-8: a second source, a --baud without --serial, or a source with
+    /// --gui used to be ignored without a word, running fewer channels.
+    #[test]
+    fn flags_that_would_be_ignored_are_refused() {
+        for args in [
+            &["listener", "--udp", "10110", "--serial", "COM3"][..],
+            &["listener", "--profile", "p.toml", "--udp", "9000"],
+            &["listener", "--udp", "9000", "--baud", "4800"],
+            &["listener", "--gui", "--profile", "p.toml"],
+        ] {
+            let parsed = Cli::try_parse_from(args).and_then(Cli::refuse_ignored);
+            assert!(parsed.is_err(), "{args:?}");
+        }
+        let cli = Cli::try_parse_from(["listener", "--serial", "COM3"]).unwrap();
+        assert_eq!(
+            cli.baud, None,
+            "the default is applied where the channel is built"
+        );
+        let serial = Cli::try_parse_from(["listener", "--serial", "COM3", "--baud", "4800"]);
+        assert!(serial.and_then(Cli::refuse_ignored).is_ok());
+    }
+
     /// LC-10: a quick-start port of 0 would bind a port the OS picks, which
     /// nobody could send to.
     #[test]
@@ -766,7 +839,7 @@ mod tests {
             profile: None,
             udp: None,
             serial: None,
-            baud: 9600,
+            baud: None,
             require_all: false,
             gui: false,
             cli: false,
@@ -1075,7 +1148,7 @@ mod tests {
             udp: Some(9000),
             ..base_cli()
         };
-        let configs = build_channel_configs(&cli, &Console::discard()).unwrap();
+        let (configs, _) = build_channel_configs(&cli, &Console::discard()).unwrap();
         assert_eq!(configs.len(), 1);
         match &configs[0].get().interface {
             InterfaceConfig::Udp(udp) => assert_eq!(udp.port, 9000),
@@ -1087,10 +1160,10 @@ mod tests {
     fn serial_quick_start_sets_port_and_baud() {
         let cli = Cli {
             serial: Some("COM7".to_string()),
-            baud: 4800,
+            baud: Some(4800),
             ..base_cli()
         };
-        let configs = build_channel_configs(&cli, &Console::discard()).unwrap();
+        let (configs, _) = build_channel_configs(&cli, &Console::discard()).unwrap();
         match &configs[0].get().interface {
             InterfaceConfig::Serial(serial) => {
                 assert_eq!(serial.port, "COM7");
@@ -1191,10 +1264,74 @@ mod tests {
             profile: Some(path.clone()),
             ..base_cli()
         };
-        let configs = build_channel_configs(&cli, &Console::discard()).unwrap();
-        // The valid channel loads; the unbounded-retention one is skipped.
+        let (configs, skipped) = build_channel_configs(&cli, &Console::discard()).unwrap();
+        // The valid channel loads; the unbounded-retention one is skipped, and
+        // returned so the run can count it (LC-1).
         assert_eq!(configs.len(), 1);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].name, "Bad");
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// LC-1: a channel skipped at load used to drop out of the run: exit 0, no
+    /// summary line, and --require-all ran without it.
+    #[tokio::test]
+    async fn a_skipped_channel_is_counted_by_the_run() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("listener-cli-{}.toml", uuid::Uuid::new_v4()));
+        let mut profile = Profile::new("one bad channel");
+        let mut good = templates::udp_template();
+        good.name = crate::core::ChannelName::new("Good");
+        let mut bad = templates::udp_template();
+        bad.name = crate::core::ChannelName::new("Bad");
+        bad.retention = crate::config::RetentionConfig::default();
+        profile.channels = vec![good, bad];
+        profile.save(&path).unwrap();
+
+        let run = |require_all| Cli {
+            profile: Some(path.clone()),
+            require_all,
+            ..base_cli()
+        };
+        let (stop, mut stops) = no_stops();
+        stop.send("test stop".to_owned()).unwrap();
+        let end = run_cli(
+            run(false),
+            EventLogStatus::absent(),
+            &Console::discard(),
+            &mut stops,
+        )
+        .await
+        .unwrap();
+        let summary: Vec<String> = end
+            .closing
+            .iter()
+            .filter_map(|line| match line {
+                Closing::Out(line) => Some(line.clone()),
+                Closing::Err(_) => None,
+            })
+            .collect();
+        assert!(
+            summary.iter().any(|l| l.contains("[Bad] never started")),
+            "{summary:?}"
+        );
+        assert_eq!(
+            end.code,
+            ExitCode::from(exit_status(false, true)),
+            "degraded"
+        );
+
+        let (_stop, mut stops) = no_stops();
+        let end = run_cli(
+            run(true),
+            EventLogStatus::absent(),
+            &Console::discard(),
+            &mut stops,
+        )
+        .await
+        .unwrap();
+        assert_eq!(end.code, ExitCode::from(EXIT_CANNOT_START));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1218,7 +1355,7 @@ mod tests {
             profile: Some(path.clone()),
             ..base_cli()
         };
-        let configs = build_channel_configs(&cli, &Console::discard()).unwrap();
+        let (configs, _) = build_channel_configs(&cli, &Console::discard()).unwrap();
         assert_eq!(configs[0].get().retention.byte_limit, Some(4_096));
         assert_eq!(configs[1].get().retention.byte_limit, Some(1_000));
 
