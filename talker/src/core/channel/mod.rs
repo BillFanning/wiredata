@@ -92,6 +92,15 @@ impl OutputLine {
 pub trait Interface: Send {
     fn send(&mut self, data: &[u8]) -> anyhow::Result<()>;
 
+    /// [`send`](Self::send), asking `stop` between the parts of a long
+    /// write whether to end it there. A transport whose one send can take
+    /// longer than a stop may wait, a serial port at a low baud rate, writes
+    /// in parts and returns [`SendStopped`] when `stop` says so (TI-3). The
+    /// default sends in one call and never asks.
+    fn send_until(&mut self, data: &[u8], _stop: &mut dyn FnMut() -> bool) -> anyhow::Result<()> {
+        self.send(data)
+    }
+
     /// Prepare the live handle for a scheduled retry after a send failure.
     ///
     /// Most transient send errors can be retried on the existing handle, so
@@ -160,14 +169,46 @@ impl std::fmt::Display for PartialWrite {
     }
 }
 
-/// Write all of `data`, keeping count of what the writer accepted (§4.4).
-pub(super) fn write_counted<W: std::io::Write + ?Sized>(
+/// A send ended partway through its message because the channel was told to
+/// stop (TI-3): the receiver got the first `written` bytes of `total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendStopped {
+    pub written: usize,
+    pub total: usize,
+}
+
+impl std::fmt::Display for SendStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the stop came partway through the message: {} of {} bytes were sent",
+            self.written, self.total
+        )
+    }
+}
+
+impl std::error::Error for SendStopped {}
+
+/// Write all of `data`, keeping count of what the writer accepted (§4.4), in
+/// parts of at most `part` bytes, asking `stop` before each part after the
+/// first. `Ok(Some(_))` says how much was written when `stop` ended it.
+pub(super) fn write_counted_until<W: std::io::Write + ?Sized>(
     writer: &mut W,
     data: &[u8],
-) -> Result<(), WriteFailure> {
+    part: usize,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<Option<SendStopped>, WriteFailure> {
+    let part = part.max(1);
     let mut written = 0;
     while written < data.len() {
-        match writer.write(&data[written..]) {
+        if written > 0 && written % part == 0 && stop() {
+            return Ok(Some(SendStopped {
+                written,
+                total: data.len(),
+            }));
+        }
+        let end = data.len().min(written + part - written % part);
+        match writer.write(&data[written..end]) {
             Ok(0) => {
                 return Err(WriteFailure {
                     io: std::io::ErrorKind::WriteZero.into(),
@@ -186,10 +227,10 @@ pub(super) fn write_counted<W: std::io::Write + ?Sized>(
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
-/// A failed [`write_counted`]: the OS error, for a transport that classifies
+/// A failed [`write_counted_until`]: the OS error, for a transport that classifies
 /// it, and how much of the message the writer accepted first.
 pub(super) struct WriteFailure {
     pub io: std::io::Error,
@@ -445,7 +486,7 @@ mod tests {
             accept: 3,
             written: Vec::new(),
         };
-        let failure = write_counted(&mut link, b"$GPGGA").unwrap_err();
+        let failure = write_counted_until(&mut link, b"$GPGGA", 6, &mut || false).unwrap_err();
         assert_eq!(link.written, b"$GP");
         assert_eq!(failure.io.kind(), std::io::ErrorKind::ConnectionReset);
         let error = failure.into_error("writing");
@@ -464,7 +505,7 @@ mod tests {
             accept: 0,
             written: Vec::new(),
         };
-        let failure = write_counted(&mut link, b"$GPGGA").unwrap_err();
+        let failure = write_counted_until(&mut link, b"$GPGGA", 6, &mut || false).unwrap_err();
         assert!(failure
             .into_error("writing")
             .downcast_ref::<PartialWrite>()
@@ -474,8 +515,53 @@ mod tests {
             accept: 6,
             written: Vec::new(),
         };
-        assert!(write_counted(&mut link, b"$GPGGA").is_ok());
+        assert_eq!(
+            write_counted_until(&mut link, b"$GPGGA", 6, &mut || false).ok(),
+            Some(None)
+        );
         assert_eq!(link.written, b"$GPGGA");
+    }
+
+    /// TI-3: a long write ends at a part boundary when asked, and is asked
+    /// only between parts, never before the first byte or after the last.
+    #[test]
+    fn a_long_write_stops_between_parts() {
+        let mut link = Stalls {
+            accept: usize::MAX,
+            written: Vec::new(),
+        };
+        let mut asked = 0;
+        let stopped = write_counted_until(&mut link, b"0123456789", 4, &mut || {
+            asked += 1;
+            asked == 2
+        });
+        assert_eq!(
+            stopped.ok(),
+            Some(Some(SendStopped {
+                written: 8,
+                total: 10
+            }))
+        );
+        assert_eq!(link.written, b"01234567");
+
+        let mut asked = 0;
+        let mut link = Stalls {
+            accept: usize::MAX,
+            written: Vec::new(),
+        };
+        let done = write_counted_until(&mut link, b"0123456789", 4, &mut || {
+            asked += 1;
+            false
+        });
+        assert_eq!(done.ok(), Some(None));
+        assert_eq!(asked, 2, "asked before the second and third parts only");
+
+        let mut link = Stalls {
+            accept: usize::MAX,
+            written: Vec::new(),
+        };
+        let short = write_counted_until(&mut link, b"0123", 4, &mut || panic!("one part"));
+        assert_eq!(short.ok(), Some(None));
     }
 
     #[test]

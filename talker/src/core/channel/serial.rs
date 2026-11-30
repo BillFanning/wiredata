@@ -2,7 +2,7 @@ use anyhow::Context;
 
 use super::config::{DataBits, FlowControl, InterfaceConfig, Parity, SerialConfig, StopBits};
 use super::{
-    change_or_restore, write_counted, ControlLines, Interface, MissingRetryConfiguration,
+    change_or_restore, write_counted_until, ControlLines, Interface, MissingRetryConfiguration,
     OutputLine, WriteFailure,
 };
 
@@ -17,9 +17,24 @@ pub const RTS_HIGH_UNDER_RTS_CTS: bool = cfg!(windows);
 /// sets it.
 type Outputs = (Option<bool>, bool);
 
-/// How long a serial write may stall, on flow control or a full driver buffer,
-/// before it fails as timed out.
+/// How long one serial write call may make no progress, on flow control or a
+/// full driver buffer, before it fails as timed out. It does not limit a
+/// whole message: a long one is written in parts (see [`write_part`]), and a
+/// stop is checked between them.
 pub(crate) const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The bytes one write call takes: about 100 ms on the wire, at least 16
+/// and at most 1024. A message of up to this size goes in one call, as
+/// before; a longer one is written in parts, so a stop waits for one part
+/// rather than the whole message (TI-3). The cap keeps a part within the
+/// driver's output buffer, so on Linux and macOS a write blocks for one part
+/// at most while the line is moving.
+pub(super) fn write_part(baud_rate: u32) -> usize {
+    // Ten bits a byte with start and stop bits; a tenth of a second.
+    usize::try_from(baud_rate / 100)
+        .unwrap_or(usize::MAX)
+        .clamp(16, 1024)
+}
 
 /// Windows' `ERROR_OPERATION_ABORTED`, which Rust maps to `TimedOut` and which
 /// USB serial drivers commonly return when an unplug aborts `WriteFile`.
@@ -123,12 +138,20 @@ fn describe_open_failure(port: &str, error: serialport::Error) -> anyhow::Error 
 
 impl Interface for SerialInterface {
     fn send(&mut self, data: &[u8]) -> anyhow::Result<()> {
+        self.send_until(data, &mut || false)
+    }
+
+    fn send_until(&mut self, data: &[u8], stop: &mut dyn FnMut() -> bool) -> anyhow::Result<()> {
         let port = self.port.as_mut().context("serial port is not open")?;
-        if let Err(failure) = write_counted(port.as_mut(), data) {
-            self.reopen_required = write_error_requires_reopen(&failure.io);
-            return Err(write_error(failure));
+        let part = write_part(port.baud_rate().unwrap_or(9600));
+        match write_counted_until(port.as_mut(), data, part, stop) {
+            Ok(None) => Ok(()),
+            Ok(Some(stopped)) => Err(stopped.into()),
+            Err(failure) => {
+                self.reopen_required = write_error_requires_reopen(&failure.io);
+                Err(write_error(failure))
+            }
         }
-        Ok(())
     }
 
     fn prepare_retry(&mut self, current: Option<&InterfaceConfig>) -> anyhow::Result<bool> {
@@ -271,7 +294,7 @@ impl std::error::Error for WriteTimedOut {}
 fn write_error(failure: WriteFailure) -> anyhow::Error {
     // Unix reports a write timeout as would-block. Windows reports it as timed
     // out, or, from a USB serial driver held up by CTS, as a write that took no
-    // bytes, which `write_counted` turns into write-zero.
+    // bytes, which `write_counted_until` turns into write-zero.
     let timed_out = matches!(
         failure.io.kind(),
         std::io::ErrorKind::TimedOut
@@ -364,6 +387,12 @@ fn to_sp_flow_control(f: FlowControl) -> serialport::FlowControl {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_write_part_is_about_a_tenth_of_a_second() {
+        assert_eq!(super::write_part(9600), 96);
+        assert_eq!(super::write_part(300), 16, "at least 16 bytes");
+        assert_eq!(super::write_part(921_600), 1024, "within the driver buffer");
+    }
     use super::*;
     use crate::core::channel::PartialWrite;
 
@@ -455,7 +484,7 @@ mod tests {
     fn a_write_timeout_is_said_in_talkers_words() {
         // Unix reports a write timeout as would-block. On Windows the driver
         // can report it as timed out, or as a write that took no bytes, which
-        // `write_counted` turns into write-zero.
+        // `write_counted_until` turns into write-zero.
         for kind in [
             std::io::ErrorKind::TimedOut,
             std::io::ErrorKind::WouldBlock,

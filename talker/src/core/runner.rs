@@ -9,6 +9,7 @@
 //! (ADR-002): a due message fires on time (no sleep-slice jitter), a command
 //! is handled the moment it arrives, and an idle channel consumes no CPU.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
@@ -18,7 +19,7 @@ use wiredata_ui::format::{compact_duration, interval as whole_ms, thousands};
 use crate::core::{
     channel::{
         ChannelId, ControlLines, Interface, InterfaceConfig, MissingRetryConfiguration, OutputLine,
-        PartialWrite,
+        PartialWrite, SendStopped,
     },
     internal_fault::InternalFaultTally,
     run_summary::{RunEndReason, RunId, RunSummary, RunTotals},
@@ -619,7 +620,9 @@ pub const OPEN_RETRY_MAX: Duration = Duration::from_secs(30);
 /// threads: the CLI's stop (ADR-060) and the window's close (ADR-076). A call
 /// blocked in the operating system cannot be interrupted, so the limit is the
 /// longest such call, a serial write, plus 1 s: a stop that is only waiting
-/// one out is not cut off.
+/// one out is not cut off. A long serial message is written in parts with
+/// the stop checked between them (ADR-081), so a stop waits for one write
+/// call, not the whole message.
 pub const STOP_LIMIT: Duration =
     crate::core::channel::WRITE_TIMEOUT.saturating_add(Duration::from_secs(1));
 
@@ -1028,6 +1031,45 @@ struct RunState<'a> {
     lines_poll_at: Option<Instant>,
     // The control lines as last reported, and when.
     lines_reported: Option<(Option<ControlLines>, Instant)>,
+    // The command queue as a long send reads it (TI-3).
+    commands: CommandProbe,
+}
+
+/// The runner's command queue, read while a long send is under way (TI-3):
+/// a Stop ends the send at its next part, and any other command is held
+/// for the loop, in the order it came. The loop takes the held commands
+/// before it reads the queue again, so the order is kept.
+struct CommandProbe {
+    rx: Receiver<TalkerCommand>,
+    held: VecDeque<TalkerCommand>,
+    /// Set once a Stop or a dropped owner was read here.
+    ended: Option<RunEndReason>,
+}
+
+impl CommandProbe {
+    fn new(rx: Receiver<TalkerCommand>) -> Self {
+        Self {
+            rx,
+            held: VecDeque::new(),
+            ended: None,
+        }
+    }
+
+    /// Whether the send should end now: a Stop has come, or the owner has
+    /// gone.
+    fn stop_requested(&mut self) -> bool {
+        while self.ended.is_none() {
+            match self.rx.try_recv() {
+                Ok(TalkerCommand::Stop) => self.ended = Some(RunEndReason::StopCommand),
+                Ok(command) => self.held.push_back(command),
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => {
+                    self.ended = Some(RunEndReason::OwnerDisconnected);
+                }
+            }
+        }
+        true
+    }
 }
 
 /// When a run on `config` first reads its control lines: at once for a serial
@@ -1049,6 +1091,7 @@ impl<'a> RunState<'a> {
         status_tx: &'a Sender<TalkerStatus>,
         notify: &'a Option<StatusNotify>,
         policy: ObserverPolicy,
+        commands: CommandProbe,
     ) -> Self {
         let message_count = schedule.len();
         let lines_poll_at = lines_poll_start(current_config.as_ref(), Instant::now());
@@ -1082,6 +1125,7 @@ impl<'a> RunState<'a> {
             retry_config_faults: InternalFaultTally::default(),
             lines_poll_at,
             lines_reported: None,
+            commands,
         }
     }
 
@@ -1429,7 +1473,10 @@ impl<'a> RunState<'a> {
         );
 
         let send_started = Instant::now();
-        let send_result = self.interface.send(&payload);
+        let commands = &mut self.commands;
+        let send_result = self
+            .interface
+            .send_until(&payload, &mut || commands.stop_requested());
         let send_finished = Instant::now();
         self.send_timing.record_send_duration(
             send_finished,
@@ -1441,9 +1488,27 @@ impl<'a> RunState<'a> {
             .record_send(index, send_started, send_finished);
         match send_result {
             Ok(()) => self.on_send_ok(index, payload, send_finished),
-            Err(e) => self.on_send_failed(&e, send_finished),
+            Err(e) => match e.downcast_ref::<SendStopped>().copied() {
+                Some(stopped) => self.on_send_stopped(index, stopped),
+                None => self.on_send_failed(&e, send_finished),
+            },
         }
         true
+    }
+
+    /// A stop that came partway through a long send ended it there (TI-3).
+    /// The receiver has the start of the message only, so it counts as
+    /// possibly partial, as a write that failed partway does (§4.4), and the
+    /// log says so. It is not a failure of the interface.
+    fn on_send_stopped(&mut self, index: usize, stopped: SendStopped) {
+        self.possibly_partial_sends += 1;
+        self.total_bytes += stopped.written as u64;
+        tracing::warn!(
+            channel = self.who.id.as_u64(),
+            "channel {}: message {} was cut short: {stopped}",
+            self.who.label,
+            index + 1
+        );
     }
 
     fn on_send_ok(&mut self, index: usize, payload: Vec<u8>, send_finished: Instant) {
@@ -1720,9 +1785,20 @@ fn run_loop(
         &status_tx,
         &notify,
         policy,
+        CommandProbe::new(cmd_rx.clone()),
     );
 
     let end_reason = 'run: loop {
+        // Commands a long send read first (TI-3), in the order they came,
+        // then the Stop it saw, if any.
+        while let Some(cmd) = run.commands.held.pop_front() {
+            if let Flow::Stop = run.on_command(cmd) {
+                break 'run RunEndReason::StopCommand;
+            }
+        }
+        if let Some(reason) = run.commands.ended {
+            break 'run reason;
+        }
         // Drain anything already queued so back-to-back sends can't starve
         // command handling.
         loop {
@@ -3073,6 +3149,109 @@ mod tests {
 
         handle.cmd_tx.send(TalkerCommand::Stop).unwrap();
         join_within(handle, Duration::from_secs(1));
+    }
+
+    /// A send written in parts, 10 bytes every 20 ms, that asks before each
+    /// part after the first whether to stop, as a slow serial port does.
+    struct PartedInterface {
+        started: crossbeam_channel::Sender<()>,
+    }
+
+    impl Interface for PartedInterface {
+        fn send(&mut self, data: &[u8]) -> anyhow::Result<()> {
+            self.send_until(data, &mut || false)
+        }
+
+        fn send_until(
+            &mut self,
+            _data: &[u8],
+            stop: &mut dyn FnMut() -> bool,
+        ) -> anyhow::Result<()> {
+            let _ = self.started.try_send(());
+            for part in 0..100 {
+                if part > 0 && stop() {
+                    return Err(SendStopped {
+                        written: part * 10,
+                        total: 1000,
+                    }
+                    .into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(())
+        }
+    }
+
+    /// TI-3: a stop waited for the whole of a long send, which at a low baud
+    /// rate overran the stop limit. It now ends the send at the next part;
+    /// the message counts as possibly partial, and a command sent before the
+    /// stop is still carried out, in order.
+    #[test]
+    fn a_stop_ends_a_long_send_at_the_next_part() {
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let interface = Box::new(PartedInterface {
+            started: started_tx,
+        });
+        let schedule = Schedule::compile(&[msg("AB", 5_000)], Instant::now()).unwrap();
+        let (cmd_tx, cmd_rx) = crossbeam_channel::bounded(8);
+        let (control_tx, control_rx) = crossbeam_channel::bounded(16);
+        let (status_tx, _status_rx) = crossbeam_channel::bounded(256);
+        let who = RunnerIdentity {
+            id: ChannelId::mint(),
+            label: "test".into(),
+            run_id: RunId::mint(),
+        };
+        let thread = std::thread::spawn(move || {
+            run(
+                who,
+                interface,
+                None,
+                schedule,
+                cmd_rx,
+                RunnerObserver::new(status_tx, ObserverPolicy::every_send())
+                    .with_control(control_tx),
+            )
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the send started");
+        let interval = CommandId::mint();
+        cmd_tx
+            .send(TalkerCommand::SetInterval {
+                id: interval,
+                index: 0,
+                interval_ms: 7_000,
+            })
+            .unwrap();
+        let stopped_at = Instant::now();
+        cmd_tx.send(TalkerCommand::Stop).unwrap();
+        thread.join().unwrap();
+        assert!(
+            stopped_at.elapsed() < Duration::from_millis(500),
+            "the stop waited {:?}, not the 2 s the whole send takes",
+            stopped_at.elapsed()
+        );
+
+        let control: Vec<_> = control_rx.try_iter().collect();
+        let answered = control.iter().position(|status| {
+            matches!(status, RunnerControlStatus::CommandCompleted { id, execution: CommandExecution::Applied, .. } if *id == interval)
+        });
+        let finished = control
+            .iter()
+            .position(|status| matches!(status, RunnerControlStatus::RunFinished { .. }));
+        assert!(
+            answered.is_some() && answered < finished,
+            "the interval change was carried out before the run ended"
+        );
+        let Some(RunnerControlStatus::RunFinished { summary, .. }) = finished.map(|i| &control[i])
+        else {
+            panic!("no run summary");
+        };
+        assert_eq!(summary.end_reason, RunEndReason::StopCommand);
+        assert_eq!(summary.totals.possibly_partial_sends, 1);
+        assert_eq!(summary.totals.total_count, 0);
+        assert!(summary.totals.total_bytes > 0 && summary.totals.total_bytes < 1000);
+        assert_eq!(summary.totals.failed_sends, 0, "a stop is not a failure");
     }
 
     #[test]
