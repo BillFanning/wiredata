@@ -129,6 +129,37 @@ ADR-010) and talker only constructs — so no application behaviour changes.
 
 ---
 
+## ADR-079 — A header is a talker and a type of two and three characters, and AIS runs under any talker
+
+**Status:** Accepted 2026-11-30.
+
+**Context:** A review found two parsing gaps that ADR-058 left. `NmeaSentence::parse`
+split any header as "all but the last three", so `$GPGGAX` read as talker `GPG`
+and type `GAX`, and a sentence built from a two-letter talker and a four-letter
+type did not read back as built. AIS parsing accepted only the `AI` talker, so
+`!ABVDM` from a base station was "not an AIS sentence", and `AisSentence` could
+not represent or build it.
+
+**Decision:**
+
+- A standard sentence's header is exactly five characters, a two-character
+  talker then a three-character type. Any other length is `InvalidTalkerId`.
+- `AisSentence` carries its `talker` as text, `AI` by default, and parsing
+  accepts any two-character talker before `VDM` or `VDO`.
+
+**Boundary:** Parsing still checks no field values (ADR-058), and the talker of an
+AIS sentence is not checked against a list.
+
+**Alternatives considered:**
+
+- **Document AIS as `AI` only:** rejected. Base stations and aids to navigation
+  send under other talkers, and this crate defines some of their IDs.
+
+**Consequences:** A corrupted header is an error, not a plausible wrong sentence.
+Only workspace tests call the parsers, so no application behaviour changes.
+
+---
+
 ## Open questions
 
 **OQ-4 — `nmea0183` library MSRV policy.** ADR-008 sets the workspace MSRV to current stable Rust. The `nmea0183` library, intended for crates.io publication, may benefit from a looser MSRV to accommodate cautious downstream users. The policy (e.g., N-6 months of stable releases) and the mechanism (per-crate `rust-version` override) are deferred to a future ADR when publication approaches. See ADR-008 (in `talker/docs/ADR.md`) for context.

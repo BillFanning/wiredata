@@ -3133,6 +3133,60 @@ the default.
 `talker --profile <NAME>` finds it. A launcher or service that wants another
 folder passes `--profile-dir`.
 
+## ADR-078 — One check decides whether a channel can run
+
+**Status:** Accepted 2026-11-30.
+
+**Context:** A review (core redesign, step 2) found that the window's fields,
+Save, Start, a live interface change and the CLI each kept their own idea of what
+a channel needs, and that they disagreed. The CLI checked only messages, so a
+hand-written profile with a TTL of 300 or a baud rate of 0 passed its check and
+was then retried for ever, exiting 3 rather than 2. Nothing anywhere refused a
+destination port of 0, or a multicast group outside the multicast range, which
+then ran as plain unicast. Save wrote a channel with no messages, which the CLI
+refused. An NMEA message with no sentence chosen was reported as an invalid
+interval. The core and the CLI sent unicast to IPv6, but the window dropped such
+a channel as incomplete.
+
+**Decision:**
+
+- **The rules live in core, once.** `InterfaceConfig::problems` and
+  `ChannelConfig::problems` list every `ChannelProblem`: no serial port, a baud
+  rate of 0, a destination port of 0, a group outside 224.0.0.0–239.255.255.255,
+  a TTL above 255, an IPv6 broadcast, no messages, and each message that does
+  not compile or does not fit its interface.
+- **A run cannot skip the check.** `PreparedRun::new` is the only way to build
+  what the supervisor and the CLI's runners start, and a live interface change
+  takes only a `CheckedInterface`.
+- **Every front end says the same thing.** Save refuses a channel that could not
+  run, Start is blocked, and the CLI exits 2, each with the core's words, every
+  problem rather than the first, and channels numbered from 1. The field border
+  and the channel summary's `?` mark the same values.
+- **A unicast destination may be IPv6** in the window too, as it already was in
+  the core and the CLI. Broadcast and multicast stay IPv4.
+
+**Boundary:** The check covers settings, not the system: whether a port exists or
+an address is reachable is found when the interface opens, and the open pace
+(ADR-075) retries it. Port 0 is still a value a field can hold, since a new UDP
+channel starts without one; it blocks Save and Start rather than failing to
+parse. The TTL stays a `u32` checked against 255 rather than a `u8`, because
+narrowing the field changes the profile schema, which waits for the reset at
+release.
+
+**Alternatives considered:**
+
+- **Refuse IPv6 everywhere** and delete the core's IPv6 branches: rejected. They
+  work and are tested; only the window lacked them.
+- **Leave an empty channel out at CLI start with a WARNING:** rejected. A channel
+  with no messages is a mistake to fix before saving, not an outage to report.
+- **Report only the first problem:** rejected. A hand-written profile then takes
+  one run per mistake to fix.
+
+**Consequences:** A profile the window saves runs in the CLI, and one the CLI
+refuses cannot be saved. Some CLI errors change from "channel 1 message 1" to
+"channel 1: message 1", and a channel the CLI used to retry for ever now stops
+it with code 2.
+
 ## Open questions
 
 The following decisions are deferred until the relevant module is written. They are recorded here so they are not forgotten and so the eventual decision (in a future ADR or commit) can reference the context.
