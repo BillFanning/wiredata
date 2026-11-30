@@ -1,0 +1,40 @@
+name: Nightly
+
+# The work too slow for every push (XC-6): the ignored soak tests, which
+# check sustained sending, a failed-send storm and recording every byte at
+# rate, so their evidence does not go stale unnoticed.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Each soak runs this long; the tests default to 10 s for a manual run.
+  WIREDATA_SOAK_SECS: "60"
+
+jobs:
+  soak:
+    name: soak (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y             pkg-config libudev-dev             libxkbcommon-dev libwayland-dev             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev             libgl1-mesa-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Release, as a long run is: a debug build's timing says little about
+      # sustained rates.
+      - name: Soak tests
+        run: cargo test --workspace --release -- --ignored
