@@ -387,6 +387,42 @@ fn analyzed_messages_match(
         })
 }
 
+/// Whether an interval committed in message `index`'s box goes to the
+/// running channel at once (TD-1). Only when the value differs from the
+/// interval the run has for that message, and the drafts line up with the
+/// run message for message apart from their intervals. The command names a
+/// message by position, so after a message was added or removed in the
+/// editor it retuned another message; and an unchanged value re-phased the
+/// message, moving its next send with nothing recorded as late. Anything
+/// else waits for Apply & Restart.
+fn is_live_interval_change(
+    analyses: Option<&[MessageAnalysisCache]>,
+    applied: &[MessageConfig],
+    index: usize,
+    interval_ms: u64,
+) -> bool {
+    let Some(analyses) = analyses else {
+        return false;
+    };
+    let Some(running) = applied.get(index) else {
+        return false;
+    };
+    running.interval_ms != interval_ms
+        && analyses.len() == applied.len()
+        && analyses.iter().zip(applied).all(|(cached, running)| {
+            cached
+                .analysis
+                .as_ref()
+                .and_then(|a| a.config.as_ref())
+                .is_some_and(|config| {
+                    MessageConfig {
+                        interval_ms: running.interval_ms,
+                        ..config.clone()
+                    } == *running
+                })
+        })
+}
+
 fn prepare_profile_load(path: &Path) -> anyhow::Result<PreparedProfileLoad> {
     let mut profile = Profile::load(path)?;
     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -2634,6 +2670,53 @@ mod tests {
         assert_eq!(
             problems,
             ["Channel 1 (\u{201C}A\u{201D}): the channel has no messages"]
+        );
+    }
+
+    /// TD-1: an interval commit goes live only when it changes the interval
+    /// of the same message in the run.
+    #[test]
+    fn only_a_changed_interval_of_the_same_message_goes_live() {
+        let analyses = |intervals: &[&str]| -> Vec<MessageAnalysisCache> {
+            intervals
+                .iter()
+                .map(|interval| {
+                    let mut cache = MessageAnalysisCache::default();
+                    cache.refresh(&message_draft(interval));
+                    cache
+                })
+                .collect()
+        };
+        let running: Vec<MessageConfig> = ["100", "200"]
+            .iter()
+            .map(|interval| message_draft(interval).to_message_config().unwrap())
+            .collect();
+
+        let edited = analyses(&["100", "250"]);
+        assert!(is_live_interval_change(Some(&edited), &running, 1, 250));
+        let unchanged = analyses(&["100", "200"]);
+        assert!(
+            !is_live_interval_change(Some(&unchanged), &running, 1, 200),
+            "an unchanged value would re-phase the message"
+        );
+        let one_removed = analyses(&["250"]);
+        assert!(
+            !is_live_interval_change(Some(&one_removed), &running, 0, 250),
+            "the editor's first message is the run's second"
+        );
+        let one_added = analyses(&["100", "200", "300"]);
+        assert!(
+            !is_live_interval_change(Some(&one_added), &running, 2, 300),
+            "the run has no third message"
+        );
+        let mut other = message_draft("250");
+        other.hex_data = "CD".to_owned();
+        let mut cache = MessageAnalysisCache::default();
+        cache.refresh(&other);
+        let content_changed = vec![analyses(&["100"]).remove(0), cache];
+        assert!(
+            !is_live_interval_change(Some(&content_changed), &running, 1, 250),
+            "a message whose content changed is a different message"
         );
     }
 

@@ -1131,8 +1131,18 @@ impl TalkerApp {
         );
         for (msg_index, interval_ms) in interval_changes {
             // A channel still waiting to open keeps the edit for Apply &
-            // Restart (TR-1).
-            if self.sup.takes_live_changes(i) {
+            // Restart (TR-1), as does an edit that is not a change to the
+            // same message of the run (TD-1).
+            let live = self.sup.takes_live_changes(i)
+                && self.sup.applied_run_config(i).is_some_and(|run| {
+                    super::is_live_interval_change(
+                        self.message_analysis.get(i).map(Vec::as_slice),
+                        &run.messages,
+                        msg_index,
+                        interval_ms,
+                    )
+                });
+            if live {
                 // Undeliverable changes surface in the channel telemetry.
                 let _ = self.sup.set_interval(i, msg_index, interval_ms);
             }
