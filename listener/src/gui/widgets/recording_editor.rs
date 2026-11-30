@@ -33,8 +33,10 @@ fn recording_file_fields(
             .add(egui::TextEdit::singleline(&mut path).desired_width(180.0))
             .changed()
         {
-            let trimmed = path.trim();
-            *destination = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+            // Stored as typed: trimmed at each keystroke, a space typed at the
+            // end of "My " vanished before the next key (LP-2). The channel
+            // check trims it once, when the setting is committed.
+            *destination = (!path.trim().is_empty()).then(|| PathBuf::from(path));
         }
         if ui.button("Browse…").clicked() {
             // The native picker is modal and synchronous, so the egui UI (and the live

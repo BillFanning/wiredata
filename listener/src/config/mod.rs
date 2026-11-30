@@ -300,13 +300,29 @@ pub fn check_channel(
     channel: ChannelConfig,
     defaults: &DefaultConfig,
 ) -> Result<CheckedChannel, Vec<ChannelConfigError>> {
-    let channel = effective_channel(channel, defaults);
+    let channel = canonical(effective_channel(channel, defaults));
     let errors = channel_errors(&channel);
     if errors.is_empty() {
         Ok(CheckedChannel(channel))
     } else {
         Err(errors)
     }
+}
+
+/// `channel` in the one form the runtime keeps: recording destinations
+/// without the surrounding whitespace an editor keeps while a path is typed.
+fn canonical(mut channel: ChannelConfig) -> ChannelConfig {
+    fn trim(path: &mut Option<std::path::PathBuf>) {
+        if let Some(text) = path.as_ref().and_then(|p| p.to_str()) {
+            let trimmed = text.trim();
+            if trimmed.len() != text.len() {
+                *path = (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed));
+            }
+        }
+    }
+    trim(&mut channel.raw_recording.destination);
+    trim(&mut channel.display_recording.destination);
+    channel
 }
 
 /// Every per-channel problem of `channel`, which already has its defaults.
@@ -922,6 +938,19 @@ mod tests {
             "not a multicast group"
         );
         assert!(!errors_of(udp_with(|u| u.multicast_interface = Some("::1".into()))).is_empty());
+    }
+
+    /// LP-2: the editor stores a destination as typed; the check keeps it
+    /// without the surrounding whitespace, and a space inside it survives.
+    #[test]
+    fn a_recording_destination_is_kept_trimmed() {
+        let mut channel = templates::udp_template();
+        channel.raw_recording.destination = Some(" C:\\My Logs\\gps.raw ".into());
+        let checked = check_channel(channel, &DefaultConfig::default()).unwrap();
+        assert_eq!(
+            checked.get().raw_recording.destination,
+            Some("C:\\My Logs\\gps.raw".into())
+        );
     }
 
     /// LC-14: names fold Unicode case, as NTFS and case-insensitive APFS do.
