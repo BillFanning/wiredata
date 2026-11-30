@@ -671,8 +671,14 @@ impl StreamRenderer {
         anns.sort_by_key(|a| a.offset);
 
         // Hold back an incomplete multi-byte tail (§119: lossy replacement is
-        // for invalid data; a read boundary is not the data's fault).
-        let tail = super::encoding::incomplete_tail(all, self.view.encoding);
+        // for invalid data; a read boundary is not the data's fault). Hex
+        // decodes nothing, so it holds nothing back: it showed a frame ending
+        // in a byte such as 0xE5 without that byte until the next read (LC-3).
+        let tail = if self.view.mode == DisplayMode::Hex {
+            0
+        } else {
+            super::encoding::incomplete_tail(all, self.view.encoding)
+        };
         let render_len = all.len() - tail;
         let (now, defer): (Vec<_>, Vec<_>) = anns.into_iter().partition(|a| a.offset < render_len);
         self.pending = defer
@@ -1230,6 +1236,20 @@ mod tests {
     }
 
     /// Generated streams, splits and views for [`StreamRenderer`].
+    /// LC-3: a frame from a binary device ending in 0xE5, a UTF-8 lead byte,
+    /// shows every byte at once in Hex, not when the next frame arrives.
+    #[test]
+    fn hex_shows_a_trailing_lead_byte_at_once() {
+        let mut renderer = StreamRenderer::new(DisplayView {
+            mode: DisplayMode::Hex,
+            encoding: DisplayEncoding::Utf8,
+            ..DisplayView::default()
+        });
+        let shown = renderer.render_chunk(&[0xAA, 0x55, 0x01, 0xE5], &[]);
+        assert!(shown.contains("E5"), "{shown:?}");
+        assert_eq!(renderer.finish(), "");
+    }
+
     mod generated {
         use super::*;
         use proptest::prelude::*;
@@ -1309,10 +1329,8 @@ mod tests {
 
             /// Hex shows bytes, not characters, so it has nothing to wait for:
             /// every byte of a read is rendered by that read, and finishing
-            /// adds nothing. LC-3 (hex holds back a possible UTF-8 tail) fails
-            /// this until the renderer keeps its carry per display mode.
+            /// adds nothing: Hex holds back no possible UTF-8 tail (LC-3).
             #[test]
-            #[ignore = "LC-3: fixed by core redesign step 8 (renderer state per display mode)"]
             fn hex_renders_every_byte_of_each_read(
                 view in any_view().prop_map(|v| DisplayView { mode: DisplayMode::Hex, ..v }),
                 stream in stream(),
