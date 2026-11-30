@@ -78,6 +78,7 @@ explained in seven places, this is the rule that was not applied:
 | TODO | Work **outstanding**. A completed investigation belongs in the ADR it produced. |
 | Test | The **case**, and what the assertion does and does not prove. |
 | Commit message | The **debugging story**: what the old behaviour was, what failed, which review raised it. |
+| Evidence (`evidence/`) | A **review's record as it stood**: the defects it reconstructed and the commits that fixed them. ADRs cite its ids, so it is never edited to match later code. |
 
 Rustdoc describes what exists. It is not a memorial for deleted code — that is
 what the commit and, where a decision was involved, the ADR are for.
@@ -88,7 +89,8 @@ of a document guaranteed to rot — it breaks on a rename, and the document then
 asserts a guarantee that no longer exists.
 
 `cargo test -p talker --test docs` checks every `docs/` file, and this one, for
-backticked identifiers the source no longer contains. Naming an identifier
+backticked identifiers the source no longer contains. It does not check
+`evidence/`, which names code as it was when the record was made. Naming an identifier
 *because* it was removed is legitimate history; add it to that test's
 `REMOVED_ON_PURPOSE` list with a reason. The check found four wrong references
 on its first run, in documents that had just been reviewed twice — and a fifth
@@ -227,6 +229,9 @@ Ten crates in a Cargo workspace:
 - **`assets/icons/`** — not a crate: the three programs' icons and
   `make_icons.py`, the Pillow script that draws them (listener ADR-085).
   Change an icon in the script and run it; the build only reads its output.
+- **`evidence/`** — not a crate: review records kept as they stood (see "What
+  goes where"). `core_redesign_evidence.txt` is the ledger of past defects the
+  core redesign tests against, beside the parallel design `core_redesign.md`.
 
 ```
 talker/src/

@@ -1,0 +1,949 @@
+WIREDATA - PHASE 1 DIAGNOSTIC EVIDENCE LEDGER
+Baseline: 678bc09757f5f40a8d44752342ab9e00eb0494c4
+Repository: https://github.com/BillFanning/wiredata
+Investigation date: 2026-11-29
+
+Scope and limits
+---------------
+Read-only examination of the 448 commits reachable from baseline HEAD, tracked
+specifications/ADRs/revision histories/TODOs, relevant current implementation and
+regression tests, and GitHub issue/PR/commit-comment and retained CI history.
+No source, specification, ADR, version, or repository file was changed.
+No parallel AI diagnostic artifacts were used. This ledger is a new output of
+this investigation, written outside the repository.
+
+GitHub returned zero issues, zero PRs, and zero repository commit comments.
+179 retained workflow runs: 148 success, 30 failure, one cancelled. Not all
+historical logs remain available: run 31125744753 returned HTTP 410.
+The baseline's latest workflow run was successful (46220315353).
+The initial commit is a baseline, so pre-baseline development is not recoverable.
+Raw reviewer reports are absent. e88c3e5 explicitly records that an untracked
+review checklist was completed and deleted. This is consequently a reconstruction,
+not a complete archive of every review or every original severity judgment.
+
+Counting
+--------
+245 product defect records; 113 explicitly review-linked; 132 other corrective
+records. Original inventories contain 247 product rows, with two cross-period
+duplicates merged (EH57 into LR28; LO32 into LR48). MH07 and MH54 are test-only
+records, excluded from the product denominator. Additional test/build/doc findings
+are listed separately below.
+
+R = explicitly linked to a review in commit body, original ADR/TODO, or historical
+review-task disposition. G = documented corrective work without explicit reviewer
+attribution established. G does not imply a review was absent.
+
+Unit: an independently corrected failure mechanism or entry path. Repeated
+descriptions in commits/docs and alternate interleavings of one repair count once.
+A follow-up with a different failing mechanism may remain a separate record.
+Examples: framing without carry versus discarding older carry; GUI validation
+versus the CLI bypassing it. A shared defect repaired once for both apps is one row.
+These are historical failure records, NOT counts of outstanding bugs at HEAD.
+
+One primary category per row makes percentages additive. Category assignment is
+analytical judgment, not an original reviewer label. Secondary causes overlap:
+duplication in particular contributes to many state and validation rows. The small
+D count does not demonstrate that duplication is unimportant.
+The broad corpus includes minor functional GUI errors. Use the R subset for the
+headline review-pattern assessment; neither denominator is a high/medium count.
+Only six original severity labels were recovered in the late-history inventory:
+LR42 P2, LR43 P2, LR44 P3, LR45 P1, LR46 P2, LR49 P2. Other severities unrecorded.
+
+Frequency
+---------
+Category | Review-linked (n=113) | Percent | All product records (n=245)
+C Concurrency / ordering / backpressure | 33 | 29.2% | 51
+S State / lifecycle / identity | 24 | 21.2% | 65
+E Error handling / cleanup / finalization | 21 | 18.6% | 47
+I Partial I/O / framing / buffering | 12 | 10.6% | 19
+V Validation / admission | 10 | 8.8% | 28
+B Boundaries / arithmetic / units | 10 | 8.8% | 25
+D Duplicated policy / inconsistent invariants | 3 | 2.7% | 10
+The three largest review categories total 78/113 = 69.0%.
+Concurrency + state = 57/113 = 50.4%.
+The same three categories in the broad corpus total 163/245 = 66.5%.
+
+Interpretation
+--------------
+The evidence supports concentrated structural weaknesses at lifecycle, status,
+admission, stream semantics, and resource-completion boundaries. It does not show
+that the top-level synchronous talker / Tokio listener split is wrong.
+A telling sequence is a34d288 -> f73947c: the latter explicitly records eight
+defects, mostly remaining after the preceding fixes. Changes intended to preserve
+one-time GUI results introduced stale-event ordering and an unbounded autonomous
+lane; a match-count cap failed to bound expansion through action lists.
+aab5720 reproduced two recorder races in separately synchronized correlated state.
+Its single Gate lock is a concrete structural repair, not just a new edge branch.
+
+Current structural evidence (not newly reproduced current defects)
+----------------------------------------------------------------
+listener/src/runtime/listener.rs:452 - ManagedChannel stores lifecycle state,
+optional live handle, fault flag, optional active-run and control facts separately.
+listener/src/runtime/listener.rs:2013 - Drained now distinguishes finalization and
+diagnostic facts from snapshot presence; historical nested options lost meanings.
+listener/src/gui/bridge.rs:244 - periodic/reliable lanes have semantic routing rules;
+receiver priority at 314 can only be safe if all producers obey those rules.
+listener/src/runtime/pipeline.rs:289 - acquisition, deferred actions, recorders,
+held reads, retirement and telemetry interact within one pipeline owner.
+listener/src/config/schema.rs:23 and config/mod.rs:236 - raw public config and
+separate validation allow callers to carry unvalidated configurations.
+listener/src/runtime/listener.rs:1474 - commit/start accepts a raw ChannelConfig.
+listener/src/config/limits.rs:111 - bounds and trigger compatibility checks.
+listener/src/runtime/matchrule.rs:104 - stream matcher and bounded firing work.
+
+Existing strengths to preserve
+------------------------------
+listener/src/record/controller.rs:245 - correlated recorder gate transitions
+share one critical section, no await or I/O while held.
+listener/src/display/render.rs:618 - StreamRenderer owns carry and rendering state.
+listener/src/runtime/pipeline.rs:147 - private PipelineCapacities wrapper validates
+construction.
+talker/src/core/channel/mod.rs:268 - shared change_or_restore controls failed
+configuration, failed rollback and reopening.
+talker/src/core/scheduler/mod.rs:107 - unarmed compilation separates preparation
+from real-time activation.
+talker/src/core/run_summary.rs:50 - RunTotals avoids separately constructed totals.
+
+Phase 2 directions justified by Phase 1 (proposals, not approved spec changes)
+---------------------------------------------------------------------------
+1. Per-run ownership and explicit lifecycle variants that carry their resources;
+   generation/revision-stamped status, with views projecting authoritative state.
+2. Reliable bounded operation completions separated from coalescible observations;
+   producer ordering and terminal-result semantics defined at the protocol level.
+3. Consuming stop/finalize operations returning explicit Complete/Failed/Abandoned/
+   Panicked outcomes under one end-to-end deadline. A deadline bounds waiting; it
+   cannot cancel an arbitrary blocked OS driver call or guarantee disk durability.
+4. Raw -> validated/resolved -> prepared configuration, shared by GUI and CLI;
+   runtime entry points require prepared values, including aggregate work budgets.
+5. Stream-positioned match effects and owned decoder carry; typed stream/file/view
+   offsets and explicit time/byte units. Preserve current trigger restrictions
+   unless separately amended; a redesign must not silently expand feature scope.
+
+Validation of a future redesign should exercise invariants, not just old examples:
+all partitions of the same input; lifecycle operation sequences; queue-full and
+message-drop/reorder cases; failures at each acquisition/flush/close boundary;
+aggregate memory/work bounds; deadline and freshness behavior on synthetic clocks.
+No claim that types alone prevent OS failures, algorithm mistakes, or all races.
+
+PRODUCT AND TEST RECORDS
+------------------------
+Format: ID | primary category | attribution | status | original severity |
+        commits | description
+Commit details: git show <hash> (or https://github.com/BillFanning/wiredata/commit/<hash>).
+
+EH01 | B | G | counted | unrecorded | 88e4cca
+  PRDID third field represented heave instead of true heading.
+
+EH02 | S | G | counted | unrecorded | 0fbdc0f
+  Broadcast profile round trip rewrote directed host as global broadcast.
+
+EH03 | S | G | counted | unrecorded | 3a65842
+  Validity-changing wrapper changed widget identity and lost keyboard focus.
+
+EH04 | S | G | counted | unrecorded | 343061a,d9e0023
+  Port hold-repeat stalled because input state was not persistent.
+
+EH05 | D | G | counted | unrecorded | 0d72231
+  Separate sentence enumeration omitted R00 by filtering digits.
+
+EH06 | V | G | counted | unrecorded | 157fd81
+  Malformed or overflowing local_port became None instead of rejected draft.
+
+EH07 | S | G | counted | unrecorded | 157fd81
+  Sentence-type switch retained stale autogenerated fields.
+
+EH08 | S | G | counted | unrecorded | 157fd81
+  Insert Byte popup closed when clicking its own text field.
+
+EH09 | S | G | counted | unrecorded | bdf3960
+  Insert Byte Enter depended on unreliable lost-focus event.
+
+EH10 | V | G | counted | unrecorded | f527dc1
+  Editing inside byte marker left malformed fragments.
+
+EH11 | S | G | counted | unrecorded | 05841c8
+  Transport fault left orchestrator Running and command validation stale.
+
+EH12 | V | G | counted | unrecorded | 42f9118
+  Recording EveryNth zero escaped validation.
+
+EH13 | E | R | counted | unrecorded | 3ae1ad8
+  Stuck finalize could hang shutdown without deadline.
+
+EH14 | I | G | counted | unrecorded | e2a1c5b
+  Wire viewer displayed extracted messages, stripping delimiters and depending on read boundaries.
+
+EH15 | S | G | counted | unrecorded | dc3b1ae
+  Pause did not stop Stream viewer appending.
+
+EH16 | C | R | counted | unrecorded | 4227646,07cee43,127d8d2
+  Viewer repeatedly cloned or rendered retained window, hanging long-running UI.
+
+EH17 | I | G | counted | unrecorded | 016734e
+  Per-chunk pattern scan missed patterns split across reads.
+
+EH18 | S | G | counted | unrecorded | 441e742
+  Raw and Display taps shared one configuration and could not record independently.
+
+EH19 | S | G | counted | unrecorded | 07cee43
+  Live Record used stale start-time destination settings.
+
+EH20 | E | G | counted | unrecorded | 07cee43
+  Live recording begin failure lacked visible diagnostic or fault result.
+
+EH21 | S | G | counted | unrecorded | 76e2d16
+  GUI issued illegal lifecycle operations for current state.
+
+EH22 | C | G | counted | unrecorded | 854d522
+  Bulk start/stop overflowed bounded commands and silently lost operations.
+
+EH23 | C | G | counted | unrecorded | 854d522
+  Driver advanced cursor after failed delta delivery, permanently losing displayed bytes.
+
+EH24 | E | R | counted | unrecorded | 88833e9
+  Timeout cancelled stop mid-transition, leaving Stopping without final event.
+
+EH25 | C | R | counted | unrecorded | 88833e9
+  Bulk lifecycle awaits did not drain bounded event queue.
+
+EH26 | S | G | counted | unrecorded | e4d316c
+  Live Raw settings stayed in GUI draft and were omitted from saved profile.
+
+EH27 | S | G | counted | unrecorded | d9eb6f6
+  Start all omitted Faulted channels, preventing bulk retry.
+
+EH28 | E | G | counted | unrecorded | 6092bc2
+  Auto-start Raw recording failure emitted reasonless warning without retained diagnostic.
+
+EH29 | S | G | counted | unrecorded | 6092bc2
+  Failed recording begin reported Off because recorder was absent.
+
+EH30 | S | G | counted | unrecorded | 6092bc2
+  Recovered recorder retained stale error banner.
+
+EH31 | E | G | counted | unrecorded | 6092bc2
+  GUI exit detached runtime instead of ensuring recording finalization.
+
+EH32 | C | G | counted | unrecorded | 44e9e3d
+  Concurrent recorders could interleave writes to same destination.
+
+EH33 | V | G | counted | unrecorded | 44e9e3d
+  Refuse plus rotation caused spurious restart refusal; combination unnormalized.
+
+EH34 | V | R | counted | unrecorded | 4d4ec28
+  GUI profile load omitted semantic validation, unlike CLI.
+
+EH35 | S | G | counted | unrecorded | fb61d43
+  Failed restart displayed previous run's snapshot and recorder health.
+
+EH36 | S | G | counted | unrecorded | 7dfa2f5
+  Nonconverging diagnostics layout continually requested redraw and pegged CPU.
+
+EH37 | D | G | counted | unrecorded | ee334ec,f6a9c19
+  GUI synthesized duplicate lifecycle diagnostics, racing runtime event order.
+
+EH38 | E | G | counted | unrecorded | ee334ec
+  Stop diagnostics vanished without polling or final snapshot delivery.
+
+EH39 | E | R | counted | unrecorded | 35920a2
+  Display recording setup failure had no retained diagnostic.
+
+EH40 | I | G | counted | unrecorded | 3d7bbfe
+  Only first match occurrence in each receive chunk fired.
+
+EH41 | B | G | counted | unrecorded | 3d7bbfe
+  Stream offsets used as pause-gated view offsets, displacing marks.
+
+EH42 | B | G | counted | unrecorded | 3d7bbfe
+  Rotation selected write-time period instead of arrival-time period under backlog.
+
+EH43 | B | R | counted | unrecorded | 3d7bbfe,058e892,339fa34
+  Unset or huge diagnostic limits defeated bounded retention.
+
+EH44 | I | R | counted | unrecorded | d5a2d3d
+  Recorder flushed only at finalization, leaving slow stream files stale.
+
+EH45 | C | R | counted | unrecorded | d5a2d3d
+  Serial blocking_send prevented mid-stall warning and cancellation.
+
+EH46 | S | G | counted | unrecorded | 661f269
+  Paused marks vanished as rolling match history evicted them.
+
+EH47 | C | G | counted | unrecorded | 661f269
+  Renderer rescanned annotations per byte, freezing GUI on dense rules.
+
+EH48 | C | R | counted | unrecorded | cafbc8b
+  Rule-major unsorted annotations made forward walker drop marks.
+
+EH49 | I | R | counted | unrecorded | e33a177
+  Chunk-local display recording inserted newlines and split UTF/tab/hex state.
+
+EH50 | V | G | counted | unrecorded | 8f61bf3
+  Non-ASCII hex input panicked at UTF-8 byte slice.
+
+EH51 | V | G | counted | unrecorded | 8f61bf3
+  Hex parser accepted signed byte pair such as +F.
+
+EH52 | V | G | counted | unrecorded | 8f61bf3
+  Custom NMEA header accepted framing delimiters and newlines.
+
+EH53 | E | G | counted | unrecorded | 4627afe
+  TCP write_all had no timeout, preventing Stop if peer stopped reading.
+
+EH54 | E | G | counted | unrecorded | 4627afe
+  Direct profile save exposed existing file to truncation on interruption.
+
+EH55 | C | G | counted | unrecorded | 55c3485
+  Scheduler replayed missed ticks after stall and flooded receiver.
+
+EH56 | C | G | counted | unrecorded | c076852
+  Interface open and worker join blocked GUI thread.
+
+EH57 | E | G | merged into LR28 | unrecorded | c076852
+  Dropped owner could leave runner alive; later residual busy-loop repair is LR28.
+
+EH58 | C | G | counted | unrecorded | c076852
+  Independent CLI writers interleaved stdout echo lines.
+
+EH59 | B | G | counted | unrecorded | c076852
+  Sleep-slice polling added up to 50ms send jitter.
+
+EH60 | S | G | counted | unrecorded | 153d999
+  Socket setup ignored configured multicast outgoing interface.
+
+EH61 | S | G | counted | unrecorded | 153d999
+  GUI round trip discarded multicast interface setting.
+
+EH62 | C | R | counted | unrecorded | 127d8d2
+  Slow stdout accumulated unbounded CLI echo status queue.
+
+EH63 | E | R | counted | unrecorded | 127d8d2
+  Serial receive-thread spawn failure panicked instead of fault result.
+
+EH64 | E | R | counted | unrecorded | 339fa34
+  Recorder fault noticed only on next enqueue; quiet stream remained falsely Enabled.
+
+EH65 | E | R | counted | unrecorded | 339fa34
+  Blocking serial-open panic was expected instead of translated to Faulted.
+
+EH66 | E | R | counted | unrecorded | 339fa34
+  Pipeline panic during stop propagated instead of handled terminal result.
+
+EH67 | C | R | counted | unrecorded | 6d4da3b
+  Dead target retried and logged at full send cadence.
+
+EH68 | C | R | counted | unrecorded | 6d4da3b
+  Talker bounded-command delivery failures silently discarded user commands.
+
+EH69 | C | R | counted | unrecorded | 127d8d2,6d4da3b
+  Listener bounded-command delivery failures silently discarded user actions.
+
+EH70 | C | G | counted | unrecorded | 4c6b1c2
+  Stopping dropped status receiver before final counters.
+
+EH71 | E | G | counted | unrecorded | 4c6b1c2
+  Removed workers detached instead of retained and reaped.
+
+EH72 | S | G | counted | unrecorded | 995a6a9
+  Stopped Listener poll returned zero instead of final byte totals.
+
+EH73 | S | R | counted | unrecorded | 79a4bc5
+  filter_map omitted invalid drafts and compressed indices, losing data or using wrong channel messages.
+
+EH74 | E | R | counted | unrecorded | 79a4bc5
+  join_all joined live runner while command sender remained alive, deadlocking.
+
+EH75 | C | R | counted | unrecorded | 79a4bc5
+  Lossy final Counters send violated exact totals at rest.
+
+EH76 | C | R | counted | unrecorded | 79a4bc5
+  Dropped failure/recovery statuses bypassed loss counter.
+
+EH77 | E | R | counted | unrecorded | 79a4bc5
+  Recorder stop discarded drain/finalize failure and reported truncated backlog clean.
+
+EH78 | S | R | counted | unrecorded | 79a4bc5
+  Dead recorder slot made later Begin a no-op, preventing retry.
+
+EH79 | E | R | counted | unrecorded | 79a4bc5
+  Raw begin truncated destination before fallible sidecar open.
+
+MH01 | S | R | counted | unrecorded | 83ebc1e
+  Healthy wire sample cleared failed control-command error.
+
+MH02 | C | R | counted | unrecorded | 83ebc1e
+  Aligned schedules permanently starved messages other than the first from sampling.
+
+MH03 | E | R | counted | unrecorded | 83ebc1e
+  Transport fault cause died unread or pipeline exited before notice arrived.
+
+MH04 | S | R | counted | unrecorded | 51a546a
+  Dropped lifecycle events left GUI state wrong because polls lacked authoritative state.
+
+MH05 | S | R | counted | unrecorded | 51a546a
+  Untyped Raw and Display health cleared the other recording or command fault.
+
+MH06 | S | R | counted | unrecorded | 33f611e
+  Removing channel shifted slots while worker identity retained old indices.
+
+MH07 | C | G | excluded: test-only | unrecorded | d34e2ea
+  TEST ONLY: releasing and rebinding ephemeral ports raced sibling tests.
+
+MH08 | C | G | counted | unrecorded | 7684c7b
+  Terminal fault cause was still lost on saturated advisory notice queue.
+
+MH09 | S | G | counted | unrecorded | 51c61b3
+  Enqueued setting change was treated as applied before successful execution.
+
+MH10 | S | G | counted | unrecorded | 51c61b3
+  Unrelated command success cleared another target's unresolved failure.
+
+MH11 | S | G | counted | unrecorded | 310831e
+  Successful Apply and Restart never updated message drift baseline.
+
+MH12 | S | R | counted | unrecorded | f60e689
+  Baseline was committed at spawn before initial open succeeded.
+
+MH13 | C | R | counted | unrecorded | f60e689
+  Commands accepted during initial open vanished if open or runner failed.
+
+MH14 | E | R | counted | unrecorded | f60e689
+  Live reconfiguration opened exclusive resource before releasing previous handle.
+
+MH15 | I | R | counted | unrecorded | f60e689
+  Output virtualization inserted copy newlines and lost offscreen selection endpoints.
+
+MH16 | B | G | counted | unrecorded | f60e689
+  Shortfall denominator omitted failed and retry-withheld outcomes.
+
+MH17 | S | G | counted | unrecorded | f60e689
+  Restart retained prior-run rate estimator and sampling latch.
+
+MH18 | V | G | counted | unrecorded | 6b33c5d
+  Invalid replacement message stopped healthy run before compilation.
+
+MH19 | V | G | counted | unrecorded | e012a99
+  GUI profile replacement stopped runners before full preflight.
+
+MH20 | B | G | counted | unrecorded | e012a99
+  Preflight armed deadlines before waiting for open, generating false misses.
+
+MH21 | S | G | counted | unrecorded | e012a99
+  Restart reused stream offsets without generation identity, mixing runs.
+
+MH22 | I | G | counted | unrecorded | e012a99
+  Stale or overlapping stream delta duplicated bytes and could underflow cursor.
+
+MH23 | B | R | counted | unrecorded | 2ac9afb
+  Row-batch merging defeated front eviction, growing cache indefinitely.
+
+MH24 | C | R | counted | unrecorded | 2ac9afb
+  Removed runner blocked sending final counters into undrained status queue.
+
+MH25 | S | R | counted | unrecorded | 2ac9afb
+  TCP acceptor fault changed only private flag, leaving channel Running.
+
+MH26 | C | R | counted | unrecorded | 2ac9afb
+  Recorder finalization ran inline on acquisition loop, blocking reception.
+
+MH27 | C | R | counted | unrecorded | 2ac9afb,4efd026
+  Disk free-space probe blocked receive pipeline; first pool-based repair still awaited it.
+
+MH28 | B | G | counted | unrecorded | 9f49644
+  Duplicated NMEA time formatters emitted four fraction digits at leap second.
+
+MH29 | S | G | counted | unrecorded | 79f03e2
+  Resume failed to re-pin view to newest bytes.
+
+MH30 | C | G | counted | unrecorded | 249cefd
+  Dormant transition kept high-resolution timer request during indefinite wait.
+
+MH31 | S | G | counted | unrecorded | a3314fc
+  Old timing snapshot was presented as a recent window indefinitely.
+
+MH32 | C | G | counted | unrecorded | e49697a
+  Serial stall truth reconstructed from droppable notices lost totals or episode end.
+
+MH33 | E | G | counted | unrecorded | e49697a
+  Poisoned control-line cell hid serial controls or froze stale values.
+
+MH34 | E | G | counted | unrecorded | 65dde25
+  Panic bypassed stall completion, leaving an active episode on dead reader.
+
+MH35 | B | R | counted | unrecorded | 7ae2915
+  Sum of victim waits was presented as elapsed blocking time.
+
+MH36 | B | R | counted | unrecorded | 7ae2915
+  Lateness population included withheld points but was labeled actual sends.
+
+MH37 | S | R | counted | unrecorded | 7ae2915
+  Historical recovered failure outranked current missed-send condition.
+
+MH38 | S | G | counted | unrecorded | eb3643c
+  Capacity verdict used unapplied UI drafts rather than running configuration.
+
+MH39 | D | G | counted | unrecorded | 315fd04
+  Both rendering builders ignored persisted HexGrouping.
+
+MH40 | B | G | counted | unrecorded | 315fd04
+  Mark on window end was admitted then duplicated with next byte.
+
+MH41 | B | R | counted | unrecorded | 888be1c
+  Append sidecar index used run-local counter instead of actual file offsets.
+
+MH42 | I | R | counted | unrecorded | 298798a
+  Hex fit-to-width path split byte digits and stranded separators.
+
+MH43 | S | R | counted | unrecorded | 298798a
+  Cache key omitted grouping; scrollback failed to restyle.
+
+MH44 | B | G | counted | unrecorded | bfb9c0c
+  Hex renderer treated multi-column Mark as one cell and split byte digits.
+
+MH45 | C | R | counted | unrecorded | 3bb1c0e
+  Miss attribution retained only latest blocking write and lost earlier causes.
+
+MH46 | S | G | counted | unrecorded | 83ea6bb
+  New Profile retained parallel warning-dismissal vector, leaking state and memory.
+
+MH47 | E | G | counted | unrecorded | ede86b8
+  Serial retry reused unusable detached-device handle forever.
+
+MH48 | D | R | counted | unrecorded | 4e320e4
+  Reloadable log filter was sibling of sinks and did not constrain them.
+
+MH49 | C | R | counted | unrecorded | 4e320e4
+  Lost failure or recovery edges left current channel health and episode count wrong.
+
+MH50 | C | R | counted | unrecorded | f96efcf
+  Saturated GUI log queue silently lost events while displaying complete counts.
+
+MH51 | E | R | counted | unrecorded | f96efcf
+  File log losses had no persistent gap evidence including shutdown tails.
+
+MH52 | S | G | counted | unrecorded | 13a8e41
+  Drop warning became entirely hidden inside initially collapsed Output section.
+
+MH53 | E | G | counted | unrecorded | 698eb05
+  CLI had no logged cadence episode or summary despite missed sends.
+
+MH54 | D | G | excluded: test-only | unrecorded | 1ac3207
+  TEST ONLY: document guard matched own allowlist and identifier substrings.
+
+MH55 | B | R | counted | unrecorded | e0deddd
+  MODBUS CRC emitted high byte first; test asserted wrong order.
+
+MH56 | V | R | counted | unrecorded | 61e1b6e
+  Non-ASCII NMEA header panicked at UTF-8 byte slicing boundary.
+
+MH57 | V | R | counted | unrecorded | 61e1b6e
+  Checksum framing accepted signs and overlong hex through integer parsing.
+
+MH58 | I | R | counted | unrecorded | 61e1b6e
+  Parser dropped explicit empty field, breaking round trip.
+
+MH59 | V | R | counted | unrecorded | 61e1b6e
+  AIS fragment and fill-bit values outside protocol ranges accepted.
+
+MH60 | I | R | counted | unrecorded | 6127f48
+  Matcher lost older carry and missed patterns spanning three short reads.
+
+MH61 | S | G | counted | unrecorded | 186e239
+  RTS and DTR outputs falsely initialized off and overwritten by input-line update.
+
+MH62 | B | G | counted | unrecorded | 5aa7264
+  Repeated start faults accumulated unbounded diagnostics.
+
+MH63 | E | G | counted | unrecorded | 84d3cad
+  Listener saved profile in place, exposing truncation on interrupted save.
+
+MH64 | C | G | counted | unrecorded | 84d3cad
+  Concurrent talker saves shared one temporary filename.
+
+MH65 | V | G | counted | unrecorded | 20ca99d
+  UDP bound IPv4 even for IPv6 destination or changed address family.
+
+MH66 | V | G | counted | unrecorded | 20ca99d
+  Oversized UDP payload accepted until repeated send failures.
+
+MH67 | E | G | counted | unrecorded | ff73f11
+  Finished runner discarded without join, hiding panic as normal end.
+
+MH68 | E | G | counted | unrecorded | 7c7936e
+  Append trusted crash-damaged timestamp index tail.
+
+MH69 | E | G | counted | unrecorded | 8da81dc
+  Shutdown serially waited, hid incomplete finalization, and could block at runtime drop.
+
+MH70 | E | G | counted | unrecorded | 134c5f9,9ebc132
+  Non-Ctrl-C OS shutdown bypassed listener drain and finalization.
+
+MH71 | E | G | counted | unrecorded | 4efd026
+  Failed free-space query silently concealed inability to assess destination.
+
+MH72 | C | R | counted | unrecorded | 3a50127
+  Per-boundary-match diagnostics flooded log under normal fragmented input.
+
+MH73 | S | R | counted | unrecorded | e115b40
+  Listener CLI exited before recoverable late device could retry.
+
+MH74 | B | R | counted | unrecorded | e58a0c7
+  CRC-16/CCITT label concealed actual incompatible KERMIT variant.
+
+MH75 | E | G | counted | unrecorded | 249cefd
+  Windows timer request failure presented as success and paired with release.
+
+LR01 | E | R | counted | unrecorded | 0bfeb90
+  Thread-start failure panicked and could retain pending-start.
+
+LR02 | V | R | counted | unrecorded | 0bfeb90
+  Proprietary numeric NMEA fields accepted NaN and infinity.
+
+LR03 | D | R | counted | unrecorded | 4412716
+  Empty view config produced different defaults in GUI and recording renderer.
+
+LR04 | S | R | counted | unrecorded | 4a02a61
+  Brief reconnect reset retry count/backoff, defeating limit for flapping device.
+
+LR05 | B | R | counted | unrecorded | 641cb1d
+  Rate meters divided unfinished buckets by five seconds, understating steady rate.
+
+LR06 | C | R | counted | unrecorded | aab5720
+  Four separately synchronized recorder fields allowed enqueue after lost data; two race interleavings.
+
+LR07 | D | R | counted | unrecorded | 322373e
+  CLI log silently dropped lines while GUI log counted and marked losses.
+
+LR08 | C | R | counted | unrecorded | 946fd39
+  Periodic disk check repeatedly rescanned growing folder, causing increasing recurring work.
+
+LR09 | C | R | counted | unrecorded | 054c2be
+  Faulted pipeline stuck in finalize made status wait forever and blocked other channels and stop.
+
+LR10 | S | R | counted | unrecorded | 054c2be
+  Redundant Begin waited for retiring recorder before recognizing it was already recording.
+
+LR11 | V | R | counted | unrecorded | 7c80ae4
+  Disk threshold above recovery range or zero accepted.
+
+LR12 | C | R | counted | unrecorded | 7c80ae4
+  Synchronous profile file work ran on async driver worker.
+
+LR13 | I | R | counted | unrecorded | 7c80ae4
+  Impossible UTF-8 lead bytes were held as incomplete tails.
+
+LR14 | B | R | counted | unrecorded | 35ddc52
+  ZDA zone used opposite sign convention, causing twice-offset error.
+
+LR15 | E | R | counted | unrecorded | a02301f,ef91586,a34d288
+  Log worker joined without deadline after bounded channel stop.
+
+LR16 | E | R | counted | unrecorded | a02301f
+  Log worker discarded final flush failure.
+
+LR17 | E | R | counted | unrecorded | a34d288
+  Rotation discarded finalization failure and continued without reporting gap.
+
+LR18 | C | R | counted | unrecorded | a34d288
+  Biased select starved flush under persistent backlog.
+
+LR19 | I | R | counted | unrecorded | a34d288
+  Record Begin/Stop took effect at read end rather than match position.
+
+LR20 | V | R | counted | unrecorded | a34d288
+  Rule expansion generated about 4.19 million firings and 288 MiB from one read.
+
+LR21 | B | R | counted | unrecorded | a34d288
+  Mark inside multibyte character vanished.
+
+LR22 | E | R | counted | unrecorded | bfd7f9e,a34d288
+  Abandoned inner finalize with snapshot was reported complete.
+
+LR23 | S | R | counted | unrecorded | a34d288
+  Cached or retained status lacked freshness provenance.
+
+LR24 | S | R | counted | unrecorded | a34d288
+  Reconnect stability counted slow opening time as time running.
+
+LR25 | C | R | counted | unrecorded | a34d288
+  Lossy telemetry lane carried one-time ChannelAdded result.
+
+LR26 | C | R | counted | unrecorded | a34d288
+  Driver awaited commands, profile results and status rounds without aggregate progress bounds.
+
+LR27 | V | R | counted | unrecorded | a34d288
+  Validated profile defaults never reached executable config.
+
+LR28 | C | R | counted | unrecorded | c076852,ef91586
+  Busy send loop failed to detect disconnected owner; residual of EH57.
+
+LR29 | C | R | counted | unrecorded | ef91586
+  CLI ignored current error in cumulative counters and could not repair dropped edges.
+
+LR30 | S | R | counted | unrecorded | ef91586
+  Every-send sampling still suppressed repeated message, sampling four of ten sends.
+
+LR31 | S | R | counted | unrecorded | ef91586
+  Failed apply plus failed rollback left mixed settings shown as confirmed old config.
+
+LR32 | V | R | counted | unrecorded | ef91586
+  CLI bypassed interface/payload validation and retried oversized UDP forever.
+
+LR33 | I | R | counted | unrecorded | f73947c
+  Nested Stop/Begin overlap still made recording depend on read boundaries.
+
+LR34 | V | R | counted | unrecorded | f73947c
+  Capped firings cloned unbounded actions/separators, permitting 224 MiB expansion.
+
+LR35 | I | R | counted | unrecorded | f73947c
+  Cross-read matches were capped before sorting, discarding earliest matches.
+
+LR36 | I | R | counted | unrecorded | f73947c
+  Bare Mark emitted before Record actions and disappeared under some chunking.
+
+LR37 | E | R | counted | unrecorded | f73947c
+  Pipeline panic shared absent-pipeline outcome and was reported complete.
+
+LR38 | S | R | counted | unrecorded | f73947c
+  Latest run without final snapshot left earlier run figures labeled fresh.
+
+LR39 | C | R | counted | unrecorded | f73947c
+  Reliable events overtook older periodic snapshots, restoring stale Running after Stop.
+
+LR40 | C | R | counted | unrecorded | f73947c
+  Autonomous reconnect events filled unbounded reliable GUI lane.
+
+LR41 | E | R | counted | unrecorded | 0eae290,fa42185
+  GUI close had unbounded runner joins; write timeout did not bound whole send.
+
+LR42 | S | R | counted | P2 | 5754d57
+  Unselected paused channel froze pop-out without reporting pause.
+
+LR43 | S | R | counted | P2 | 5754d57
+  Shared pop-out panel identity let one window's dimensions cut off another's controls.
+
+LR44 | E | R | counted | P3 | 5754d57
+  Full queue lost Linemon request despite promised retry; no visible failure.
+
+LR45 | C | R | counted | P1 | a06ef89,fd1fe53
+  CLI could not process stop while opening interface, consuming shutdown hold.
+
+LR46 | S | R | counted | P2 | a06ef89
+  Completion resurrected reconnect after live policy disabled it.
+
+LR47 | S | R | counted | unrecorded | a06ef89
+  Faulted channel served and showed serial control lines as live.
+
+LR48 | S | R | counted | unrecorded | a06ef89,ffec114
+  Unset or flow-controlled RTS/DTR shown low without establishing actual output state.
+
+LR49 | C | R | counted | P2 | a06ef89
+  Baud preset click was overwritten by custom field's lost-focus handler.
+
+LR50 | S | R | counted | unrecorded | a06ef89
+  Failed new Linemon open retained previous port's run facts and lines.
+
+LR51 | C | R | counted | unrecorded | 67b85ff
+  GUI driver awaited starts and stops inline, freezing all readouts.
+
+LR52 | I | R | counted | unrecorded | f27650d,9b6b8bf
+  TCP EOF was unnoticed and write into dead connection counted as sent.
+
+LO01 | E | G | counted | unrecorded | eb9b9b1
+  Manual channel stop awaited finalize without deadline.
+
+LO02 | C | G | counted | unrecorded | eb9b9b1
+  Begin awaited detached stop without deadline, blocking pipeline.
+
+LO03 | E | G | counted | unrecorded | 456dfa3
+  Talker Unix SIGTERM/SIGHUP bypassed graceful stop.
+
+LO04 | E | G | counted | unrecorded | 456dfa3
+  Talker Windows close/logoff/shutdown did not hold process for graceful stop.
+
+LO05 | V | G | counted | unrecorded | 701b837
+  TCP Listener offered accepted connections with no display or recording path.
+
+LO06 | S | G | counted | unrecorded | 5b8dc08
+  TCP retained dead stream forever instead of reopening at retry.
+
+LO07 | I | G | counted | unrecorded | d85d5c8
+  write_all concealed accepted prefix, corrupting partial-send and byte totals.
+
+LO08 | I | G | counted | unrecorded | f27650d
+  TCP never drained peer replies; unread close could reset connection.
+
+LO09 | V | G | counted | unrecorded | cdb4ce7,2de899b
+  Both profile formats ignored unknown keys, including a tagged unit variant bypass.
+
+LO10 | V | G | counted | unrecorded | cdb4ce7,2de899b
+  Missing profile schema version silently defaulted current.
+
+LO11 | V | G | counted | unrecorded | f1e7e75
+  Profile/runtime capacities and expanded configuration limits were unchecked.
+
+LO12 | V | G | counted | unrecorded | 59dc979
+  Rotating filename validation omitted live Begin and rename paths.
+
+LO13 | E | G | counted | unrecorded | 2ca6f17
+  Refused UDP receive-buffer request prevented bind instead of accepting OS default.
+
+LO14 | C | G | counted | unrecorded | 96ae7a1
+  ProfileLoaded overwrote skipped-channel warning before a GUI frame.
+
+LO15 | I | G | counted | unrecorded | 1d633ef
+  Windows TCP timeout falsely classified as definitely zero-byte failure.
+
+LO16 | B | G | counted | unrecorded | 91fab57
+  Marker edit mixed byte and character offsets and panicked on non-ASCII replacement.
+
+LO17 | S | G | counted | unrecorded | 0568a39
+  Unexpected receive or pipeline end left Running without reconnect.
+
+LO18 | B | G | counted | unrecorded | f0debd1
+  Subsecond outage displayed as zero seconds.
+
+LO19 | E | G | counted | unrecorded | 2839612
+  Stop deadline equaled longest blocking call, falsely timing out as call returned.
+
+LO20 | B | G | counted | unrecorded | db319b3
+  Last allowed reconnect failure armed nonexistent extra attempt.
+
+LO21 | B | G | counted | unrecorded | e6b7c4c
+  Interval errors identified zero-based message instead of displayed one-based message.
+
+LO22 | E | G | counted | unrecorded | 189725b
+  Blocking planner failure lost planner; next retry panicked on assumed presence.
+
+LO23 | S | G | counted | unrecorded | 33d466f
+  Runner ending itself retained confirmed config and false live capacity.
+
+LO24 | D | G | counted | unrecorded | 78839db
+  CLI send-failure warning stated different open-retry schedule.
+
+LO25 | S | G | counted | unrecorded | f018441
+  Serial stall log presented threshold-time duration as whole episode.
+
+LO26 | C | G | counted | unrecorded | 5f4c4d9
+  Direct console output blocked acquisition/sending, measured 118.1-second stall.
+
+LO27 | C | G | counted | unrecorded | 699efc3
+  Closing summary interleaved with queued asynchronous log output.
+
+LO28 | S | G | counted | unrecorded | 82a355b
+  Minimizing main window removed Linemon viewport.
+
+LO29 | S | G | counted | unrecorded | 82a355b
+  Refused Linemon port later opened without new Start.
+
+LO30 | C | G | counted | unrecorded | 82a355b
+  Multicast text editing reopened port on each keystroke.
+
+LO31 | S | G | counted | unrecorded | d5186fb
+  Intermediate no-port state lost source identity needed for clear-on-change.
+
+LO32 | S | G | merged into LR48 | unrecorded | ffec114
+  Windows RTS/CTS output falsely seeded low; merged into LR48.
+
+LO33 | D | G | counted | unrecorded | ffec114
+  RTS/DTR changes omitted stream markers applied to other changes.
+
+LO34 | S | G | counted | unrecorded | ffec114,137309d,2622863
+  Port list remained stale across unplug and reopen.
+
+LO35 | E | G | counted | unrecorded | 137309d
+  FTDI zero-write stall reported wrong failure, with misleading open-only hint.
+
+LO36 | V | G | counted | unrecorded | bbc00ed
+  Serial editor offered options underlying backend refused.
+
+LO37 | B | G | counted | unrecorded | 5eac1f6
+  Hourly rotation countdown vanished during ambiguous DST hour.
+
+LO38 | S | G | counted | unrecorded | 9ce92a9
+  Finalized faulted pipeline left cached status without actual serial fault cause.
+
+LO39 | D | G | counted | unrecorded | 7354789
+  Status bar counted outages as errors while channel/log counted warnings.
+
+LO40 | E | G | counted | unrecorded | 6194f27
+  GUI-start profile resolution failure silently discarded requested profile.
+
+LO41 | D | G | counted | unrecorded | 0ea9e52
+  Bare recording marker absent from live view and named invisible ephemeral rule.
+
+LO42 | V | G | counted | unrecorded | 678bc09
+  One invalid persisted Linemon field reset all valid settings.
+
+LO43 | C | G | counted | unrecorded | 193ec0e
+  Windows specific bind stole unicast from supposedly exclusive wildcard-bound socket.
+
+SEPARATE TEST, BUILD, DOCUMENTATION, AND DISPOSITION EVIDENCE
+----------------------------------------------------------
+Tests/benchmarks (not product-design numerator):
+- c67abb4: time-named temporary files collided under parallel tests on coarse clock.
+- 64bee3d: fixed 60ms send window and draining before stop/join made cadence test flaky.
+- 79a4bc5: below-cap benchmark reused a pipeline until it was at capacity.
+- d34e2ea (MH07): ephemeral port reservation released before bind; AddrInUse race.
+- 1ac3207 (MH54): doc guard searched its own allowlist and identifier substrings.
+- fd7d95e: five tests relied on short timing assumptions (saturation, send failure,
+  recovery, serial poll cadence, logger lock timing); moved to event/synthetic-clock
+  checks. Commit has inconsistent aggregate failure counts; do not use its exact
+  16/20 versus 18/20 numbers as an incidence statistic.
+- e0c9372: cadence test rejected a correctly reported real miss on loaded CI.
+- 36f1ebf: loopback match test counted an unrelated UDP receive-buffer warning.
+- d28b549: test still expected PostRead after Linux kernel timestamps were enabled.
+- bbc00ed: narrow-pane tests measured room after drawing, leaving vacuous checks.
+
+Observed CI failure examples:
+- 45640417206: Linux UDP timestamp expectation KernelSoftware vs PostRead.
+- 43605959627: macOS cadence test plus private rustdoc link failures.
+- 36884290003 and 36890285663: same Linux match-warning assertion 2 vs 1;
+  repeated CI failures are not two product defects.
+- 29156755949: fixed-window scheduler test failed on macOS.
+- 43598523242: removing accesskit accidentally removed Linux window backends;
+  5637399 explicitly requested x11/wayland.
+- 36811163564 and 36811349449: Windows-only constant ungated on Unix; 78c2237.
+- Dependency-policy failures include repeated chrono advisory, Tokio I/O safety,
+  zbus-family maintenance notices, url vulnerability, webbrowser advisory,
+  anyhow/quick-xml advisories. These are not evidence for a wiredata state-machine
+  flaw and are not included in its product-design numerator.
+- 30 failed retained runs is a workflow count, not 30 independent defects; failures
+  include dependency policy, lint, docs, platform setup, tests and unavailable logs.
+
+Documentation and nonfunctional review work excluded from numerator:
+- 0eae290 corrects interface-update, timer-granularity and exit-wait claims.
+  Its real unbounded GUI-close concern is counted once as LR41.
+- 5754d57 restores misplaced rustdoc and stale Linemon/pop-out docs, and renames a
+  test that proved no duplicate bytes rather than exactly one poll.
+- 7ab189d corrects retry/exit-code text, section references, and a claimed 1ms retry
+  pace (actual attempt polling was 500ms).
+- 9dbc5ec reconciles ADR contradictions and superseded decisions.
+- 5deb7ea documents nine incorrect hover descriptions; no runtime behavior changed.
+- Comment-only and vocabulary/formatting passes, speculative optimizations,
+  publication metadata, and deliberate new features are not runtime defects.
+
+Rejected/qualified hypotheses:
+- 657d40a / 79a4bc5 measured proposed heap, static buffer, interval caching,
+  scrollback eviction and matcher optimizations; they do not establish defects.
+  Corrected microbenchmarks do not establish end-to-end worst-case guarantees.
+- 2879814 retracts extra CLI blank line as terminal artifact.
+- 1d56499 rejects forced scale as explanation of launch flash.
+- 193ec0e distinguishes actual Windows wildcard/specific-address takeover from
+  unsupported claim that every same-address unshared second bind succeeds.
+- Talker TODO's 2026-11-22 FTDI freeze remains unexplained and unreproduced.
+  Moving port enumeration and bounding close do not prove the original cause.
+- Slow-disk rotation soak and Linux soak runs remain gaps in listener TODO.
+- nmea0183 TODO admits the normative specification is a placeholder and leaves
+  checksummed PRDID input behavior unresolved. Ambiguity is a process risk, not
+  a counted implementation defect without a settled contract.
+
+Interpretation limits:
+Historical review claims are corroborated by correction descriptions, selected
+diffs and regression-test/current-code inspection, not by rerunning every old
+revision. The working tree stayed clean. No new build/tests were needed for this
+read-only diagnosis. Latest CI success is context, not proof of semantic safety.
+We cannot establish that every review had multiple high/medium defects, count
+independent rediscoveries accurately, or infer an outstanding-defect rate without
+the missing original reports. Counts are reproducible classification of this
+reconstructed corpus, with selection and classification uncertainty.
