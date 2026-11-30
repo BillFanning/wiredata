@@ -98,23 +98,22 @@ impl Profile {
         Ok(profile)
     }
 
-    /// Check that every message in every channel would compile and fits its
-    /// channel's interface.
+    /// Check that every channel can run: its interface's settings, its
+    /// messages, and that it has at least one ([`ChannelConfig::problems`]).
     ///
-    /// Cheap preflight (see [`InterfaceConfig::check_message`]): run it after
-    /// load to surface all payload errors before any interface is opened or
-    /// any thread spawned. Labels are 1-based to match the UI.
-    ///
-    /// [`InterfaceConfig::check_message`]: crate::core::channel::InterfaceConfig::check_message
+    /// Cheap preflight: run it after load to surface every problem before any
+    /// interface is opened or any thread spawned. Each line names its
+    /// channel 1-based, as the GUI does.
     pub fn validate(&self) -> anyhow::Result<()> {
-        for (ci, channel) in self.channels.iter().enumerate() {
-            for (mi, message) in channel.messages.iter().enumerate() {
-                channel
-                    .interface
-                    .check_message(message)
-                    .with_context(|| format!("channel {} message {}", ci + 1, mi + 1))?;
-            }
-        }
+        let problems: Vec<String> = self
+            .channels
+            .iter()
+            .enumerate()
+            .flat_map(|(i, channel)| {
+                crate::core::channel::describe_problems(i, &channel.name, &channel.problems())
+            })
+            .collect();
+        anyhow::ensure!(problems.is_empty(), "{}", problems.join("\n"));
         Ok(())
     }
 
@@ -244,7 +243,7 @@ mod tests {
         let err = p.validate().unwrap_err();
         // 1-based labels pointing at the offending message.
         assert!(
-            format!("{err:#}").contains("channel 2 message 1"),
+            format!("{err:#}").contains("channel 2: message 1"),
             "{err:#}"
         );
         p.channels.pop();

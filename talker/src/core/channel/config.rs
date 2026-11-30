@@ -279,11 +279,268 @@ pub enum UdpMode {
     },
 }
 
+// ── checks ────────────────────────────────────────────────────────────────────
+
+/// Something that keeps a channel from running. The one list of interface and
+/// channel rules: the GUI's Save and Start, a live interface change and the
+/// CLI all check through [`InterfaceConfig::problems`] and
+/// [`ChannelConfig::problems`], so a value one of them refuses, the others
+/// refuse too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelProblem {
+    NoSerialPort,
+    ZeroBaud,
+    ZeroPort,
+    NotMulticast(Ipv4Addr),
+    TtlTooHigh(u32),
+    Ipv6Broadcast,
+    NoMessages,
+    /// Message `number` (1-based) does not compile or fit its interface.
+    Message {
+        number: usize,
+        why: String,
+    },
+}
+
+impl std::fmt::Display for ChannelProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoSerialPort => f.write_str("no serial port is chosen"),
+            Self::ZeroBaud => f.write_str("the baud rate is 0"),
+            Self::ZeroPort => f.write_str("the destination port is 0; choose one from 1 to 65535"),
+            Self::NotMulticast(group) => write!(
+                f,
+                "{group} is not a multicast group; groups run from 224.0.0.0 to 239.255.255.255"
+            ),
+            Self::TtlTooHigh(ttl) => write!(f, "a TTL of {ttl} is over the limit of 255"),
+            Self::Ipv6Broadcast => {
+                f.write_str("IPv6 has no broadcast; send to an IPv6 address as unicast instead")
+            }
+            Self::NoMessages => f.write_str("the channel has no messages"),
+            Self::Message { number, why } => write!(f, "message {number}: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for ChannelProblem {}
+
+impl InterfaceConfig {
+    /// Every problem with this interface's settings; empty when it can be
+    /// opened as far as configuration can tell. Whether the port or address
+    /// exists is found when it opens.
+    pub fn problems(&self) -> Vec<ChannelProblem> {
+        let mut problems = Vec::new();
+        match self {
+            Self::Serial(serial) => {
+                if serial.port.trim().is_empty() {
+                    problems.push(ChannelProblem::NoSerialPort);
+                }
+                if serial.baud_rate == 0 {
+                    problems.push(ChannelProblem::ZeroBaud);
+                }
+            }
+            Self::Udp(udp) => match &udp.mode {
+                UdpMode::Unicast { destination } => {
+                    if destination.port() == 0 {
+                        problems.push(ChannelProblem::ZeroPort);
+                    }
+                }
+                UdpMode::Broadcast { destination } => {
+                    if destination.port() == 0 {
+                        problems.push(ChannelProblem::ZeroPort);
+                    }
+                    if destination.is_ipv6() {
+                        problems.push(ChannelProblem::Ipv6Broadcast);
+                    }
+                }
+                UdpMode::Multicast {
+                    group, port, ttl, ..
+                } => {
+                    if !group.is_multicast() {
+                        problems.push(ChannelProblem::NotMulticast(*group));
+                    }
+                    if *port == 0 {
+                        problems.push(ChannelProblem::ZeroPort);
+                    }
+                    if let Some(ttl) = ttl.filter(|ttl| *ttl > 255) {
+                        problems.push(ChannelProblem::TtlTooHigh(ttl));
+                    }
+                }
+            },
+        }
+        problems
+    }
+
+    /// This interface, if it has no [`problems`](Self::problems). A live
+    /// interface change takes only a [`CheckedInterface`].
+    pub fn checked(self) -> Result<CheckedInterface, Vec<ChannelProblem>> {
+        let problems = self.problems();
+        if problems.is_empty() {
+            Ok(CheckedInterface(self))
+        } else {
+            Err(problems)
+        }
+    }
+}
+
+/// An interface configuration with no [`problems`](InterfaceConfig::problems).
+/// Only [`InterfaceConfig::checked`] makes one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckedInterface(InterfaceConfig);
+
+impl CheckedInterface {
+    pub fn get(&self) -> &InterfaceConfig {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> InterfaceConfig {
+        self.0
+    }
+}
+
+impl ChannelConfig {
+    /// Every problem that keeps this channel from running: its interface's,
+    /// having no messages, and each message that does not compile or does
+    /// not fit its interface. Empty for a channel that can run.
+    pub fn problems(&self) -> Vec<ChannelProblem> {
+        let mut problems = self.interface.problems();
+        if self.messages.is_empty() {
+            problems.push(ChannelProblem::NoMessages);
+        }
+        for (i, message) in self.messages.iter().enumerate() {
+            if let Err(error) = self.interface.check_message(message) {
+                problems.push(ChannelProblem::Message {
+                    number: i + 1,
+                    why: format!("{error:#}"),
+                });
+            }
+        }
+        problems
+    }
+}
+
+/// A channel ready to run: its configuration has no
+/// [`problems`](ChannelConfig::problems), and its schedule compiled. Only
+/// [`PreparedRun::new`] makes one, so the supervisor and the CLI's runners
+/// never start a channel that skipped the check.
+#[derive(Debug)]
+pub struct PreparedRun {
+    config: ChannelConfig,
+    schedule: crate::core::scheduler::Schedule,
+}
+
+impl PreparedRun {
+    /// Check `config` and compile its schedule, unarmed: the runner arms it
+    /// when its interface opens.
+    pub fn new(config: ChannelConfig) -> Result<Self, Vec<ChannelProblem>> {
+        let problems = config.problems();
+        if !problems.is_empty() {
+            return Err(problems);
+        }
+        // Every message compiled in the check, so this cannot fail on them;
+        // a failure is still reported rather than assumed away.
+        let schedule = crate::core::scheduler::Schedule::compile_unarmed(&config.messages)
+            .map_err(|error| {
+                vec![ChannelProblem::Message {
+                    number: 1,
+                    why: format!("{error:#}"),
+                }]
+            })?
+            .with_alignment(config.cadence_alignment);
+        Ok(Self { config, schedule })
+    }
+
+    pub fn config(&self) -> &ChannelConfig {
+        &self.config
+    }
+
+    pub fn into_parts(self) -> (ChannelConfig, crate::core::scheduler::Schedule) {
+        (self.config, self.schedule)
+    }
+}
+
+/// The problems of a channel, one line each, labelled the way the GUI names
+/// the channel: "channel 2", or "channel 2 ("GPS")" when it has a name.
+pub fn describe_problems(index: usize, name: &str, problems: &[ChannelProblem]) -> Vec<String> {
+    let label = if name.is_empty() {
+        format!("channel {}", index + 1)
+    } else {
+        format!("channel {} (\u{201C}{name}\u{201D})", index + 1)
+    };
+    problems.iter().map(|p| format!("{label}: {p}")).collect()
+}
+
 // ── tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn udp(mode: UdpMode) -> InterfaceConfig {
+        InterfaceConfig::Udp(UdpConfig {
+            mode,
+            local_port: None,
+        })
+    }
+
+    /// TI-4, TD-5: the rules the GUI's fields showed are the core's, so the
+    /// CLI refuses the same values before opening anything.
+    #[test]
+    fn an_interface_that_cannot_work_has_its_problems_named() {
+        let mut serial = SerialConfig::new("");
+        serial.baud_rate = 0;
+        assert_eq!(
+            InterfaceConfig::Serial(serial).problems(),
+            vec![ChannelProblem::NoSerialPort, ChannelProblem::ZeroBaud]
+        );
+        let to = |a: &str| UdpMode::Unicast {
+            destination: a.parse().unwrap(),
+        };
+        assert_eq!(
+            udp(to("192.168.1.5:0")).problems(),
+            vec![ChannelProblem::ZeroPort]
+        );
+        assert!(
+            udp(to("[fe80::1]:5000")).problems().is_empty(),
+            "IPv6 unicast is fine"
+        );
+        assert_eq!(
+            udp(UdpMode::Broadcast {
+                destination: "[fe80::1]:5000".parse().unwrap()
+            })
+            .problems(),
+            vec![ChannelProblem::Ipv6Broadcast]
+        );
+        let group = |g: &str, ttl| UdpMode::Multicast {
+            group: g.parse().unwrap(),
+            port: 5000,
+            interface: None,
+            ttl,
+        };
+        assert!(udp(group("239.1.2.3", Some(255))).problems().is_empty());
+        assert_eq!(
+            udp(group("192.168.1.5", None)).problems(),
+            vec![ChannelProblem::NotMulticast("192.168.1.5".parse().unwrap())]
+        );
+        assert_eq!(
+            udp(group("239.1.2.3", Some(300))).problems(),
+            vec![ChannelProblem::TtlTooHigh(300)]
+        );
+    }
+
+    /// TG-7: a channel with no messages cannot run, so it cannot be saved or
+    /// started either; the CLI used to be the only one to refuse it.
+    #[test]
+    fn a_channel_without_messages_cannot_run() {
+        let channel = ChannelConfig::new(
+            udp(UdpMode::Unicast {
+                destination: "127.0.0.1:5000".parse().unwrap(),
+            }),
+            Vec::new(),
+        );
+        assert_eq!(channel.problems(), vec![ChannelProblem::NoMessages]);
+        assert!(PreparedRun::new(channel).is_err());
+    }
 
     #[test]
     fn a_serial_profile_sets_rts_and_dtr_only_when_it_says_so() {

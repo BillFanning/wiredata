@@ -22,12 +22,15 @@ use talker::core::capacity::{
     measured_service_estimate, service_sample_count, ChannelDemand, MessageDemand,
     MIN_SERVICE_SAMPLES,
 };
-use talker::core::channel::{InterfaceConfig, UdpConfig};
+use talker::core::channel::{ChannelConfig, InterfaceConfig, PreparedRun, UdpConfig};
 use talker::core::message::{MessageConfig, PayloadConfig};
 use talker::core::runner::{ObserverPolicy, STOP_LIMIT};
-use talker::core::scheduler::Schedule;
 use talker::core::supervisor::{CommandCompletion, CommandOutcome, TalkerSupervisor};
 use talker::core::telemetry::{recent_snapshot_state, RecentSnapshotState, RECENT_WINDOW};
+
+fn prepared(interface: InterfaceConfig, messages: Vec<MessageConfig>) -> PreparedRun {
+    PreparedRun::new(ChannelConfig::new(interface, messages)).expect("a channel that can run")
+}
 
 fn soak_secs() -> u64 {
     std::env::var("WIREDATA_SOAK_SECS")
@@ -154,13 +157,13 @@ fn multi_channel_udp_soak_totals_exact_at_rest() {
         let sink = UdpSink::spawn();
         sup.push_slot();
         let messages = vec![msg(&payload_hex_a, 2), msg(&payload_hex_b, 2)];
-        let schedule = Schedule::compile(&messages, Instant::now()).unwrap();
         sup.start(
             i,
             (i + 1).to_string(),
-            InterfaceConfig::Udp(UdpConfig::unicast(sink.addr)),
-            messages,
-            schedule,
+            prepared(
+                InterfaceConfig::Udp(UdpConfig::unicast(sink.addr)),
+                messages,
+            ),
         );
         sinks.push(sink);
     }
@@ -216,13 +219,13 @@ fn failed_send_storm_stays_bounded() {
     let mut sup = TalkerSupervisor::new(ObserverPolicy::sampled());
     sup.push_slot();
     let messages = vec![msg("ABCD", 2)];
-    let schedule = Schedule::compile(&messages, Instant::now()).unwrap();
     sup.start(
         0,
         "1",
-        InterfaceConfig::Udp(UdpConfig::unicast("255.255.255.255:9".parse().unwrap())),
-        messages,
-        schedule,
+        prepared(
+            InterfaceConfig::Udp(UdpConfig::unicast("255.255.255.255:9".parse().unwrap())),
+            messages,
+        ),
     );
 
     let secs = soak_secs();
@@ -294,13 +297,13 @@ fn fast_then_dormant_snapshot_expires_without_further_counters() {
     let mut sup = TalkerSupervisor::new(ObserverPolicy::sampled());
     sup.push_slot();
     let messages = vec![msg("ABCD", 5)];
-    let schedule = Schedule::compile(&messages, Instant::now()).unwrap();
     sup.start(
         0,
         "1",
-        InterfaceConfig::Udp(UdpConfig::unicast(sink.addr)),
-        messages,
-        schedule,
+        prepared(
+            InterfaceConfig::Udp(UdpConfig::unicast(sink.addr)),
+            messages,
+        ),
     );
 
     // Warm: wait on the telemetry itself, not on a guessed time.

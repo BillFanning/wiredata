@@ -25,7 +25,9 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, TrySendError};
 
-use crate::core::channel::{ChannelId, ControlLines, InterfaceConfig, OutputLine};
+use crate::core::channel::{
+    ChannelId, CheckedInterface, ControlLines, InterfaceConfig, OutputLine, PreparedRun,
+};
 use crate::core::internal_fault::InternalFaultTally;
 use crate::core::message::MessageConfig;
 use crate::core::run_summary::{RunId, RunSummary, RunTotals};
@@ -33,7 +35,6 @@ use crate::core::runner::{
     self, ActiveError, CommandExecution, CommandId, CommandTarget, ObserverPolicy,
     RunnerControlStatus, RunnerIdentity, TalkerCommand, TalkerHandle, TalkerStatus,
 };
-use crate::core::scheduler::Schedule;
 use crate::core::telemetry::{MessageTiming, SendTimingTelemetry};
 use crate::core::timing::{CadenceAlignment, TimerStatus};
 
@@ -526,19 +527,15 @@ impl TalkerSupervisor {
         self.slots.get(i)?.last_run_summary.as_ref()
     }
 
-    /// Start (or restart) channel `i` with an interface config and a compiled
-    /// schedule. `label` is the human name for log text (frozen for the run —
+    /// Start (or restart) channel `i` with a [`PreparedRun`], whose
+    /// configuration passed every check and whose schedule compiled. `label` is the human name for log text (frozen for the run —
     /// ADR-020; attribution itself rides the slot's stable id). Telemetry
     /// resets; the previous runner (if any) is stopped and handed to the new
     /// thread as a predecessor to join before the interface reopens.
-    pub fn start(
-        &mut self,
-        i: usize,
-        label: impl Into<String>,
-        cfg: InterfaceConfig,
-        messages: Vec<MessageConfig>,
-        schedule: Schedule,
-    ) {
+    pub fn start(&mut self, i: usize, label: impl Into<String>, run: PreparedRun) {
+        let (config, schedule) = run.into_parts();
+        let cfg = config.interface;
+        let messages = config.messages;
         let message_count = schedule.len();
         self.begin_start(i, message_count);
         let Some(slot) = self.slots.get_mut(i) else {
@@ -690,7 +687,8 @@ impl TalkerSupervisor {
     }
 
     /// Reopen channel `i`'s interface with a new configuration, live.
-    pub fn update_interface(&mut self, i: usize, cfg: InterfaceConfig) -> CommandSubmission {
+    pub fn update_interface(&mut self, i: usize, cfg: CheckedInterface) -> CommandSubmission {
+        let cfg = cfg.into_inner();
         let id = CommandId::mint();
         self.send_command(
             i,
@@ -1334,9 +1332,10 @@ mod tests {
     use std::time::{Duration, Instant, SystemTime};
 
     use super::*;
-    use crate::core::channel::{Interface, SerialConfig, UdpConfig};
+    use crate::core::channel::{ChannelConfig, Interface, SerialConfig, UdpConfig};
     use crate::core::message::{MessageConfig, PayloadConfig};
     use crate::core::runner::OpenRetry;
+    use crate::core::scheduler::Schedule;
 
     #[test]
     fn an_update_that_left_the_interface_closed_does_not_claim_settings_remain_in_use() {
@@ -1415,6 +1414,10 @@ mod tests {
 
     fn msg(hex: &str, interval_ms: u64) -> MessageConfig {
         MessageConfig::new(PayloadConfig::raw_hex(hex), interval_ms)
+    }
+
+    fn prepared(interface: InterfaceConfig, messages: Vec<MessageConfig>) -> PreparedRun {
+        PreparedRun::new(ChannelConfig::new(interface, messages)).expect("a channel that can run")
     }
 
     fn schedule(messages: &[MessageConfig]) -> Schedule {
@@ -1954,7 +1957,7 @@ mod tests {
         });
 
         let refused = InterfaceConfig::Serial(SerialConfig::new("/dev/does_not_exist_xyz"));
-        let failed = sup.update_interface(0, refused);
+        let failed = sup.update_interface(0, refused.checked().expect("checked"));
         assert_eq!(failed.outcome, CommandOutcome::Enqueued);
         assert_eq!(
             sup.applied_interface(0),
@@ -1999,7 +2002,7 @@ mod tests {
         let sink = UdpSocket::bind("127.0.0.1:0").expect("bind UDP sink");
         let replacement =
             InterfaceConfig::Udp(UdpConfig::unicast(sink.local_addr().expect("sink address")));
-        let succeeded = sup.update_interface(0, replacement.clone());
+        let succeeded = sup.update_interface(0, replacement.clone().checked().expect("checked"));
         assert_eq!(succeeded.outcome, CommandOutcome::Enqueued);
         assert!(matches!(
             poll_for_completion(&mut sup, succeeded.id),
@@ -2024,13 +2027,7 @@ mod tests {
         let mut sup = TalkerSupervisor::new(ObserverPolicy::sampled());
         sup.push_slot();
         let messages = vec![msg("AB", 20)];
-        sup.start(
-            0,
-            "1",
-            config.clone(),
-            messages.clone(),
-            schedule(&messages),
-        );
+        sup.start(0, "1", prepared(config.clone(), messages.clone()));
         assert!(
             sup.applied_interface(0).is_none(),
             "spawn is not proof that open completed"
@@ -2365,9 +2362,11 @@ mod tests {
         udp.local_port = Some(holder.local_addr().unwrap().port());
         let mut sup = TalkerSupervisor::new(ObserverPolicy::every_send());
         sup.push_slot();
-        let messages = vec![msg("AB", 50)];
-        let schedule = Schedule::compile(&messages, Instant::now()).unwrap();
-        sup.start(0, "1", InterfaceConfig::Udp(udp), messages, schedule);
+        sup.start(
+            0,
+            "1",
+            prepared(InterfaceConfig::Udp(udp), vec![msg("AB", 50)]),
+        );
 
         let mut samples = Vec::new();
         poll_until(&mut sup, &mut samples, |s| {

@@ -391,13 +391,21 @@ impl ConnDraft {
                     UdpModeDraft::Broadcast => &self.udp_broadcast,
                     UdpModeDraft::Multicast => &self.udp_multicast,
                 };
-                let addr: Ipv4Addr = pair.addr.parse().ok()?;
                 let port: u16 = pair.port.parse().ok()?;
+                // Unicast takes IPv6 too, as the core and the CLI always did
+                // (TI-6); IPv6 has no broadcast, and the transport joins
+                // multicast groups on IPv4.
+                let ipv4 = || pair.addr.parse::<Ipv4Addr>().ok();
                 let mut udp = match self.udp_mode {
-                    UdpModeDraft::Unicast => UdpConfig::unicast(SocketAddr::from((addr, port))),
-                    UdpModeDraft::Broadcast => UdpConfig::broadcast(SocketAddr::from((addr, port))),
+                    UdpModeDraft::Unicast => {
+                        let ip: std::net::IpAddr = pair.addr.parse().ok()?;
+                        UdpConfig::unicast(SocketAddr::new(ip, port))
+                    }
+                    UdpModeDraft::Broadcast => {
+                        UdpConfig::broadcast(SocketAddr::from((ipv4()?, port)))
+                    }
                     UdpModeDraft::Multicast => UdpConfig::multicast_with(
-                        addr,
+                        ipv4()?,
                         port,
                         self.udp_multicast_interface,
                         multicast_ttl(&self.udp_multicast_ttl)?,
@@ -604,8 +612,14 @@ impl ScheduleDraft {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    pub fn to_message_config(&self) -> Option<MessageConfig> {
-        let interval_ms: u64 = self.interval_ms.parse().ok()?;
+    /// This draft as a message, or why it is not one yet, in words for the
+    /// user. Each reason is its own: an NMEA message without its sentence was
+    /// reported as an invalid interval (TG-10).
+    pub fn to_message_config(&self) -> Result<MessageConfig, String> {
+        let interval_ms: u64 = self
+            .interval_ms
+            .parse()
+            .map_err(|_| "the interval is not a whole number of milliseconds".to_owned())?;
         let payload = match self.payload_kind {
             PayloadKind::Hex => PayloadConfig::raw_hex(&self.hex_data),
             PayloadKind::Utf8 => PayloadConfig::Utf8 {
@@ -627,7 +641,7 @@ impl ScheduleDraft {
             },
             PayloadKind::Nmea => {
                 if self.nmea_talker.is_empty() || self.nmea_sentence_type.is_empty() {
-                    return None;
+                    return Err("choose the NMEA talker and sentence type".to_owned());
                 }
                 let fields: Vec<String> = if self.nmea_fields.is_empty() {
                     vec![]
@@ -654,7 +668,7 @@ impl ScheduleDraft {
             algorithm: self.checksum_algorithm,
             intentionally_wrong: self.checksum_wrong,
         });
-        Some(MessageConfig {
+        Ok(MessageConfig {
             payload,
             interval_ms,
             timestamp,
@@ -907,6 +921,35 @@ mod tests {
         conn_round_trip(InterfaceConfig::Udp(udp));
     }
 
+    /// TI-6: the core and the CLI always sent unicast to IPv6; the GUI's
+    /// draft dropped such a channel as incomplete.
+    #[test]
+    fn udp_draft_takes_an_ipv6_unicast_destination() {
+        conn_round_trip(InterfaceConfig::Udp(UdpConfig::unicast(
+            "[fe80::1]:5000".parse().unwrap(),
+        )));
+    }
+
+    /// TG-10: an NMEA message with no sentence chosen was reported as an
+    /// invalid interval.
+    #[test]
+    fn a_message_draft_says_which_part_is_missing() {
+        let mut draft = ScheduleDraft {
+            payload_kind: PayloadKind::Nmea,
+            interval_ms: "1000".to_owned(),
+            ..ScheduleDraft::default()
+        };
+        assert_eq!(
+            draft.to_message_config(),
+            Err("choose the NMEA talker and sentence type".to_owned())
+        );
+        draft.interval_ms = "soon".to_owned();
+        assert_eq!(
+            draft.to_message_config(),
+            Err("the interval is not a whole number of milliseconds".to_owned())
+        );
+    }
+
     // ── ScheduleDraft round-trips ─────────────────────────────────────────────
     //
     // A message must survive MessageConfig -> ScheduleDraft -> to_message_config()
@@ -914,7 +957,7 @@ mod tests {
 
     fn message_round_trip(m: MessageConfig) {
         let draft = ScheduleDraft::from(&m);
-        assert_eq!(draft.to_message_config(), Some(m));
+        assert_eq!(draft.to_message_config(), Ok(m));
     }
 
     #[test]
@@ -1004,7 +1047,7 @@ mod tests {
         let draft = ScheduleDraft::from(&m);
         assert!(!draft.timestamp_enabled);
         assert!(!draft.checksum_enabled);
-        assert_eq!(draft.to_message_config(), Some(m));
+        assert_eq!(draft.to_message_config(), Ok(m));
     }
 
     #[test]

@@ -224,7 +224,7 @@ const UDP_MODE_HOVER: Hover = Hover::new(
 );
 
 const UNICAST_DESTINATION_HOVER: Hover = Hover::new(
-    "The IPv4 address of the one computer or device the datagrams go to.\n\n\
+    "The IPv4 or IPv6 address of the one computer or device the datagrams go to.\n\n\
      While the channel runs, Enter applies a change at once; leaving the box \
      any other way keeps it for Apply & Restart.",
 );
@@ -271,16 +271,21 @@ fn show_udp_destination(ui: &mut egui::Ui, conn: &mut ConnDraft) -> bool {
     // (no red on empty, no red on partial IPv4 like `192.168.1.`),
     // *strict* after — empty AND any malformed value go red. The
     // submit flag flips on the first Enter, Start, or profile load.
+    let unicast = mode == UdpModeDraft::Unicast;
     let (bad_addr, bad_port) = if pair_ref.submitted {
-        (
-            pair_ref.addr.parse::<Ipv4Addr>().is_err(),
-            pair_ref.port.parse::<u16>().is_err(),
-        )
+        let bad_addr = if unicast {
+            pair_ref.addr.parse::<std::net::IpAddr>().is_err()
+        } else {
+            pair_ref.addr.parse::<Ipv4Addr>().is_err()
+        };
+        (bad_addr, pair_ref.port.parse::<u16>().is_err())
     } else {
-        (
-            invalid_ipv4(&pair_ref.addr),
-            invalid_parse::<u16>(&pair_ref.port),
-        )
+        let bad_addr = if unicast {
+            invalid_ip_address(&pair_ref.addr)
+        } else {
+            invalid_ipv4(&pair_ref.addr)
+        };
+        (bad_addr, invalid_parse::<u16>(&pair_ref.port))
     };
 
     let (label, hover, hint, invalid_msg, addr_salt, port_salt) = match mode {
@@ -288,7 +293,7 @@ fn show_udp_destination(ui: &mut egui::Ui, conn: &mut ConnDraft) -> bool {
             "Destination",
             UNICAST_DESTINATION_HOVER,
             "192.168.1.100",
-            "enter an IPv4 address — e.g. 192.168.1.100",
+            "enter an IPv4 or IPv6 address — e.g. 192.168.1.100",
             "udp_unicast_addr",
             "udp_unicast_port",
         ),

@@ -85,6 +85,7 @@ pub(in crate::gui) fn interface_summary(conn: &ConnDraft) -> String {
     // Validators line up with `channel_blockers` so the summary's `?`s
     // match the disabled-Start tooltip exactly.
     let ok_ipv4 = |s: &str| s.parse::<Ipv4Addr>().is_ok();
+    let ok_ip = |s: &str| s.parse::<std::net::IpAddr>().is_ok();
     let ok_port = |s: &str| s.parse::<u16>().is_ok();
     let ok_any = |_: &str| true;
     let lp = if conn.local_port.is_empty() {
@@ -125,11 +126,12 @@ pub(in crate::gui) fn interface_summary(conn: &ConnDraft) -> String {
                 UdpModeDraft::Broadcast => ("broadcast", &conn.udp_broadcast),
                 UdpModeDraft::Multicast => ("multicast", &conn.udp_multicast),
             };
-            format!(
-                "UDP {label} {}:{}{lp}",
-                or_q(&pair.addr, ok_ipv4),
-                or_q(&pair.port, ok_port),
-            )
+            let addr = if conn.udp_mode == UdpModeDraft::Unicast {
+                or_q(&pair.addr, ok_ip)
+            } else {
+                or_q(&pair.addr, ok_ipv4)
+            };
+            format!("UDP {label} {addr}:{}{lp}", or_q(&pair.port, ok_port))
         }
     }
 }
@@ -200,11 +202,6 @@ fn channel_blockers(conn: &ConnDraft, sink: &mut BlockerSink) -> ControlFlow<()>
             if conn.serial_port.is_empty() {
                 sink(&|| "Channel: select a serial port".to_string())?;
             }
-            // The editor applies only a positive rate, so zero can come only
-            // from a saved profile.
-            if conn.baud_rate == 0 {
-                sink(&|| "Channel: baud rate must be a positive number".to_string())?;
-            }
         }
         ConnKind::Udp => {
             let (mode_label, pair, addr_label) = match conn.udp_mode {
@@ -212,8 +209,18 @@ fn channel_blockers(conn: &ConnDraft, sink: &mut BlockerSink) -> ControlFlow<()>
                 UdpModeDraft::Broadcast => ("broadcast", &conn.udp_broadcast, "address"),
                 UdpModeDraft::Multicast => ("multicast", &conn.udp_multicast, "group"),
             };
-            if pair.addr.is_empty() || pair.addr.parse::<Ipv4Addr>().is_err() {
-                sink(&|| format!("Channel: {mode_label} {addr_label} must be IPv4"))?;
+            // Unicast takes IPv6 too (TI-6).
+            let parses = match conn.udp_mode {
+                UdpModeDraft::Unicast => pair.addr.parse::<std::net::IpAddr>().is_ok(),
+                _ => pair.addr.parse::<Ipv4Addr>().is_ok(),
+            };
+            if !parses {
+                let what = if conn.udp_mode == UdpModeDraft::Unicast {
+                    "an IPv4 or IPv6 address"
+                } else {
+                    "IPv4"
+                };
+                sink(&|| format!("Channel: {mode_label} {addr_label} must be {what}"))?;
             }
             if pair.port.is_empty() || pair.port.parse::<u16>().is_err() {
                 sink(&|| format!("Channel: {mode_label} port must be 1–65535"))?;
@@ -226,6 +233,14 @@ fn channel_blockers(conn: &ConnDraft, sink: &mut BlockerSink) -> ControlFlow<()>
             {
                 sink(&|| "Channel: multicast TTL must be 0–255".to_string())?;
             }
+        }
+    }
+    // What the core refuses, said once and in the core's words: the same
+    // rules the CLI and Save apply (TI-4, TD-5). A draft that does not yet
+    // convert was reported above.
+    if let Some(interface) = conn.to_config() {
+        for problem in interface.problems() {
+            sink(&|| format!("Channel: {problem}"))?;
         }
     }
     ControlFlow::Continue(())
@@ -375,6 +390,37 @@ mod tests {
         texts
     }
 
+    /// TD-5: a destination port of 0 and a multicast group outside the
+    /// multicast range passed Start and failed at the socket. They block
+    /// Start now, in the core's words. IPv6 unicast does not (TI-6).
+    #[test]
+    fn start_blocks_what_the_core_refuses() {
+        let mut conn = ConnDraft::new(ConnKind::Udp);
+        conn.udp_mode = UdpModeDraft::Unicast;
+        conn.udp_unicast.addr = "fe80::1".to_owned();
+        conn.udp_unicast.port = "5000".to_owned();
+        assert!(
+            channel_blocker_texts(&conn).is_empty(),
+            "IPv6 unicast is fine"
+        );
+        conn.udp_unicast.port = "0".to_owned();
+        assert_eq!(
+            channel_blocker_texts(&conn),
+            ["Channel: the destination port is 0; choose one from 1 to 65535"]
+        );
+
+        conn.udp_mode = UdpModeDraft::Multicast;
+        conn.udp_multicast.addr = "192.168.1.5".to_owned();
+        conn.udp_multicast.port = "5000".to_owned();
+        assert_eq!(
+            channel_blocker_texts(&conn),
+            [
+                "Channel: 192.168.1.5 is not a multicast group; groups run from \
+              224.0.0.0 to 239.255.255.255"
+            ]
+        );
+    }
+
     /// The shared baud box applies only a positive rate, so a rate of zero can
     /// come only from a saved profile, and it still blocks Start.
     #[test]
@@ -385,7 +431,7 @@ mod tests {
         conn.baud_rate = 0;
         assert_eq!(
             channel_blocker_texts(&conn),
-            ["Channel: baud rate must be a positive number"]
+            ["Channel: the baud rate is 0"]
         );
     }
 }

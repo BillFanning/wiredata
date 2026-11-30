@@ -118,6 +118,18 @@ pub(super) fn invalid_ipv4(s: &str) -> bool {
         && s.parse::<std::net::Ipv4Addr>().is_err()
 }
 
+/// [`invalid_ipv4`], except that text with a colon is read as IPv6 being
+/// typed: red only for a character no IPv6 address has. A unicast
+/// destination takes either (TI-6).
+pub(super) fn invalid_ip_address(s: &str) -> bool {
+    if s.contains(':') {
+        s.chars()
+            .any(|c| !c.is_ascii_hexdigit() && c != ':' && c != '.')
+    } else {
+        invalid_ipv4(s)
+    }
+}
+
 pub(in crate::gui) fn hex_valid(s: &str) -> bool {
     let stripped: String = s
         .chars()
@@ -151,6 +163,25 @@ pub(in crate::gui) fn checksum_label(algorithm: ChecksumAlgorithm) -> &'static s
 mod tests {
 
     use super::*;
+
+    // ── invalid_ip_address ────────────────────────────────────────────────────
+
+    #[test]
+    fn an_ipv6_address_being_typed_is_not_invalid() {
+        for s in ["fe80:", "fe80::1", "::1", "2001:db8::", "::ffff:192.0.2.1"] {
+            assert!(!invalid_ip_address(s), "{s:?} is IPv6 being typed");
+        }
+        for s in ["fe80::g", "fe80::1 ", "[::1]"] {
+            assert!(
+                invalid_ip_address(s),
+                "{s:?} has a character IPv6 never has"
+            );
+        }
+        assert!(
+            invalid_ip_address("192.168.1.300"),
+            "IPv4 is checked as before"
+        );
+    }
 
     // ── invalid_ipv4 ──────────────────────────────────────────────────────────
 

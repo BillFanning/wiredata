@@ -4,8 +4,8 @@ mod system_list;
 mod udp;
 
 pub use config::{
-    ChannelConfig, DataBits, FlowControl, InterfaceConfig, Parity, SerialConfig, StopBits,
-    UdpConfig, UdpMode,
+    describe_problems, ChannelConfig, ChannelProblem, CheckedInterface, DataBits, FlowControl,
+    InterfaceConfig, Parity, PreparedRun, SerialConfig, StopBits, UdpConfig, UdpMode,
 };
 pub use serial::RTS_HIGH_UNDER_RTS_CTS;
 pub(crate) use serial::WRITE_TIMEOUT;

@@ -18,7 +18,9 @@ use wiredata_ui::diagnostics::{attention_callout, SignalTone};
 use wiredata_ui::selection;
 
 use crate::core::{
-    channel::{AddressList, ChannelConfig, ChannelId, InterfaceConfig, LocalAddress, PortList},
+    channel::{
+        AddressList, ChannelConfig, ChannelId, InterfaceConfig, LocalAddress, PortList, PreparedRun,
+    },
     logging::{
         FileLogConfig, FileLogState, FileLogToggle, GuiLogHealth, LogEvent, LogFolderOpener,
         LogFolderState, LogLevel, LogLevelHandle, LoggingConfig,
@@ -26,7 +28,6 @@ use crate::core::{
     message::{code_page_replacements, CodePage, CodePageReplacementSummary, MessageConfig},
     profile::Profile,
     runner,
-    scheduler::Schedule,
     supervisor::TalkerSupervisor,
 };
 
@@ -193,6 +194,7 @@ fn drafts_to_channels(
             continue;
         };
         let mut messages = Vec::new();
+        let mut complete = true;
         for (m, d) in sched_drafts
             .get(i)
             .map(Vec::as_slice)
@@ -201,19 +203,26 @@ fn drafts_to_channels(
             .enumerate()
         {
             match d.to_message_config() {
-                Some(mc) => match interface.check_message(&mc) {
-                    Ok(()) => messages.push(mc),
-                    Err(err) => problems.push(format!("{label}, message {}: {err:#}", m + 1)),
-                },
-                None => problems.push(format!(
-                    "{label}, message {}: invalid interval — fix or remove it",
-                    m + 1
-                )),
+                Ok(mc) => messages.push(mc),
+                Err(why) => {
+                    problems.push(format!("{label}, message {}: {why}", m + 1));
+                    complete = false;
+                }
             }
         }
         let mut cfg = ChannelConfig::new(interface, messages);
         cfg.name = draft.name.clone();
         cfg.cadence_alignment = draft.cadence_alignment;
+        // The core's own check, so Save refuses what the CLI would: a channel
+        // with no messages was saved, then refused at the CLI (TG-7). Only
+        // when every message converted, so their numbers still line up.
+        if complete {
+            problems.extend(
+                cfg.problems()
+                    .iter()
+                    .map(|problem| format!("{label}: {problem}")),
+            );
+        }
         channels.push(cfg);
     }
     if problems.is_empty() {
@@ -265,7 +274,7 @@ impl MessageDraftAnalysis {
         let replacements = (draft.payload_kind == draft::PayloadKind::Ascii)
             .then(|| code_page_replacements(&draft.ascii_text, draft.ascii_code_page))
             .flatten();
-        let Some(config) = draft.to_message_config() else {
+        let Ok(config) = draft.to_message_config() else {
             return Self {
                 config: None,
                 validation_error: None,
@@ -421,45 +430,34 @@ fn prepare_profile_load(path: &Path) -> anyhow::Result<PreparedProfileLoad> {
     })
 }
 
-/// A fully built replacement run. Constructing this value is pure draft
-/// preflight: it performs no I/O and does not mutate supervisor state, so a
-/// failure cannot disturb an already-running channel.
-#[derive(Debug)]
-struct PreparedChannelRun {
-    interface: InterfaceConfig,
-    messages: Vec<MessageConfig>,
-    schedule: Schedule,
-}
-
-fn prepare_channel_run(
-    conn: &ConnDraft,
-    drafts: &[ScheduleDraft],
-) -> anyhow::Result<PreparedChannelRun> {
+/// A fully built replacement run, through the core's one check
+/// ([`PreparedRun::new`]). Building it is pure draft preflight: it performs no
+/// I/O and does not mutate supervisor state, so a failure cannot disturb an
+/// already-running channel.
+fn prepare_channel_run(conn: &ConnDraft, drafts: &[ScheduleDraft]) -> anyhow::Result<PreparedRun> {
     let interface = conn
         .to_config()
         .context("interface configuration is incomplete or invalid")?;
-    anyhow::ensure!(!drafts.is_empty(), "channel has no messages");
     let messages = drafts
         .iter()
         .enumerate()
         .map(|(i, draft)| {
-            draft.to_message_config().with_context(|| {
-                format!("message {} is incomplete or has an invalid interval", i + 1)
-            })
+            draft
+                .to_message_config()
+                .map_err(|why| anyhow::anyhow!("message {}: {why}", i + 1))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let schedule = Schedule::compile_unarmed(&messages)?.with_alignment(conn.cadence_alignment);
-    // Compiling the schedule proved each message compiles; this adds whether
-    // one send fits the interface (a UDP datagram's size limit).
-    for (i, message) in messages.iter().enumerate() {
-        interface
-            .check_message(message)
-            .with_context(|| format!("message {}", i + 1))?;
-    }
-    Ok(PreparedChannelRun {
-        interface,
-        messages,
-        schedule,
+    let mut channel = ChannelConfig::new(interface, messages);
+    channel.cadence_alignment = conn.cadence_alignment;
+    PreparedRun::new(channel).map_err(|problems| {
+        anyhow::anyhow!(
+            "{}",
+            problems
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
     })
 }
 
@@ -474,13 +472,7 @@ fn replace_channel_run(
     drafts: &[ScheduleDraft],
 ) -> anyhow::Result<()> {
     let prepared = prepare_channel_run(conn, drafts)?;
-    supervisor.start(
-        index,
-        label,
-        prepared.interface,
-        prepared.messages,
-        prepared.schedule,
-    );
+    supervisor.start(index, label, prepared);
     Ok(())
 }
 
@@ -1275,9 +1267,14 @@ impl TalkerApp {
             return;
         };
         if self.sup.is_running(i) {
+            // A running channel takes only a checked interface; the Start
+            // blockers already show what is wrong with one that is not.
+            let Ok(checked) = cfg.checked() else {
+                return;
+            };
             // Enqueue is not application. The supervisor retains `cfg`; only the
             // runner's reliable success result updates the applied baseline below.
-            let _ = self.sup.update_interface(i, cfg);
+            let _ = self.sup.update_interface(i, checked);
         } else if i < self.profile.channels.len() {
             self.profile.channels[i].interface = cfg;
         } else {
@@ -2467,7 +2464,7 @@ mod tests {
         let err = prepare_channel_run(&conn, &[message])
             .expect_err("malformed marker must fail preflight");
         let text = format!("{err:#}");
-        assert!(text.contains("compiling message 1"), "error was: {text}");
+        assert!(text.starts_with("message 1: "), "error was: {text}");
         assert!(
             text.contains("complete ‹XX› byte marker"),
             "error was: {text}"
@@ -2481,11 +2478,12 @@ mod tests {
         let prepared =
             prepare_channel_run(&conn, &[message_draft("100")]).expect("valid candidate");
 
-        assert_eq!(prepared.messages.len(), 1);
-        assert_eq!(prepared.schedule.len(), 1);
-        assert_eq!(prepared.interface, conn.to_config().unwrap());
+        let (config, schedule) = prepared.into_parts();
+        assert_eq!(config.messages.len(), 1);
+        assert_eq!(schedule.len(), 1);
+        assert_eq!(config.interface, conn.to_config().unwrap());
         assert_eq!(
-            prepared.schedule.cadence_alignment(),
+            schedule.cadence_alignment(),
             crate::core::timing::CadenceAlignment::UtcPhase
         );
     }
@@ -2603,6 +2601,18 @@ mod tests {
         let problems = drafts_to_channels(&[serial_draft("A")], &[vec![malformed]])
             .expect_err("malformed payload must block the whole conversion");
         assert!(problems[0].contains("complete ‹XX› byte marker"));
+    }
+
+    /// TG-7: Save wrote a channel with no messages, which the CLI then
+    /// refused to run. Save now refuses it, in the core's words.
+    #[test]
+    fn a_channel_with_no_messages_cannot_be_saved() {
+        let problems = drafts_to_channels(&[serial_draft("A")], &[Vec::new()])
+            .expect_err("a channel with no messages cannot run");
+        assert_eq!(
+            problems,
+            ["Channel 1 (\u{201C}A\u{201D}): the channel has no messages"]
+        );
     }
 
     #[test]

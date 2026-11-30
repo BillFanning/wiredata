@@ -8,12 +8,11 @@ use wiredata_cli::{doubling_retry, exit_status, HealthWatch, EXIT_CANNOT_START};
 use wiredata_ui::format::thousands;
 
 use crate::core::{
-    channel::ChannelId,
+    channel::{describe_problems, ChannelConfig, ChannelId, PreparedRun},
     logging::{self, FileLogConfig, Rotation},
     message::decode_utf8_lossy_latin1,
     profile::{self, Profile},
     runner::{self, TalkerCommand, TalkerStatus, STOP_LIMIT},
-    scheduler::Schedule,
 };
 
 /// How `--echo` renders each sent message to stdout.
@@ -277,22 +276,24 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
         return Ok(EXIT_CANNOT_START);
     }
 
-    // Check and compile every schedule before opening any interface.
+    // Check every channel and compile its schedule before opening any
+    // interface, through the same check as the GUI's Save and Start.
     // Preparation is inert, so a bad message cannot briefly claim a serial
     // port or socket.
-    let schedules = prepare_schedules(&profile);
-    let channels = profile.channels;
-    let schedules = match schedules {
-        Ok(schedules) => schedules,
-        Err(err) => {
-            eprintln!("ERROR: {err:#}");
+    let runs = match prepare_runs(profile.channels) {
+        Ok(runs) => runs,
+        Err(problems) => {
+            for problem in problems {
+                eprintln!("ERROR: {problem}");
+            }
             return Ok(EXIT_CANNOT_START);
         }
     };
     // Each channel gets its stable id here (ADR-020); the CLI never removes
     // channels, but statuses carry ids, so the echo funnel maps id → position.
     let mut prepared = Vec::new();
-    for ((i, channel), schedule) in channels.into_iter().enumerate().zip(schedules) {
+    for (i, run) in runs.into_iter().enumerate() {
+        let (channel, schedule) = run.into_parts();
         let name = if channel.name.is_empty() {
             (i + 1).to_string()
         } else {
@@ -578,22 +579,25 @@ fn reconcile_send_health(
     }
 }
 
-/// Check that every message fits its channel's interface, as the GUI does
-/// before Start, then compile each channel's schedule without arming it.
-///
-/// Numbering in an interface error is one-based, matching the GUI.
-fn prepare_schedules(profile: &Profile) -> anyhow::Result<Vec<Schedule>> {
-    profile.validate()?;
-    profile
-        .channels
-        .iter()
-        .enumerate()
-        .map(|(i, channel)| {
-            Schedule::compile_unarmed(&channel.messages)
-                .map(|schedule| schedule.with_alignment(channel.cadence_alignment))
-                .with_context(|| format!("compiling channel {i} schedule"))
-        })
-        .collect()
+/// Every channel as a [`PreparedRun`]: checked as the GUI checks before Save
+/// and Start, with its schedule compiled but not armed. Otherwise every
+/// problem of every channel, one line each, numbered from 1 as the GUI
+/// numbers them.
+fn prepare_runs(channels: Vec<ChannelConfig>) -> Result<Vec<PreparedRun>, Vec<String>> {
+    let mut runs = Vec::new();
+    let mut problems = Vec::new();
+    for (i, channel) in channels.into_iter().enumerate() {
+        let name = channel.name.clone();
+        match PreparedRun::new(channel) {
+            Ok(run) => runs.push(run),
+            Err(found) => problems.extend(describe_problems(i, &name, &found)),
+        }
+    }
+    if problems.is_empty() {
+        Ok(runs)
+    } else {
+        Err(problems)
+    }
 }
 
 /// A channel's send counters at the stop (§4.4), for the summary.
@@ -794,44 +798,62 @@ mod tests {
         profile
     }
 
+    /// [`prepare_runs`] for a whole profile, its problems as one text.
+    fn prepare(profile: Profile) -> Result<(), String> {
+        prepare_runs(profile.channels)
+            .map(drop)
+            .map_err(|problems| problems.join("\n"))
+    }
+
     fn hex_of_len(bytes: usize) -> MessageConfig {
         MessageConfig::new(PayloadConfig::raw_hex("AA".repeat(bytes)), 100)
+    }
+
+    /// TI-4: the rules the GUI's fields showed are the core's, so the CLI
+    /// refuses a destination port of 0 before opening anything, and names
+    /// every problem of every channel rather than the first.
+    #[test]
+    fn the_cli_refuses_what_the_gui_refuses() {
+        let mut profile = udp_profile("127.0.0.1:0", hex_of_len(4));
+        profile
+            .channels
+            .push(udp_profile("127.0.0.1:9", hex_of_len(4)).channels[0].clone());
+        profile.channels[1].messages.clear();
+        let text = prepare(profile).unwrap_err();
+        assert_eq!(
+            text,
+            "channel 1: the destination port is 0; choose one from 1 to 65535\n\
+             channel 2: the channel has no messages"
+        );
     }
 
     #[test]
     fn an_oversized_ipv4_datagram_is_refused_before_anything_opens() {
         let profile = udp_profile("127.0.0.1:9", hex_of_len(65_508));
-        let err = prepare_schedules(&profile).unwrap_err();
-        let text = format!("{err:#}");
-        assert!(text.contains("channel 1 message 1"), "{text}");
+        let text = prepare(profile).unwrap_err();
+        assert!(text.contains("channel 1: message 1"), "{text}");
         assert!(text.contains("larger than one UDP datagram"), "{text}");
-        assert!(prepare_schedules(&udp_profile("127.0.0.1:9", hex_of_len(65_507))).is_ok());
+        assert!(prepare(udp_profile("127.0.0.1:9", hex_of_len(65_507))).is_ok());
     }
 
     #[test]
     fn an_oversized_ipv6_datagram_is_refused_before_anything_opens() {
-        let err = prepare_schedules(&udp_profile("[::1]:9", hex_of_len(65_528))).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("channel 1 message 1"),
-            "{err:#}"
-        );
-        assert!(prepare_schedules(&udp_profile("[::1]:9", hex_of_len(65_527))).is_ok());
+        let text = prepare(udp_profile("[::1]:9", hex_of_len(65_528))).unwrap_err();
+        assert!(text.contains("channel 1: message 1"), "{text}");
+        assert!(prepare(udp_profile("[::1]:9", hex_of_len(65_527))).is_ok());
     }
 
     #[test]
     fn checksum_overhead_counts_toward_the_datagram_limit() {
         // The payload alone fits; the 4-byte CRC-32 tips it over.
         let mut message = hex_of_len(65_505);
-        assert!(prepare_schedules(&udp_profile("127.0.0.1:9", message.clone())).is_ok());
+        assert!(prepare(udp_profile("127.0.0.1:9", message.clone())).is_ok());
         message.checksum = Some(ChecksumConfig {
             algorithm: ChecksumAlgorithm::Crc32,
             intentionally_wrong: false,
         });
-        let err = prepare_schedules(&udp_profile("127.0.0.1:9", message)).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("larger than one UDP datagram"),
-            "{err:#}"
-        );
+        let text = prepare(udp_profile("127.0.0.1:9", message)).unwrap_err();
+        assert!(text.contains("larger than one UDP datagram"), "{text}");
     }
 
     fn watched() -> (HealthWatch<ChannelId>, ChannelId, String) {
