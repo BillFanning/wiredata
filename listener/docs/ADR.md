@@ -3194,6 +3194,56 @@ is still found at Start (§71). Talker's profiles are step 2 of the redesign.
 the channel list, so its position moves once. Resume still refuses a profile
 whose channels do not all load (ADR-045).
 
+## ADR-089 — What the window asks takes its turn, and what a run reports is counted at its source
+
+**Status:** Accepted 2026-11-30.
+
+**Context:** A review (core redesign, step 7) found the window and the CLI
+learning what a Channel did from copies that could be stale or lossy. Start sent
+an edit draft seeded at selection, so the display and scroll buffer chosen since
+went back to the template's. A second Load or a New while a port was opening
+merged two profiles, and Save gathered configs before an Apply still queued.
+The window recorded a selection, and Linemon a Close, as sent before a send
+that could drop it. The CLI counted recording faults from the shared event
+queue, which drops when full; reads cut off at the match firing limit were said
+to be counted but were not reported; and a rename freed a running Channel's name
+while its run still recorded and locked files under it.
+
+**Decision:**
+
+- **A start takes the view the channel shows**: display and scroll buffer from
+  the stored config, which the view controls keep current, and the rest from
+  the draft.
+- **Workspace requests take their turn.** A Load or New drops a Load that has not
+  run; Save waits behind the Loads and steps asked before it and gathers then.
+- **A state sync is recorded only once queued**, and sent again until it is.
+  Linemon answers a refused request as what it was: an open, a close (sent
+  again) or a line click.
+- **Counts come from where things happen.** Each Channel keeps a recording-fault
+  tally that every run adds to before it tries the event; the CLI's summary reads
+  it. Reads cut off at the firing limit are in the stats, the snapshot and the
+  run summary.
+- **A running Channel's start-time name stays taken** until it stops: a rename
+  to it, or to another Channel's name, is refused, and the window shows the kept
+  name and why.
+
+**Boundary:** Events stay advisory (ADR-006): they drive the live display, and
+nothing that must add up is counted from them. A Save may now wait for a slow
+open to land before it writes.
+
+**Alternatives considered:**
+
+- **Write the view settings into the draft as well:** two copies to keep in
+  step; the start reading the one the controls own needs none.
+- **Apply a rename of a recording Channel at its next start:** it hides the
+  name the user typed until a restart, where refusing says why at once.
+- **Count recording faults in the CLI from the snapshot:** a snapshot belongs to
+  one run, and a reconnect starts another; the tally spans them.
+
+**Consequences:** The summary's fault count holds under load, a Load cannot
+leave duplicate Channels, and a Save writes what the window shows once its
+earlier requests have landed.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_

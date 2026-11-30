@@ -3318,6 +3318,33 @@ is a separate decision about what a close may block.
 **Consequences:** An interval change after messages were added or removed shows
 as pending for Apply & Restart instead of going out at once.
 
+## ADR-083 — The file log's gap line follows the records ahead of the loss and says when
+
+**Status:** Accepted 2026-11-30.
+
+**Context:** `wiredata-log` (ADR-061) wrote its gap line only when the whole queue
+was empty. Under a sustained flood the queue never empties, so the line waited
+until the flood ended, possibly hours later, and later losses folded into a
+second line beside it. The line carried no time, so a reader could not place
+either loss (a review, core redesign step 7).
+
+**Decision:** When the worker claims a loss, it notes how many records are
+queued; they were accepted before the loss. It counts them down as it writes
+them and writes the line when they are done. The line says when the first loss
+it covers happened, in local ISO 8601 time with its offset (ADR-067).
+
+**Boundary:** Records queued after the claim but before the loss itself, if
+any, are written before the line, so the line can come slightly late but never
+early. The line still covers every loss up to its claim.
+
+**Alternatives considered:**
+
+- **One line per lost record:** the loss path runs when the queue is full, and
+  writing more then makes it worse.
+
+**Consequences:** The gap line lands within one queue's length of where the loss
+happened, and can be placed against the other lines by its time.
+
 ## Open questions
 
 The following decisions are deferred until the relevant module is written. They are recorded here so they are not forgotten and so the eventual decision (in a future ADR or commit) can reference the context.
