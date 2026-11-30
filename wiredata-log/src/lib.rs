@@ -1128,7 +1128,7 @@ mod tests {
     fn wait_for_text(written: &Mutex<Vec<u8>>, wanted: &str) -> String {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let text = untimed(&written);
+            let text = untimed(written);
             if text.contains(wanted) {
                 return text;
             }
