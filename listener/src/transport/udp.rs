@@ -423,6 +423,13 @@ impl DataTransportRunner for BoundUdpTransport {
                                     }
                                 }
                             }
+                            // A zero-length datagram carries no bytes, so it is no
+                            // chunk: as an empty one it wrote a second index line at
+                            // the same offset, and the next append's repair cut the
+                            // index there (LR-4). Serial skips its empty reads too.
+                            if n == 0 {
+                                continue;
+                            }
                             let data = ReceivedData {
                                 channel_id,
                                 payload: buf[..n].to_vec(),
@@ -753,6 +760,26 @@ mod tests {
         assert_eq!(first.payload, b"$GPGGA,first");
         assert_eq!(second.payload, b"second");
         assert_eq!(first.received_at.wall_clock_source, source);
+
+        cancel.cancel();
+        assert!(matches!(handle.join().await, TransportOutcome::Cancelled));
+    }
+
+    /// LR-4: a zero-length datagram is not handed on as an empty chunk.
+    #[tokio::test]
+    async fn an_empty_datagram_is_not_a_chunk() {
+        let cid = ChannelId::new();
+        let transport = UdpTransport::new(cid, "127.0.0.1:0".parse().unwrap(), UdpMode::Unicast);
+        let bound = transport.bind().await.unwrap();
+        let server_addr = bound.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let cancel = CancellationToken::new();
+        let handle = bound.run(tx, cancel.clone());
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(b"", server_addr).await.unwrap();
+        client.send_to(b"after", server_addr).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().payload, b"after");
 
         cancel.cancel();
         assert!(matches!(handle.join().await, TransportOutcome::Cancelled));
