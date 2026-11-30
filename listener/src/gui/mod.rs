@@ -131,8 +131,37 @@ pub fn run() -> anyhow::Result<()> {
         }),
     )
     .map_err(|e| anyhow!("{e}"));
+    if let Err(error) = &result {
+        report_startup_failure(
+            "Listener",
+            error,
+            Some(
+                "For headless use, run listener from a terminal with a source \
+                 (--udp, --serial or --profile), or with --cli.",
+            ),
+        );
+    }
     drop(event_log);
     result
+}
+
+/// The window could not start. A windows-subsystem program has no stderr,
+/// and the GUI detaches the console a launch from a shell had, so an error
+/// returned from here was printed nowhere: a double-click opened nothing and
+/// said nothing (XC-2). It is logged and shown in a native dialog instead.
+pub(crate) fn report_startup_failure(program: &str, error: &anyhow::Error, hint: Option<&str>) {
+    tracing::error!("{program} could not open its window: {error:#}");
+    let mut text = format!("{program} could not open its window.\n\n{error:#}");
+    if let Some(hint) = hint {
+        text.push_str("\n\n");
+        text.push_str(hint);
+    }
+    let _ = rfd::MessageDialog::new()
+        .set_title(format!("{program} did not start"))
+        .set_description(text)
+        .set_level(rfd::MessageLevel::Error)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
 }
 
 /// Apply the app's base style. This fork keeps visuals *per theme* and the active

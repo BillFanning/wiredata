@@ -28,7 +28,7 @@ pub fn run() -> anyhow::Result<()> {
         persist_window: false,
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         // eframe keys the storage location on this name, so Linemon's settings
         // are kept apart from Listener's.
         "Linemon",
@@ -45,7 +45,11 @@ pub fn run() -> anyhow::Result<()> {
             Ok(Box::new(LinemonApp::new(bridge, repaint, cc.storage)))
         }),
     )
-    .map_err(|e| anyhow!("{e}"))
+    .map_err(|e| anyhow!("{e}"));
+    if let Err(error) = &result {
+        super::report_startup_failure("Linemon", error, None);
+    }
+    result
 }
 
 /// The program's state: the runtime handle and the window.

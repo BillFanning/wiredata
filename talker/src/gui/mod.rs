@@ -99,7 +99,7 @@ pub fn run(initial_profile: Option<PathBuf>, profile_dir: Option<PathBuf>) -> an
         persist_window: false,
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Talker",
         options,
         Box::new(move |cc| {
@@ -117,7 +117,30 @@ pub fn run(initial_profile: Option<PathBuf>, profile_dir: Option<PathBuf>) -> an
             )))
         }),
     )
-    .map_err(|e| anyhow::anyhow!("{e}"))
+    .map_err(|e| anyhow::anyhow!("{e}"));
+    if let Err(error) = &result {
+        report_startup_failure("Talker", error, None);
+    }
+    result
+}
+
+/// The window could not start. A windows-subsystem program has no stderr,
+/// and the GUI detaches the console a launch from a shell had, so an error
+/// returned from here was printed nowhere: a double-click opened nothing and
+/// said nothing (XC-2). It is logged and shown in a native dialog instead.
+pub(crate) fn report_startup_failure(program: &str, error: &anyhow::Error, hint: Option<&str>) {
+    tracing::error!("{program} could not open its window: {error:#}");
+    let mut text = format!("{program} could not open its window.\n\n{error:#}");
+    if let Some(hint) = hint {
+        text.push_str("\n\n");
+        text.push_str(hint);
+    }
+    let _ = rfd::MessageDialog::new()
+        .set_title(format!("{program} did not start"))
+        .set_description(text)
+        .set_level(rfd::MessageLevel::Error)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
 }
 
 // ── App ───────────────────────────────────────────────────────────────────────
