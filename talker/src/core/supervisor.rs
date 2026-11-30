@@ -458,6 +458,14 @@ impl TalkerSupervisor {
         self.slots.get(i)?.applied_run.as_ref()
     }
 
+    /// Whether channel `i` runs and has confirmed its interface open, so a
+    /// live change has something to act on. A channel still waiting to open
+    /// answers live changes as failed (TR-1); its edits wait for Apply &
+    /// Restart instead.
+    pub fn takes_live_changes(&self, i: usize) -> bool {
+        self.is_running(i) && self.applied_run_config(i).is_some()
+    }
+
     /// Drain reliable command completions accumulated by [`poll`](Self::poll).
     pub fn take_command_completions(&mut self) -> Vec<CommandCompletion> {
         std::mem::take(&mut self.command_completions)
@@ -1312,9 +1320,12 @@ fn drain_statuses(
                     message,
                     reopening: true,
                 }));
+                // The runner's own deadline: anchoring the wait here, when
+                // the status happens to be read, counted down to a later
+                // try than the runner makes (TR-14).
                 telemetry.open_retry = Some(OpenRetryState {
                     failures: retry.failures,
-                    next_try_at: Instant::now() + retry.next_try_in,
+                    next_try_at: retry.next_try_at,
                 });
             }
             TalkerStatus::SendRecovered { .. } => {
@@ -2247,7 +2258,8 @@ mod tests {
                 message: "opening serial port \"COM4\": access denied".into(),
                 retry: OpenRetry {
                     failures: 1,
-                    next_try_in: Duration::from_secs(1),
+                    wait: Duration::from_secs(1),
+                    next_try_at: Instant::now() + Duration::from_secs(1),
                 },
             }],
             ChannelTelemetry::default(),
@@ -2312,16 +2324,19 @@ mod tests {
     /// ADR-074: a failed open that is tried again says when, counts as one
     /// error however many tries fail, and ends when the interface opens. A
     /// failure reported before the open, read only after it, does not bring
-    /// it back.
+    /// it back. The countdown ends at the runner's deadline, however late
+    /// the status is read (TR-14).
     #[test]
     fn a_retried_open_says_when_counts_once_and_ends_on_open() {
         let channel = ChannelId::mint();
+        let sent_at = Instant::now();
         let failed = |failures, secs| TalkerStatus::OpenFailed {
             channel,
             message: "opening serial port \"COM4\": no device is present at COM4".into(),
             retry: OpenRetry {
                 failures,
-                next_try_in: Duration::from_secs(secs),
+                wait: Duration::from_secs(secs),
+                next_try_at: sent_at + Duration::from_secs(secs),
             },
         };
         let feed = |telemetry: &mut ChannelTelemetry, statuses: Vec<TalkerStatus>| {
@@ -2334,12 +2349,10 @@ mod tests {
         };
 
         let mut telemetry = ChannelTelemetry::default();
-        let before = Instant::now();
         feed(&mut telemetry, vec![failed(1, 1), failed(2, 2)]);
         let retry = telemetry.open_retry.expect("waiting to open");
         assert_eq!(retry.failures, 2);
-        assert!(retry.next_try_at >= before + Duration::from_secs(2));
-        assert!(retry.next_try_at <= Instant::now() + Duration::from_secs(2));
+        assert_eq!(retry.next_try_at, sent_at + Duration::from_secs(2));
         assert_eq!(telemetry.errors_total, 1, "one error for the episode");
         assert!(telemetry.banner_is_open_failure());
 

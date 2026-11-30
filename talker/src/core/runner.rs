@@ -193,8 +193,8 @@ pub enum TalkerStatus {
         failures: u64,
         withheld: u64,
     },
-    /// Opening the interface failed, and is tried again after
-    /// `retry.next_try_in` (talker ADR-060, ADR-074).
+    /// Opening the interface failed, and is tried again at
+    /// `retry.next_try_at` (talker ADR-060, ADR-074).
     OpenFailed {
         channel: ChannelId,
         message: String,
@@ -537,8 +537,11 @@ fn open_failed_line(label: &str, error: &str, retry: Option<(Duration, Duration)
 pub struct OpenRetry {
     /// Failed opens in a row, this one included.
     pub failures: u64,
-    /// How long until the next try.
-    pub next_try_in: Duration,
+    /// How long the runner waits before the next try.
+    pub wait: Duration,
+    /// When the next try is made: the runner's own deadline, so a reader
+    /// that drains late still counts down to the right moment (TR-14).
+    pub next_try_at: Instant,
 }
 
 fn emit_open_failed(
@@ -627,8 +630,9 @@ pub const STOP_LIMIT: Duration =
 ///
 /// Each failed attempt is reported as [`TalkerStatus::OpenFailed`] with when
 /// it is tried again, and the open as [`RunnerControlStatus::InterfaceOpened`].
-/// Commands other than Stop have nothing to act on until the channel opens,
-/// and are ignored. Call it on the channel's own thread, so the open — real
+/// A command other than Stop has nothing to act on until the channel opens:
+/// it is answered as failed, never dropped, so its sender is not left
+/// waiting (TR-1). Call it on the channel's own thread, so the open — real
 /// I/O that can block on a slow serial driver — never runs on the window's.
 pub fn open_retrying_and_run(
     who: RunnerIdentity,
@@ -691,20 +695,21 @@ fn open_retrying_and_run_with(
                         who.label
                     );
                 }
+                let deadline = Instant::now() + wait;
                 emit_open_failed(
                     &who,
                     &observer,
                     message,
                     OpenRetry {
                         failures,
-                        next_try_in: wait,
+                        wait,
+                        next_try_at: deadline,
                     },
                 );
-                let deadline = Instant::now() + wait;
                 loop {
                     match cmd_rx.recv_deadline(deadline) {
                         Ok(TalkerCommand::Stop) | Err(RecvTimeoutError::Disconnected) => return,
-                        Ok(_) => continue,
+                        Ok(command) => refuse_before_open(&who, &observer, command),
                         Err(RecvTimeoutError::Timeout) => break,
                     }
                 }
@@ -713,6 +718,32 @@ fn open_retrying_and_run_with(
         }
     }
 }
+
+/// Answer a live command that arrived before the interface opened. Its
+/// change is not applied: the run opens with the configuration it started
+/// with, and the window offers Apply & Restart for the edit.
+fn refuse_before_open(who: &RunnerIdentity, observer: &RunnerObserver, command: TalkerCommand) {
+    let (id, target) = match command {
+        TalkerCommand::Stop => return,
+        TalkerCommand::UpdateInterface { id, .. } => (id, CommandTarget::Interface),
+        TalkerCommand::SetInterval { id, index, .. } => (id, CommandTarget::MessageInterval(index)),
+        TalkerCommand::SetOutput { id, line, .. } => (id, CommandTarget::Output(line)),
+    };
+    emit_control(
+        &observer.control_tx,
+        &observer.notify,
+        RunnerControlStatus::CommandCompleted {
+            channel: who.id,
+            id,
+            target,
+            execution: CommandExecution::Failed(NOT_OPEN_YET.to_owned()),
+        },
+    );
+}
+
+/// Why a live change made before the channel opened was not applied.
+pub const NOT_OPEN_YET: &str =
+    "the channel has not opened yet, so the change was not applied; Apply & Restart applies it";
 
 /// Run one channel's send loop until [`TalkerCommand::Stop`] arrives or the
 /// command channel disconnects (the owning handle was dropped).
@@ -3696,6 +3727,75 @@ mod tests {
         runner.join().unwrap();
     }
 
+    /// TR-1: a live change sent while the channel waits to open was read
+    /// and thrown away, so its sender waited for a result that never came.
+    /// Every such command is now answered, and Stop still ends the wait.
+    #[test]
+    fn a_change_sent_before_the_open_is_answered_not_dropped() {
+        let (cfg, _holder) = held_local_port();
+        let schedule = Schedule::compile(&[msg("AB", 100)], Instant::now()).unwrap();
+        let (cmd_tx, cmd_rx) = crossbeam_channel::bounded::<TalkerCommand>(8);
+        let (status_tx, status_rx) = crossbeam_channel::bounded(64);
+        let (control_tx, control_rx) = crossbeam_channel::bounded(8);
+        let who = RunnerIdentity {
+            id: ChannelId::mint(),
+            label: "1".into(),
+            run_id: RunId::mint(),
+        };
+        let runner = std::thread::spawn(move || {
+            open_retrying_and_run_with(
+                who,
+                cfg,
+                schedule,
+                cmd_rx,
+                RunnerObserver::new(status_tx, ObserverPolicy::every_send())
+                    .with_control(control_tx),
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            )
+        });
+        assert!(matches!(
+            status_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(TalkerStatus::OpenFailed { .. })
+        ));
+        let sent = [
+            (
+                TalkerCommand::SetInterval {
+                    id: CommandId::mint(),
+                    index: 0,
+                    interval_ms: 50,
+                },
+                CommandTarget::MessageInterval(0),
+            ),
+            (
+                TalkerCommand::UpdateInterface {
+                    id: CommandId::mint(),
+                    config: InterfaceConfig::Udp(UdpConfig::unicast(
+                        "127.0.0.1:9".parse().unwrap(),
+                    )),
+                },
+                CommandTarget::Interface,
+            ),
+        ];
+        for (command, target) in sent {
+            cmd_tx.send(command).unwrap();
+            match control_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(RunnerControlStatus::CommandCompleted {
+                    target: answered,
+                    execution: CommandExecution::Failed(why),
+                    ..
+                }) => {
+                    assert_eq!(answered, target);
+                    assert_eq!(why, NOT_OPEN_YET);
+                }
+                Ok(_) => panic!("expected a failed command result"),
+                Err(error) => panic!("the command was not answered: {error}"),
+            }
+        }
+        cmd_tx.send(TalkerCommand::Stop).unwrap();
+        runner.join().unwrap();
+    }
+
     #[test]
     fn stop_ends_a_channel_still_waiting_to_open() {
         let (cfg, _holder) = held_local_port();
@@ -3775,11 +3875,17 @@ mod tests {
                 Err(error) => panic!("no OpenFailed: {error}"),
             }
         }
-        let retry = |failures, millis| OpenRetry {
-            failures,
-            next_try_in: Duration::from_millis(millis),
-        };
-        assert_eq!(retries, [retry(1, 10), retry(2, 20), retry(3, 20)]);
+        let waits: Vec<(u64, u128)> = retries
+            .iter()
+            .map(|retry| (retry.failures, retry.wait.as_millis()))
+            .collect();
+        assert_eq!(waits, [(1, 10), (2, 20), (3, 20)]);
+        for pair in retries.windows(2) {
+            assert!(
+                pair[1].next_try_at > pair[0].next_try_at,
+                "each try is later than the last"
+            );
+        }
         cmd_tx.send(TalkerCommand::Stop).unwrap();
         runner.join().unwrap();
     }

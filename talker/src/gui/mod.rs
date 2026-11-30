@@ -1267,6 +1267,12 @@ impl TalkerApp {
             return;
         };
         if self.sup.is_running(i) {
+            // A channel still waiting to open takes no live change (TR-1):
+            // the edit stays in the draft, and the drift it makes offers
+            // Apply & Restart.
+            if !self.sup.takes_live_changes(i) {
+                return;
+            }
             // A running channel takes only a checked interface; the Start
             // blockers already show what is wrong with one that is not.
             let Ok(checked) = cfg.checked() else {

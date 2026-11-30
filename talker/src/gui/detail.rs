@@ -1109,7 +1109,9 @@ impl TalkerApp {
             running,
         );
         for (msg_index, interval_ms) in interval_changes {
-            if self.sup.is_running(i) {
+            // A channel still waiting to open keeps the edit for Apply &
+            // Restart (TR-1).
+            if self.sup.takes_live_changes(i) {
                 // Undeliverable changes surface in the channel telemetry.
                 let _ = self.sup.set_interval(i, msg_index, interval_ms);
             }
