@@ -278,15 +278,22 @@ fn show_udp_destination(ui: &mut egui::Ui, conn: &mut ConnDraft) -> bool {
         } else {
             pair_ref.addr.parse::<Ipv4Addr>().is_err()
         };
-        (bad_addr, pair_ref.port.parse::<u16>().is_err())
+        (bad_addr, !usable_port(&pair_ref.port))
     } else {
         let bad_addr = if unicast {
             invalid_ip_address(&pair_ref.addr)
         } else {
             invalid_ipv4(&pair_ref.addr)
         };
-        (bad_addr, invalid_parse::<u16>(&pair_ref.port))
+        (
+            bad_addr,
+            invalid_parse::<u16>(&pair_ref.port) || pair_ref.port == "0",
+        )
     };
+    // A complete address that is not a multicast group is wrong at once,
+    // submitted or not.
+    let bad_addr =
+        bad_addr || (mode == UdpModeDraft::Multicast && not_a_multicast_group(&pair_ref.addr));
 
     let (label, hover, hint, invalid_msg, addr_salt, port_salt) = match mode {
         UdpModeDraft::Unicast => (

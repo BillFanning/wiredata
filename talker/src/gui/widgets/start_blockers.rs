@@ -86,7 +86,8 @@ pub(in crate::gui) fn interface_summary(conn: &ConnDraft) -> String {
     // match the disabled-Start tooltip exactly.
     let ok_ipv4 = |s: &str| s.parse::<Ipv4Addr>().is_ok();
     let ok_ip = |s: &str| s.parse::<std::net::IpAddr>().is_ok();
-    let ok_port = |s: &str| s.parse::<u16>().is_ok();
+    let ok_group = |s: &str| ok_ipv4(s) && !not_a_multicast_group(s);
+    let ok_port = |s: &str| usable_port(s);
     let ok_any = |_: &str| true;
     let lp = if conn.local_port.is_empty() {
         String::new()
@@ -110,10 +111,11 @@ pub(in crate::gui) fn interface_summary(conn: &ConnDraft) -> String {
                 2 => "RTS/CTS",
                 _ => "None",
             };
+            let baud = conn.baud_rate.to_string();
             format!(
                 "Serial: {} {},{},{},{} flow:{}",
                 or_q(&conn.serial_port, ok_any),
-                conn.baud_rate,
+                or_q(&baud, |s| s != "0"),
                 data,
                 parity,
                 stop,
@@ -126,10 +128,17 @@ pub(in crate::gui) fn interface_summary(conn: &ConnDraft) -> String {
                 UdpModeDraft::Broadcast => ("broadcast", &conn.udp_broadcast),
                 UdpModeDraft::Multicast => ("multicast", &conn.udp_multicast),
             };
-            let addr = if conn.udp_mode == UdpModeDraft::Unicast {
-                or_q(&pair.addr, ok_ip)
+            let addr = match conn.udp_mode {
+                UdpModeDraft::Unicast => or_q(&pair.addr, ok_ip),
+                UdpModeDraft::Broadcast => or_q(&pair.addr, ok_ipv4),
+                UdpModeDraft::Multicast => or_q(&pair.addr, ok_group),
+            };
+            // An IPv6 address is bracketed, as in a socket address, so its
+            // last group does not read as the port.
+            let addr = if addr.contains(':') {
+                format!("[{addr}]")
             } else {
-                or_q(&pair.addr, ok_ipv4)
+                addr.to_owned()
             };
             format!("UDP {label} {addr}:{}{lp}", or_q(&pair.port, ok_port))
         }
@@ -419,6 +428,26 @@ mod tests {
               224.0.0.0 to 239.255.255.255"
             ]
         );
+    }
+
+    /// TD-5: the summary's `?` marks what blocks Start, port 0 and a group
+    /// outside the multicast range included.
+    #[test]
+    fn the_summary_marks_what_the_core_refuses() {
+        let mut conn = ConnDraft::new(ConnKind::Udp);
+        conn.udp_mode = UdpModeDraft::Unicast;
+        conn.udp_unicast.addr = "fe80::1".to_owned();
+        conn.udp_unicast.port = "0".to_owned();
+        assert_eq!(interface_summary(&conn), "UDP unicast [fe80::1]:?");
+        conn.udp_mode = UdpModeDraft::Multicast;
+        conn.udp_multicast.addr = "192.168.1.5".to_owned();
+        conn.udp_multicast.port = "5000".to_owned();
+        assert_eq!(interface_summary(&conn), "UDP multicast ?:5000");
+
+        let mut serial = ConnDraft::new(ConnKind::Serial);
+        serial.serial_port = "COM1".to_owned();
+        serial.baud_rate = 0;
+        assert!(interface_summary(&serial).starts_with("Serial: COM1 ?,"));
     }
 
     /// The shared baud box applies only a positive rate, so a rate of zero can

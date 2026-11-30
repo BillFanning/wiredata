@@ -118,6 +118,20 @@ pub(super) fn invalid_ipv4(s: &str) -> bool {
         && s.parse::<std::net::Ipv4Addr>().is_err()
 }
 
+/// A destination port the core accepts: a number from 1 to 65535. Port 0
+/// parses but every send to it fails (TD-5). The field's red border and the
+/// summary's `?` use this; the Start blocker says it in the core's words.
+pub(in crate::gui) fn usable_port(s: &str) -> bool {
+    s.parse::<u16>().is_ok_and(|port| port != 0)
+}
+
+/// A complete IPv4 address outside the multicast range, which a multicast
+/// group cannot be (TD-5). Text still being typed is not one.
+pub(in crate::gui) fn not_a_multicast_group(s: &str) -> bool {
+    s.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|group| !group.is_multicast())
+}
+
 /// [`invalid_ipv4`], except that text with a colon is read as IPv6 being
 /// typed: red only for a character no IPv6 address has. A unicast
 /// destination takes either (TI-6).
@@ -163,6 +177,15 @@ pub(in crate::gui) fn checksum_label(algorithm: ChecksumAlgorithm) -> &'static s
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn port_zero_and_unicast_groups_are_refused_where_the_core_refuses_them() {
+        assert!(usable_port("1") && usable_port("65535"));
+        assert!(!usable_port("0") && !usable_port("65536") && !usable_port(""));
+        assert!(not_a_multicast_group("192.168.1.5"));
+        assert!(!not_a_multicast_group("239.0.0.1"));
+        assert!(!not_a_multicast_group("192.168."), "still being typed");
+    }
 
     // ── invalid_ip_address ────────────────────────────────────────────────────
 

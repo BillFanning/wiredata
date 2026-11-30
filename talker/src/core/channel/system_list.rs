@@ -187,7 +187,8 @@ impl PartialOrd for LocalAddress {
 }
 
 /// This computer's IPv4 addresses on adapters that are up, each address once.
-/// IPv4 only, as talker's UDP is. A failed listing reads as no addresses and
+/// IPv4 only, as talker's local ports and multicast interfaces are; only a
+/// unicast destination may be IPv6. A failed listing reads as no addresses and
 /// is logged; the choices then hold only the system default and whatever the
 /// profile names.
 fn enumerate_local_addresses() -> Vec<LocalAddress> {
