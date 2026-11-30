@@ -31,6 +31,14 @@ fn two_hex_digits(hex: &str) -> Option<u8> {
 mod tests {
     use super::*;
 
+    /// A published sentence, not one this crate built: the classic GGA
+    /// example carries `*47`.
+    #[test]
+    fn xor_matches_a_published_sentence() {
+        let body = b"GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,";
+        assert_eq!(xor(body), 0x47);
+    }
+
     #[test]
     fn xor_basic() {
         // $GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47

@@ -139,6 +139,16 @@ mod tests {
         );
     }
 
+    /// A real frame, not only the catalog string: the MODBUS RTU request
+    /// "read 10 holding registers from 0 on unit 1" carries `C5 CD`.
+    #[test]
+    fn crc16_modbus_matches_a_published_request_frame() {
+        assert_eq!(
+            cfg(ChecksumAlgorithm::Crc16Modbus).compute(&[0x01, 0x03, 0x00, 0x00, 0x00, 0x0A]),
+            vec![0xC5, 0xCD]
+        );
+    }
+
     #[test]
     fn crc32_check_value() {
         assert_eq!(
