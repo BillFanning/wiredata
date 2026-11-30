@@ -28,7 +28,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y             pkg-config libudev-dev             libxkbcommon-dev libwayland-dev             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev             libgl1-mesa-dev
+          sudo apt-get install -y \
+            pkg-config libudev-dev \
+            libxkbcommon-dev libwayland-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libgl1-mesa-dev
 
       - uses: dtolnay/rust-toolchain@stable
 
