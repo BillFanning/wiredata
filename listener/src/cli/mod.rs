@@ -313,10 +313,7 @@ async fn run_cli(
     // refuses to start without it.
     let mut health = health_watch();
     for gone in &skipped {
-        let reason = format!(
-            "its settings are not valid: {}",
-            describe_channel_errors(&gone.errors)
-        );
+        let reason = describe_channel_errors(&gone.errors);
         console.err(format_args!(
             "WARNING: [{}] not loaded: {reason}",
             gone.name
