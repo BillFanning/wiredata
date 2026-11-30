@@ -148,7 +148,10 @@ not represent or build it.
   accepts any two-character talker before `VDM` or `VDO`.
 
 **Boundary:** Parsing still checks no field values (ADR-058), and the talker of an
-AIS sentence is not checked against a list.
+AIS sentence is not checked against a list. Construction stays permissive: a
+sentence can still be built with a talker or type of another length, such as
+listener's ZDA marks under a long custom talker (listener ADR-025), but this
+crate does not parse it back.
 
 **Alternatives considered:**
 

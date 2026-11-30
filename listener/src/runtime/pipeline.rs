@@ -5138,7 +5138,14 @@ mod tests {
             .find_map(|matched| matched.marks.first())
             .expect("ZDA mark render in snapshot");
         assert_eq!(mark.text, annotation);
-        nmea0183::NmeaSentence::parse(mark.text.trim_end_matches(['\r', '\n'])).unwrap();
+        // A long custom talker is built, not parsed (talker ADR-079): check
+        // the checksum over the text instead.
+        let sentence = mark.text.trim_end_matches(['\r', '\n']);
+        let (body, sum) = sentence[1..].split_once('*').expect("a checksum");
+        assert_eq!(
+            nmea0183::checksum::from_hex(&format!("*{sum}")),
+            Some(nmea0183::checksum::xor(body.as_bytes()))
+        );
 
         let _ = tokio::fs::remove_file(&raw_path).await;
         let _ = tokio::fs::remove_file(&disp_path).await;

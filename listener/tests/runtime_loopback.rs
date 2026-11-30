@@ -303,9 +303,14 @@ async fn talker_input_gets_zda_in_live_mark_and_disp_but_never_raw() {
         .text
         .strip_suffix("\r\n")
         .expect("configured multiline separator is retained");
-    let parsed_zda = nmea0183::NmeaSentence::parse(zda).unwrap();
-    assert_eq!(parsed_zda.talker_id.to_string(), "RECEIVER_A");
-    assert_eq!(parsed_zda.sentence_type, nmea0183::SentenceType::ZDA);
+    // A long custom talker is built, not parsed (talker ADR-079): check the
+    // header and the checksum over the text.
+    assert!(zda.starts_with("$RECEIVER_AZDA,"), "{zda}");
+    let (body, sum) = zda[1..].split_once('*').expect("a checksum");
+    assert_eq!(
+        nmea0183::checksum::from_hex(&format!("*{sum}")),
+        Some(nmea0183::checksum::xor(body.as_bytes()))
+    );
 
     stop(&mut listener, id).await;
 

@@ -355,9 +355,22 @@ mod tests {
             "$RECEIVER_AZDA,003045.123,22,05,2026,+03,30"
         );
         assert!(!text.contains(['\r', '\n']));
-        let parsed = nmea0183::NmeaSentence::parse(&text).unwrap();
-        assert_eq!(parsed.talker_id.to_string(), "RECEIVER_A");
-        assert_eq!(parsed.sentence_type, nmea0183::SentenceType::ZDA);
+        // A talker longer than two characters is built, not parsed: the
+        // crate's parser takes a two-character talker only (talker ADR-079),
+        // so the checksum is checked over the text itself.
+        assert!(checksum_is_valid(&text), "{text}");
+    }
+
+    /// Whether `sentence`'s `*XX` is the XOR of everything between `$` and `*`.
+    fn checksum_is_valid(sentence: &str) -> bool {
+        let Some((body, sum)) = sentence
+            .strip_prefix('$')
+            .and_then(|rest| rest.split_once('*'))
+        else {
+            return false;
+        };
+        nmea0183::checksum::from_hex(&format!("*{sum}"))
+            == Some(nmea0183::checksum::xor(body.as_bytes()))
     }
 
     #[test]
