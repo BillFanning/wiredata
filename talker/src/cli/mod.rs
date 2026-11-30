@@ -219,6 +219,11 @@ impl Args {
 /// for an interface that did not open, then for a send that failed. The runner
 /// retries the two on different schedules, and each is stated from the
 /// runner's own constants.
+/// Why a channel whose sending thread ended before any stop is down.
+const RUNNER_ENDED: &str = "its sending thread stopped unexpectedly";
+/// What happens next for it: nothing restarts the thread.
+const NOT_RESTARTED: &str = "it is not restarted, so it stays down";
+
 fn retry_words() -> (String, String) {
     (
         doubling_retry(runner::OPEN_RETRY_FIRST, runner::OPEN_RETRY_MAX),
@@ -366,17 +371,22 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
         // No notify callback: the main thread waits on the channels anyway.
         let observer =
             runner::RunnerObserver::new(status_tx.clone(), policy).with_control(control_tx.clone());
-        match opened.as_mut().and_then(Iterator::next) {
+        // Each thread is kept with its channel's id, so a thread that ends
+        // by panicking is named in the health lines and the summary (TG-5).
+        let id = who.id;
+        let thread = std::thread::Builder::new().name(format!("talker channel {}", i + 1));
+        let spawned = match opened.as_mut().and_then(Iterator::next) {
             Some(interface) => {
-                health.up(who.id, Instant::now());
-                handles.push(std::thread::spawn(move || {
+                health.up(id, Instant::now());
+                thread.spawn(move || {
                     runner::run(who, interface, Some(config), schedule, cmd_rx, observer);
-                }));
+                })
             }
-            None => handles.push(std::thread::spawn(move || {
+            None => thread.spawn(move || {
                 runner::open_retrying_and_run(who, config, schedule, cmd_rx, observer);
-            })),
-        }
+            }),
+        };
+        handles.push((id, spawned.context("starting a channel's thread")?));
     }
     drop(status_tx); // only the runners hold senders now
     drop(control_tx);
@@ -482,6 +492,16 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
                 }
             }
             recv(ticker) -> _ => {
+                // A runner ends only when told to stop; one that ended before
+                // any stop failed, and its channel is down for the rest of the
+                // run (TG-5).
+                if stopping_since.is_none() {
+                    for (id, handle) in &handles {
+                        if handle.is_finished() {
+                            say(health.down(*id, RUNNER_ENDED, NOT_RESTARTED, Instant::now()));
+                        }
+                    }
+                }
                 for line in health.reminders(Instant::now()) {
                     eprintln!("{line}");
                 }
@@ -506,8 +526,19 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
             STOP_LIMIT.as_secs()
         ));
     } else {
-        for handle in handles {
-            let _ = handle.join();
+        // A runner that panicked was reported healthy, and the run exited 0
+        // (TG-5): its channel is down, named in the summary, and the run is
+        // degraded.
+        for (id, handle) in handles {
+            if let Err(payload) = handle.join() {
+                let why = runner::panic_message(payload.as_ref());
+                tracing::error!(
+                    channel = id.as_u64(),
+                    "a channel's sending thread stopped unexpectedly ({why})"
+                );
+                let reason = format!("{RUNNER_ENDED} ({why})");
+                say(health.down(id, &reason, NOT_RESTARTED, Instant::now()));
+            }
         }
         tracing::info!("stopped");
     }

@@ -722,6 +722,16 @@ fn open_retrying_and_run_with(
     }
 }
 
+/// What a panicked thread said, from its join payload: the text a `panic!`
+/// carries, or "no message".
+pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_string())
+}
+
 /// Answer a live command that arrived before the interface opened. Its
 /// change is not applied: the run opens with the configuration it started
 /// with, and the window offers Apply & Restart for the edit.
@@ -3252,6 +3262,23 @@ mod tests {
         assert_eq!(summary.totals.total_count, 0);
         assert!(summary.totals.total_bytes > 0 && summary.totals.total_bytes < 1000);
         assert_eq!(summary.totals.failed_sends, 0, "a stop is not a failure");
+    }
+
+    /// TG-5: a thread that panicked is named with what it said.
+    #[test]
+    fn a_panics_message_is_read_from_its_payload() {
+        let text = std::thread::spawn(|| panic!("index out of range"))
+            .join()
+            .unwrap_err();
+        assert_eq!(panic_message(text.as_ref()), "index out of range");
+        let formatted = std::thread::spawn(|| panic!("message {}", 3))
+            .join()
+            .unwrap_err();
+        assert_eq!(panic_message(formatted.as_ref()), "message 3");
+        let other = std::thread::spawn(|| std::panic::panic_any(7_u8))
+            .join()
+            .unwrap_err();
+        assert_eq!(panic_message(other.as_ref()), "no message");
     }
 
     #[test]
