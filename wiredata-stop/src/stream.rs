@@ -48,21 +48,22 @@ pub fn listen() -> StopRequests {
     let (tx, requests) = mpsc::unbounded_channel();
     let mut problems = Vec::new();
 
-    let interrupt = tx.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = interrupt.send(StopRequest::Interrupt);
-        }
-    });
-
+    // Each listener is made here, before `listen` returns, and its failure
+    // goes to `problems`. Each forwards every request it gets for as long as
+    // the stream lives (SH-1): Ctrl-C was registered only when its task first
+    // ran, after `listen` had returned, and its failure was dropped; and each
+    // forwarder ended after one request, which on Windows left a second
+    // Ctrl-C to the default handler, ending the process mid-stop.
     macro_rules! forward {
         ($request:expr, $listener:expr) => {
             match $listener {
                 Ok(mut listener) => {
                     let tx = tx.clone();
                     tokio::spawn(async move {
-                        if listener.recv().await.is_some() {
-                            let _ = tx.send($request);
+                        while listener.recv().await.is_some() {
+                            if tx.send($request).is_err() {
+                                break;
+                            }
                         }
                     });
                 }
@@ -73,11 +74,13 @@ pub fn listen() -> StopRequests {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
+        forward!(StopRequest::Interrupt, signal(SignalKind::interrupt()));
         forward!(StopRequest::Terminate, signal(SignalKind::terminate()));
     }
     #[cfg(windows)]
     {
         use tokio::signal::windows;
+        forward!(StopRequest::Interrupt, windows::ctrl_c());
         forward!(StopRequest::Break, windows::ctrl_break());
         forward!(StopRequest::ConsoleClose, windows::ctrl_close());
     }
@@ -120,6 +123,27 @@ mod tests {
             .await
             .expect("the request arrives");
         assert_eq!(request, Some(StopRequest::Terminate));
+    }
+
+    /// SH-1: every request reaches the stream, not only the first of its
+    /// kind, so a second Ctrl-C during a slow stop is a request and not the
+    /// end of the process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_interrupt_is_a_stop_request() {
+        let mut requests = listen();
+        assert!(requests.problems().is_empty(), "{:?}", requests.problems());
+        for _ in 0..2 {
+            let status = std::process::Command::new("kill")
+                .args(["-INT", &std::process::id().to_string()])
+                .status()
+                .expect("kill runs");
+            assert!(status.success());
+            let request = tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
+                .await
+                .expect("the request arrives");
+            assert_eq!(request, Some(StopRequest::Interrupt));
+        }
     }
 
     #[tokio::test]

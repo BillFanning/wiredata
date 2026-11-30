@@ -1761,6 +1761,11 @@ every OS stop request into one stream for both CLIs.
   30 s; Windows may end the process sooner.
 - Every listener is registered before `listen` returns, and one that cannot be
   registered is reported to the application, which decides how to say so.
+  Each forwards every request it receives for as long as the stream lives, so
+  a second Ctrl-C during a slow stop is another request, the same on every
+  platform. (Correction, 2026-11-30: Ctrl-C was registered only once its task
+  first ran, its failure was dropped, and each listener forwarded only its
+  first request, so on Windows a second Ctrl-C ended the process.)
 - The application owns the meaning: its graceful stop, its time limits and its
   output. Listener calls `finish` only after the runtime has stopped and the
   event log has flushed.
