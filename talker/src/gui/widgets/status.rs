@@ -3,27 +3,36 @@
 
 use std::time::Instant;
 
+use crate::core::supervisor::ChannelPhase;
+
 /// Lifecycle presentation shared by the detail header and the channel-list
 /// rows: listener's glyph set and palette colors mapped onto talker's channel
 /// states, plus a status word. Talker has no Faulted lifecycle state — a
 /// channel with an error is either still running (sending with errors) or
 /// stopped (its open failed / it exited) — so the ⚠ marks "has an error" in
 /// both cases and the word carries the run state.
+///
+/// Only an open interface reads "running" (TR-3). A channel on but not
+/// sending yet shows listener's reconnecting glyph, and its word says why:
+/// waiting for the previous run, opening, or retrying (ADR-074).
 pub(in crate::gui) fn lifecycle_indicator(
-    running: bool,
-    retrying: bool,
+    phase: ChannelPhase,
     has_error: bool,
     pal: &wiredata_ui::palette::Palette,
 ) -> (&'static str, egui::Color32, &'static str) {
     use wiredata_ui::glyphs;
-    match (running, has_error) {
-        // Waiting to open, as listener shows a Channel reconnecting: on, but
-        // not sending yet (ADR-074).
-        (true, _) if retrying => (glyphs::RECONNECTING, pal.warning, "retrying"),
-        (true, false) => (glyphs::RUNNING, pal.running, "running"),
-        (true, true) => (glyphs::FAULT, pal.fault, "running"),
-        (false, true) => (glyphs::FAULT, pal.fault, "faulted"),
-        (false, false) => (glyphs::STOPPED, pal.idle, "stopped"),
+    match (phase, has_error) {
+        (ChannelPhase::WaitingForPrevious, _) => (
+            glyphs::RECONNECTING,
+            pal.warning,
+            "waiting for the previous run to stop",
+        ),
+        (ChannelPhase::Opening, _) => (glyphs::RECONNECTING, pal.warning, "opening"),
+        (ChannelPhase::Retrying, _) => (glyphs::RECONNECTING, pal.warning, "retrying"),
+        (ChannelPhase::Running, false) => (glyphs::RUNNING, pal.running, "running"),
+        (ChannelPhase::Running, true) => (glyphs::FAULT, pal.fault, "running"),
+        (ChannelPhase::Stopped, true) => (glyphs::FAULT, pal.fault, "faulted"),
+        (ChannelPhase::Stopped, false) => (glyphs::STOPPED, pal.idle, "stopped"),
     }
 }
 
@@ -42,19 +51,32 @@ pub(in crate::gui) fn retry_status_words(next_try_at: Instant, now: Instant) -> 
     )
 }
 
-/// The status bar's run summary: how many channels are sending, and how many
-/// are waiting for their interface to open (ADR-074), counted apart so
-/// "running" never includes a channel that has not opened yet.
-pub(in crate::gui) fn run_summary(total: usize, sending: usize, retrying: usize) -> String {
-    match (sending, retrying) {
-        (0, 0) => "\u{2022} Stopped".to_owned(),
-        (sending, 0) if sending == total => "\u{2022} All running".to_owned(),
-        (sending, 0) => format!("\u{2022} {sending}/{total} running"),
-        (0, retrying) => format!("\u{2022} {retrying} retrying"),
-        (sending, retrying) => {
-            format!("\u{2022} {sending}/{total} running, {retrying} retrying")
-        }
+/// The status bar's run summary: how many channels are sending, how many are
+/// starting (opening, or waiting for a previous run), and how many are
+/// retrying a failed open (ADR-074), each counted apart so "running" never
+/// includes a channel that has not opened yet (TR-3).
+pub(in crate::gui) fn run_summary(
+    total: usize,
+    sending: usize,
+    starting: usize,
+    retrying: usize,
+) -> String {
+    let mut parts = Vec::new();
+    if sending == total {
+        parts.push("All running".to_owned());
+    } else if sending > 0 {
+        parts.push(format!("{sending}/{total} running"));
     }
+    if starting > 0 {
+        parts.push(format!("{starting} starting"));
+    }
+    if retrying > 0 {
+        parts.push(format!("{retrying} retrying"));
+    }
+    if parts.is_empty() {
+        parts.push("Stopped".to_owned());
+    }
+    format!("\u{2022} {}", parts.join(", "))
 }
 
 /// The Start-side lifecycle button's label and enabled state — listener's
@@ -105,23 +127,45 @@ mod tests {
     fn lifecycle_indicator_maps_states_to_the_shared_glyph_set() {
         use wiredata_ui::glyphs;
         use wiredata_ui::palette::LIGHT;
-        let (g, c, w) = lifecycle_indicator(true, false, false, &LIGHT);
+        let (g, c, w) = lifecycle_indicator(ChannelPhase::Running, false, &LIGHT);
         assert_eq!((g, w), (glyphs::RUNNING, "running"));
         assert_eq!(c, LIGHT.running);
         // Running with a live error: the ⚠ carries the alarm, the word stays
         // honest about the run state; the detail header prints the error below.
-        let (g, c, w) = lifecycle_indicator(true, false, true, &LIGHT);
+        let (g, c, w) = lifecycle_indicator(ChannelPhase::Running, true, &LIGHT);
         assert_eq!((g, w), (glyphs::FAULT, "running"));
         assert_eq!(c, LIGHT.fault);
         // Waiting to open: listener's reconnecting glyph, and the word says so.
-        let (g, c, w) = lifecycle_indicator(true, true, true, &LIGHT);
+        let (g, c, w) = lifecycle_indicator(ChannelPhase::Retrying, true, &LIGHT);
         assert_eq!((g, w), (glyphs::RECONNECTING, "retrying"));
         assert_eq!(c, LIGHT.warning);
-        let (g, _, w) = lifecycle_indicator(false, false, true, &LIGHT);
+        let (g, _, w) = lifecycle_indicator(ChannelPhase::Stopped, true, &LIGHT);
         assert_eq!((g, w), (glyphs::FAULT, "faulted"));
-        let (g, c, w) = lifecycle_indicator(false, false, false, &LIGHT);
+        let (g, c, w) = lifecycle_indicator(ChannelPhase::Stopped, false, &LIGHT);
         assert_eq!((g, w), (glyphs::STOPPED, "stopped"));
         assert_eq!(c, LIGHT.idle);
+    }
+
+    /// TR-3: a channel started but not yet open read "running", so a
+    /// restart behind a runner stuck in a driver call said "running" at
+    /// 0 msg/s until the window closed.
+    #[test]
+    fn a_channel_that_has_not_opened_never_reads_running() {
+        use wiredata_ui::glyphs;
+        use wiredata_ui::palette::LIGHT;
+        for (phase, word) in [
+            (
+                ChannelPhase::WaitingForPrevious,
+                "waiting for the previous run to stop",
+            ),
+            (ChannelPhase::Opening, "opening"),
+            (ChannelPhase::Retrying, "retrying"),
+        ] {
+            for error in [false, true] {
+                let (g, _, w) = lifecycle_indicator(phase, error, &LIGHT);
+                assert_eq!((g, w), (glyphs::RECONNECTING, word));
+            }
+        }
     }
 
     #[test]
@@ -140,14 +184,20 @@ mod tests {
         assert_eq!(retry_status_words(now, now), "retrying now");
     }
 
-    /// A channel waiting to open is counted as retrying, never as running.
+    /// A channel waiting to open is counted as starting or retrying, never
+    /// as running.
     #[test]
-    fn the_run_summary_counts_retrying_channels_apart() {
-        assert_eq!(run_summary(2, 0, 0), "\u{2022} Stopped");
-        assert_eq!(run_summary(2, 2, 0), "\u{2022} All running");
-        assert_eq!(run_summary(3, 2, 0), "\u{2022} 2/3 running");
-        assert_eq!(run_summary(1, 0, 1), "\u{2022} 1 retrying");
-        assert_eq!(run_summary(3, 1, 1), "\u{2022} 1/3 running, 1 retrying");
+    fn the_run_summary_counts_channels_not_yet_open_apart() {
+        assert_eq!(run_summary(2, 0, 0, 0), "\u{2022} Stopped");
+        assert_eq!(run_summary(2, 2, 0, 0), "\u{2022} All running");
+        assert_eq!(run_summary(3, 2, 0, 0), "\u{2022} 2/3 running");
+        assert_eq!(run_summary(1, 0, 0, 1), "\u{2022} 1 retrying");
+        assert_eq!(run_summary(3, 1, 0, 1), "\u{2022} 1/3 running, 1 retrying");
+        assert_eq!(run_summary(2, 0, 1, 0), "\u{2022} 1 starting");
+        assert_eq!(
+            run_summary(3, 1, 1, 1),
+            "\u{2022} 1/3 running, 1 starting, 1 retrying"
+        );
     }
 
     #[test]

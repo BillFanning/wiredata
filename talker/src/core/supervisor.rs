@@ -245,6 +245,23 @@ pub enum CommandOutcome {
     NotRunning,
 }
 
+/// Where a channel's run is, from the facts the supervisor holds rather than
+/// from whether a thread exists (TR-3): a channel whose interface has not
+/// opened is not running, however long its open takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelPhase {
+    Stopped,
+    /// A restart waits for the previous run's thread to finish before it
+    /// opens the interface, which a send stuck in the driver can hold up.
+    WaitingForPrevious,
+    /// The interface is being opened, and has not failed yet.
+    Opening,
+    /// An open failed and is tried again (ADR-074).
+    Retrying,
+    /// The interface is confirmed open.
+    Running,
+}
+
 /// The immediate result of submitting a live mutation. `Enqueued` means only that
 /// the runner owns the command; [`CommandCompletion`] reports what execution did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -494,8 +511,29 @@ impl TalkerSupervisor {
         }
     }
 
+    /// Whether channel `i` has a run: started and not yet stopped, whether
+    /// or not its interface has opened. [`phase`](Self::phase) says which.
     pub fn is_running(&self, i: usize) -> bool {
         self.slots.get(i).is_some_and(|s| s.handle.is_some())
+    }
+
+    /// Where channel `i`'s run is. An out-of-range index is
+    /// [`ChannelPhase::Stopped`].
+    pub fn phase(&self, i: usize) -> ChannelPhase {
+        let Some(slot) = self.slots.get(i) else {
+            return ChannelPhase::Stopped;
+        };
+        if slot.handle.is_none() {
+            ChannelPhase::Stopped
+        } else if slot.applied_run.is_some() {
+            ChannelPhase::Running
+        } else if slot.telemetry.open_retry.is_some() {
+            ChannelPhase::Retrying
+        } else if !slot.retired_control.is_empty() {
+            ChannelPhase::WaitingForPrevious
+        } else {
+            ChannelPhase::Opening
+        }
     }
 
     pub fn any_running(&self) -> bool {
@@ -536,8 +574,9 @@ impl TalkerSupervisor {
     }
 
     /// Start (or restart) channel `i` with a [`PreparedRun`], whose
-    /// configuration passed every check and whose schedule compiled. `label` is the human name for log text (frozen for the run —
-    /// ADR-020; attribution itself rides the slot's stable id). Telemetry
+    /// configuration passed every check and whose schedule compiled. `label`
+    /// is the human name for log text (frozen for the run — ADR-020;
+    /// attribution itself rides the slot's stable id). Telemetry
     /// resets; the previous runner (if any) is stopped and handed to the new
     /// thread as a predecessor to join before the interface reopens.
     pub fn start(&mut self, i: usize, label: impl Into<String>, run: PreparedRun) {
@@ -2375,17 +2414,22 @@ mod tests {
         udp.local_port = Some(holder.local_addr().unwrap().port());
         let mut sup = TalkerSupervisor::new(ObserverPolicy::every_send());
         sup.push_slot();
+        assert_eq!(sup.phase(0), ChannelPhase::Stopped);
         sup.start(
             0,
             "1",
             prepared(InterfaceConfig::Udp(udp), vec![msg("AB", 50)]),
         );
+        // TR-3: started is not running until the interface opens.
+        assert_eq!(sup.phase(0), ChannelPhase::Opening);
 
         let mut samples = Vec::new();
         poll_until(&mut sup, &mut samples, |s| {
             s.telemetry_ref(0).is_some_and(|t| t.open_retry.is_some())
         });
         assert!(sup.is_running(0), "a channel waiting to open still runs");
+        assert_eq!(sup.phase(0), ChannelPhase::Retrying);
+        assert!(!sup.takes_live_changes(0), "TR-1: nothing to change yet");
         let waiting = sup.telemetry(0);
         assert!(waiting.banner_is_open_failure());
         assert_eq!(waiting.errors_total, 1);
@@ -2396,8 +2440,11 @@ mod tests {
                 .is_some_and(|t| t.open_retry.is_none() && t.total_count > 0)
         });
         assert_eq!(sup.telemetry(0).banner_error(), None);
+        assert_eq!(sup.phase(0), ChannelPhase::Running);
+        assert!(sup.takes_live_changes(0));
         assert_eq!(sup.stop(0), CommandOutcome::Enqueued);
         poll_until(&mut sup, &mut samples, |s| !s.any_draining());
+        assert_eq!(sup.phase(0), ChannelPhase::Stopped);
     }
 
     #[test]

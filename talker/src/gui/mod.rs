@@ -1547,28 +1547,28 @@ impl TalkerApp {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 let total = self.sup.len();
-                // A channel waiting for its interface to open is counted as
-                // retrying, not running (ADR-074).
-                let retrying_at = |i: usize| {
-                    self.sup.is_running(i)
-                        && self
-                            .sup
-                            .telemetry_ref(i)
-                            .is_some_and(|t| t.open_retry.is_some())
+                // Only an open interface counts as running; one not open yet
+                // is starting or retrying (ADR-074, TR-3).
+                use crate::core::supervisor::ChannelPhase;
+                let count = |wanted: &[ChannelPhase]| {
+                    (0..total)
+                        .filter(|&i| wanted.contains(&self.sup.phase(i)))
+                        .count()
                 };
-                let running = (0..total).filter(|&i| self.sup.is_running(i)).count();
-                let retrying = (0..total).filter(|&i| retrying_at(i)).count();
+                let sending = count(&[ChannelPhase::Running]);
+                let starting = count(&[ChannelPhase::Opening, ChannelPhase::WaitingForPrevious]);
+                let retrying = count(&[ChannelPhase::Retrying]);
                 let palette = wiredata_ui::palette::active(ui);
-                let color = if retrying > 0 {
+                let color = if retrying + starting > 0 {
                     palette.warning
-                } else if running > 0 {
+                } else if sending > 0 {
                     palette.running
                 } else {
                     palette.idle
                 };
                 ui.colored_label(
                     color,
-                    widgets::run_summary(total, running - retrying, retrying),
+                    widgets::run_summary(total, sending, starting, retrying),
                 );
                 ui.separator();
                 let total_sent = (0..total)

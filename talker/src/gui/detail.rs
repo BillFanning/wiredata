@@ -254,9 +254,11 @@ impl TalkerApp {
         if self.views[i].open_failure_changed(open_failure) {
             self.refresh_serial_ports();
         }
-        let retry = telemetry.open_retry.filter(|_| running);
-        let (glyph, glyph_color, status_word) =
-            lifecycle_indicator(running, retry.is_some(), error.is_some(), pal);
+        let phase = self.sup.phase(i);
+        let retry = telemetry
+            .open_retry
+            .filter(|_| phase == crate::core::supervisor::ChannelPhase::Retrying);
+        let (glyph, glyph_color, status_word) = lifecycle_indicator(phase, error.is_some(), pal);
         // A channel waiting to open says when it tries again (ADR-074).
         let status_word = retry.map_or_else(
             || status_word.to_owned(),
