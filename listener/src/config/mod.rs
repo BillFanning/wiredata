@@ -940,6 +940,79 @@ mod tests {
         assert!(!errors_of(udp_with(|u| u.multicast_interface = Some("::1".into()))).is_empty());
     }
 
+    /// Generated checked profiles survive a save and a load.
+    mod generated {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn rule() -> impl Strategy<Value = MatchRule> {
+            (
+                "[a-z ]{0,12}",
+                prop_oneof![
+                    proptest::collection::vec(any::<u8>(), 1..8)
+                        .prop_map(|pattern| MatchCondition::BytePattern { pattern }),
+                    proptest::collection::vec(any::<u8>(), 1..6)
+                        .prop_map(|bytes| MatchCondition::AnyByte { bytes }),
+                    limits::IDLE_TIMEOUT_MS
+                        .prop_map(|timeout_ms| MatchCondition::Idle { timeout_ms }),
+                ],
+                any::<bool>(),
+            )
+                .prop_map(|(name, condition, enabled)| MatchRule {
+                    name,
+                    condition,
+                    actions: Vec::new(),
+                    enabled,
+                })
+        }
+
+        fn channel() -> impl Strategy<Value = ChannelConfig> {
+            (
+                any::<bool>(),
+                "[A-Za-z][A-Za-z0-9_]{0,10}",
+                1u16..,
+                proptest::collection::vec(rule(), 0..4),
+                proptest::option::of(1usize..=limits::MAX_SCROLLBACK_BYTES),
+                proptest::option::of(limits::FONT_SIZE),
+            )
+                .prop_map(|(serial, name, port, rules, bytes, font)| {
+                    let mut channel = if serial {
+                        templates::serial_template()
+                    } else {
+                        templates::udp_template()
+                    };
+                    channel.name = crate::core::ChannelName::new(&name);
+                    if let InterfaceConfig::Udp(udp) = &mut channel.interface {
+                        udp.port = port;
+                    }
+                    channel.match_rules = rules;
+                    if bytes.is_some() {
+                        channel.retention.byte_limit = bytes;
+                    }
+                    channel.display.view.font_size = font;
+                    channel
+                })
+        }
+
+        proptest! {
+            /// What a profile means survives a save and a load: the same
+            /// channels pass the check, unchanged. (The TOML text is not kept:
+            /// saving writes its own canonical form.)
+            #[test]
+            fn a_checked_profile_round_trips(channels in proptest::collection::vec(channel(), 0..4)) {
+                let mut profile = Profile::new("generated");
+                profile.channels = channels;
+                let checked: Vec<CheckedChannel> =
+                    profile.clone().check_channels().into_iter().filter_map(Result::ok).collect();
+                profile.channels = checked.iter().map(|c| c.get().clone()).collect();
+                let again = Profile::from_toml(&profile.to_toml().unwrap()).unwrap();
+                let reloaded: Vec<CheckedChannel> =
+                    again.check_channels().into_iter().filter_map(Result::ok).collect();
+                prop_assert_eq!(reloaded, checked);
+            }
+        }
+    }
+
     /// LP-2: the editor stores a destination as typed; the check keeps it
     /// without the surrounding whitespace, and a space inside it survives.
     #[test]
