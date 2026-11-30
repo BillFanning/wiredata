@@ -967,14 +967,9 @@ impl TalkerApp {
             );
         }
 
-        let Some(profile) = self.profile.channels.get(i) else {
-            return (false, false);
-        };
-        (
-            draft_interface != Some(&profile.interface),
-            !analyzed_messages_match(analyses, &profile.messages)
-                || draft_cadence_alignment != profile.cadence_alignment,
-        )
+        // A stopped channel starts from its drafts, so nothing is pending
+        // (TG-11).
+        (false, false)
     }
 
     /// Ask for a fresh port list. It arrives on a later frame.
@@ -1304,34 +1299,32 @@ impl TalkerApp {
         true
     }
 
+    /// A committed interface edit. The draft holds it already, and it is
+    /// what Save and Start read, so a stopped channel needs nothing more; an
+    /// open one takes it live. The profile's channels are rebuilt from the
+    /// drafts on Save, not kept in step edit by edit: that copy was read
+    /// only by drift checks a stopped channel never shows, and the push for
+    /// a new channel could put it at the wrong index (TG-11).
     fn apply_connection(&mut self, i: usize) {
-        let Some(cfg) = self.conn_drafts[i].to_config() else {
+        self.dirty = true;
+        // A channel still waiting to open takes no live change (TR-1): the
+        // edit stays in the draft, and the drift it makes offers Apply &
+        // Restart.
+        if !self.sup.takes_live_changes(i) {
+            return;
+        }
+        // A running channel takes only a checked interface; the Start
+        // blockers already show what is wrong with one that is not.
+        let Some(Ok(checked)) = self.conn_drafts[i]
+            .to_config()
+            .map(InterfaceConfig::checked)
+        else {
             return;
         };
-        if self.sup.is_running(i) {
-            // A channel still waiting to open takes no live change (TR-1):
-            // the edit stays in the draft, and the drift it makes offers
-            // Apply & Restart.
-            if !self.sup.takes_live_changes(i) {
-                return;
-            }
-            // A running channel takes only a checked interface; the Start
-            // blockers already show what is wrong with one that is not.
-            let Ok(checked) = cfg.checked() else {
-                return;
-            };
-            // Enqueue is not application. The supervisor retains `cfg`; only the
-            // runner's reliable success result updates the applied baseline below.
-            let _ = self.sup.update_interface(i, checked);
-        } else if i < self.profile.channels.len() {
-            self.profile.channels[i].interface = cfg;
-        } else {
-            let mut channel =
-                ChannelConfig::named(self.conn_drafts[i].name.clone(), cfg, Vec::new());
-            channel.cadence_alignment = self.conn_drafts[i].cadence_alignment;
-            self.profile.channels.push(channel);
-        }
-        self.dirty = true;
+        // Enqueue is not application. The supervisor retains the interface;
+        // only the runner's reliable success result updates the applied
+        // baseline.
+        let _ = self.sup.update_interface(i, checked);
     }
 
     // ── Channel polling ───────────────────────────────────────────────────────
@@ -2064,9 +2057,6 @@ impl TalkerApp {
             self.sched_drafts.remove(i);
             self.message_analysis.remove(i);
             self.views.remove(i);
-            if i < self.profile.channels.len() {
-                self.profile.channels.remove(i);
-            }
             // Keep the selection on the same visual position: the row that
             // slid into the removed slot, else the new last row, else none.
             self.selected = match self.selected {
