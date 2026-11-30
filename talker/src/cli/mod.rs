@@ -420,11 +420,17 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
     tracing::info!("{} channel(s) starting — Ctrl+C to stop", handles.len());
 
     // Run until every runner has dropped its status sender (all stopped), or
-    // until a requested stop has run past its limit. `--echo` mirrors each
-    // send to stdout here on the main thread, so output lines can't interleave
-    // mid-line across channels. The health lines go to stderr, so they are
-    // never mixed into echoed data and `--quiet` does not hide them.
+    // until a requested stop has run past its limit. `--echo` lines are
+    // formatted here, in one order, so they cannot interleave mid-line across
+    // channels, and written to stdout on their own thread (TG-3). The health
+    // lines go to stderr, so they are never mixed into echoed data and
+    // `--quiet` does not hide them.
     let echo = args.echo;
+    let mut echo_out = if echo {
+        Some(EchoWriter::start().context("starting the --echo writer")?)
+    } else {
+        None
+    };
     let echo_format = args.echo_format;
     let tag = !args.no_tag;
     let mut finals: HashMap<ChannelId, FinalCounts> = HashMap::new();
@@ -443,9 +449,9 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
                 let now = Instant::now();
                 match status {
                     TalkerStatus::SendSample { channel, payload, .. } => {
-                        if echo {
-                            if let Some(&index) = echo_index.get(&channel) {
-                                echo_line(index, &payload, echo_format, tag);
+                        if let (Some(out), Some(&index)) = (echo_out.as_mut(), echo_index.get(&channel)) {
+                            if let Some(line) = out.write(echo_line(index, &payload, echo_format, tag)) {
+                                eprintln!("{line}");
                             }
                         }
                     }
@@ -518,6 +524,9 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
     // thread (ADR-064), so lines printed directly while it still held some
     // came out interleaved with them, splitting the summary mid-line.
     let mut closing = Vec::new();
+    if let Some(out) = echo_out.take() {
+        closing.extend(out.finish());
+    }
     if stop_incomplete {
         // The stuck threads end with the process.
         closing.push(format!(
@@ -682,12 +691,98 @@ fn counters_note(counts: Option<&FinalCounts>, echo: bool) -> String {
 /// extra blank line turned out to be a terminal-rendering thing,
 /// not something Talker actually emits, so the simpler no-trim
 /// form is back.)
-fn echo_line(index: usize, payload: &[u8], format: EchoFormat, tag: bool) {
+fn echo_line(index: usize, payload: &[u8], format: EchoFormat, tag: bool) -> String {
     let text = format_payload(payload, format);
     if tag {
-        println!("ch{index}: {text}");
+        format!("ch{index}: {text}")
     } else {
-        println!("{text}");
+        text
+    }
+}
+
+/// How many `--echo` lines may wait for stdout. Past this, lines are dropped
+/// and counted.
+const ECHO_QUEUE_LINES: usize = 4_096;
+
+/// How long the exit waits for queued `--echo` lines to be written.
+const ECHO_FINISH_LIMIT: Duration = Duration::from_secs(1);
+
+/// `--echo`'s stdout, written on its own thread behind a bounded queue (TG-3).
+/// `println!` on the main thread panicked when the reader closed the pipe
+/// (`talker --echo | head -5` exited 101, skipping the graceful stop and the
+/// summary), and blocked when the reader stopped reading, so the main loop
+/// never got back to the stop limit. A write that fails ends the echo, said
+/// once; a full queue drops lines and counts them; the stop never waits on
+/// stdout.
+struct EchoWriter {
+    lines: Option<crossbeam_channel::Sender<String>>,
+    done: crossbeam_channel::Receiver<()>,
+    dropped: u64,
+}
+
+impl EchoWriter {
+    fn start() -> std::io::Result<Self> {
+        Self::start_with(ECHO_QUEUE_LINES, || std::io::stdout().lock())
+    }
+
+    /// [`start`](Self::start) writing to what `open` returns on the writer's
+    /// thread, with room for `capacity` lines.
+    fn start_with<W: std::io::Write>(
+        capacity: usize,
+        open: impl FnOnce() -> W + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (lines, queued) = crossbeam_channel::bounded::<String>(capacity);
+        let (finished, done) = crossbeam_channel::bounded(1);
+        std::thread::Builder::new()
+            .name("talker echo".to_owned())
+            .spawn(move || {
+                let mut out = open();
+                for line in queued {
+                    if writeln!(out, "{line}").is_err() {
+                        break;
+                    }
+                }
+                let _ = out.flush();
+                let _ = finished.send(());
+            })?;
+        Ok(Self {
+            lines: Some(lines),
+            done,
+            dropped: 0,
+        })
+    }
+
+    /// Queue `line`. Returns a line for stderr the first time the echo ends
+    /// because stdout stopped taking writes.
+    fn write(&mut self, line: String) -> Option<&'static str> {
+        let lines = self.lines.as_ref()?;
+        match lines.try_send(line) {
+            Ok(()) => None,
+            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                self.dropped += 1;
+                None
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                self.lines = None;
+                Some("WARNING: --echo stopped: standard output was closed")
+            }
+        }
+    }
+
+    /// Let the queued lines be written, for up to [`ECHO_FINISH_LIMIT`], and
+    /// return the closing lines to print.
+    fn finish(mut self) -> Vec<String> {
+        drop(self.lines.take());
+        let _ = self.done.recv_timeout(ECHO_FINISH_LIMIT);
+        let mut closing = Vec::new();
+        if self.dropped > 0 {
+            closing.push(format!(
+                "WARNING: {} --echo line{} not written: standard output was not taking them",
+                thousands(self.dropped),
+                if self.dropped == 1 { " was" } else { "s were" }
+            ));
+        }
+        closing
     }
 }
 
@@ -834,6 +929,63 @@ mod tests {
         prepare_runs(profile.channels)
             .map(drop)
             .map_err(|problems| problems.join("\n"))
+    }
+
+    /// TG-3: a closed stdout ends the echo with one warning instead of
+    /// panicking the thread that enforces the stop.
+    #[test]
+    fn a_closed_stdout_ends_the_echo_once() {
+        struct Closed;
+        impl std::io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut echo = EchoWriter::start_with(4, || Closed).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let warning = loop {
+            if let Some(warning) = echo.write("line".to_owned()) {
+                break warning;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the closed pipe was never noticed"
+            );
+            std::thread::yield_now();
+        };
+        assert!(warning.contains("standard output was closed"), "{warning}");
+        assert_eq!(echo.write("after".to_owned()), None, "said once");
+    }
+
+    /// TG-3: a reader that stops reading neither blocks the echo nor the
+    /// exit: lines past the queue are counted, and the finish waits only its
+    /// limit.
+    #[test]
+    fn a_stalled_stdout_never_blocks_the_caller() {
+        struct Stalled(crossbeam_channel::Receiver<()>);
+        impl std::io::Write for Stalled {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                let _ = self.0.recv();
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (_never, stall) = crossbeam_channel::bounded::<()>(0);
+        let mut echo = EchoWriter::start_with(2, move || Stalled(stall)).unwrap();
+        let started = Instant::now();
+        for _ in 0..10 {
+            assert_eq!(echo.write("line".to_owned()), None);
+        }
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let closing = echo.finish();
+        assert!(started.elapsed() < ECHO_FINISH_LIMIT + Duration::from_secs(1));
+        assert_eq!(closing.len(), 1, "{closing:?}");
+        assert!(closing[0].contains("not written"), "{closing:?}");
     }
 
     fn hex_of_len(bytes: usize) -> MessageConfig {
