@@ -231,7 +231,8 @@ Ten crates in a Cargo workspace:
   Change an icon in the script and run it; the build only reads its output.
 - **`evidence/`** — not a crate: review records kept as they stood (see "What
   goes where"). `core_redesign_evidence.txt` is the ledger of past defects the
-  core redesign tests against, beside the parallel design `core_redesign.md`.
+  core redesign tests against, beside the parallel design `core_redesign.md`
+  and `core_redesign_dispositions.md`, which says how each record is tested.
 
 ```
 talker/src/
