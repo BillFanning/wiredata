@@ -435,6 +435,8 @@ pub(super) struct StatusFacts<'a> {
     pub paused: bool,
     /// Why the hidden Channel could not open the port.
     pub open_error: Option<&'a str>,
+    /// An RTS or DTR click that did not reach the runtime: the line's name.
+    pub line_not_delivered: Option<&'a str>,
     pub run: Option<&'a RunFacts>,
     /// The serial port is not in the port list as last refreshed. The list
     /// is refreshed when the port fails, so this says the device has gone.
@@ -547,6 +549,12 @@ fn status_line(facts: &StatusFacts) -> StatusLine {
             with_full_stop(reason)
         ));
     }
+    if let Some(line) = facts.line_not_delivered {
+        return problem(format!(
+            "The {line} change did not reach Linemon's runtime, which is busy or has \
+             stopped. Click {line} again."
+        ));
+    }
     let Some(run) = facts.run else {
         return ok(format!("Opening {port}\u{2026}"));
     };
@@ -608,6 +616,11 @@ pub(super) struct Linemon {
     /// opened is then a change of port, whatever port was open before.
     marked_no_port: bool,
     open_error: Option<String>,
+    /// A Close the runtime did not take: sent again at the next sync, so the
+    /// hidden Channel does not keep the port after Stop (LP-7).
+    close_pending: bool,
+    /// An RTS or DTR click the runtime did not take, by the line's name.
+    line_not_delivered: Option<&'static str>,
     run: Option<RunFacts>,
     /// The open serial port's control lines, as last read. `None` while no
     /// serial port is open.
@@ -660,6 +673,8 @@ impl Linemon {
             marked_no_port: false,
             control_lines: None,
             open_error: None,
+            close_pending: false,
+            line_not_delivered: None,
             run: None,
             serial_ports: None,
             port_list: PortList::default(),
@@ -692,16 +707,24 @@ impl Linemon {
             self.settings.reopen_on_start && port_key(&self.settings.interface()).is_some();
     }
 
-    /// The last request did not reach the runtime, which is busy or has
-    /// stopped. Said as the port's open error, so Start is offered again and
-    /// sends it again.
-    pub fn request_not_delivered(&mut self) {
-        if self.sent.is_some() {
-            self.open_error = Some(
-                "the request did not reach Linemon's runtime, which is busy or has stopped. \
-                 Press Start to try again."
-                    .to_owned(),
-            );
+    /// `command` did not reach the runtime, which is busy or has stopped. Each
+    /// kind is answered as what it was (LP-7): a refused open is said as the
+    /// port's open error, so Start is offered again and sends it again; a
+    /// refused close is sent again at the next sync; a refused RTS or DTR
+    /// click is said as that, not as a port that could not be opened.
+    pub fn request_not_delivered(&mut self, command: &UiCommand) {
+        match command {
+            UiCommand::LinemonOpen(_) if self.sent.is_some() => {
+                self.open_error = Some(
+                    "the request did not reach Linemon's runtime, which is busy or has \
+                     stopped. Press Start to try again."
+                        .to_owned(),
+                );
+            }
+            UiCommand::LinemonClose => self.close_pending = true,
+            UiCommand::LinemonSetRts(_) => self.line_not_delivered = Some("RTS"),
+            UiCommand::LinemonSetDtr(_) => self.line_not_delivered = Some("DTR"),
+            _ => {}
         }
     }
 
@@ -803,6 +826,9 @@ impl Linemon {
     /// switching to Serial before choosing a serial port, marks the display
     /// too, so the switch shows.
     fn sync(&mut self, out: &mut Vec<UiCommand>) {
+        if std::mem::take(&mut self.close_pending) {
+            out.push(UiCommand::LinemonClose);
+        }
         let interface = self.settings.interface();
         let key = port_key(&interface).filter(|_| self.started);
         let Some(key) = key else {
@@ -1017,8 +1043,14 @@ impl Linemon {
             ui.ctx().request_repaint();
         }
         match response.click {
-            Some(LineClick::Rts(on)) => out.push(UiCommand::LinemonSetRts(on)),
-            Some(LineClick::Dtr(on)) => out.push(UiCommand::LinemonSetDtr(on)),
+            Some(LineClick::Rts(on)) => {
+                self.line_not_delivered = None;
+                out.push(UiCommand::LinemonSetRts(on));
+            }
+            Some(LineClick::Dtr(on)) => {
+                self.line_not_delivered = None;
+                out.push(UiCommand::LinemonSetDtr(on));
+            }
             None => {}
         }
     }
@@ -1217,6 +1249,7 @@ impl Linemon {
             started: self.started,
             paused: self.paused,
             open_error: self.open_error.as_deref(),
+            line_not_delivered: self.line_not_delivered.filter(|_| self.sent.is_some()),
             run: self.run.as_ref(),
             // A list being read again may be the one about to say it is back.
             port_unlisted: self.port_unlisted() && !self.port_list.is_reading(),
@@ -1573,6 +1606,7 @@ mod tests {
             started: true,
             paused: false,
             open_error: None,
+            line_not_delivered: None,
             run: None,
             port_unlisted: false,
         }
@@ -2106,7 +2140,8 @@ mod tests {
         let mut out = Vec::new();
         l.sync(&mut out);
         assert!(!l.can_start(), "open and waiting");
-        l.request_not_delivered();
+        let opened = out.pop().expect("the open");
+        l.request_not_delivered(&opened);
         assert!(l.can_start(), "Start sends it again");
         let interface = l.settings.interface();
         let line = status_line(&StatusFacts {
@@ -2114,12 +2149,60 @@ mod tests {
             started: true,
             paused: false,
             open_error: l.open_error.as_deref(),
+            line_not_delivered: None,
             run: None,
             port_unlisted: false,
         });
         assert!(line.problem);
         assert!(
             line.text.ends_with("Press Start to try again."),
+            "{}",
+            line.text
+        );
+    }
+
+    /// LP-7: a refused Close was lost, so the hidden Channel could keep the
+    /// port after Stop. It is sent again at the next sync.
+    #[test]
+    fn a_close_that_did_not_reach_the_runtime_is_sent_again() {
+        let mut l = started_on("COM4");
+        let mut out = Vec::new();
+        l.sync(&mut out);
+        l.started = false;
+        let mut out = Vec::new();
+        l.sync(&mut out);
+        assert_eq!(closes(&out), 1);
+        l.request_not_delivered(&UiCommand::LinemonClose);
+        let mut again = Vec::new();
+        l.sync(&mut again);
+        assert_eq!(closes(&again), 1, "the close is sent again");
+        let mut after = Vec::new();
+        l.sync(&mut after);
+        assert_eq!(closes(&after), 0, "and only once");
+    }
+
+    /// LP-7: a refused RTS click is said as that, not as a port that could
+    /// not be opened, and Start is not offered for an open port.
+    #[test]
+    fn a_line_click_that_did_not_reach_the_runtime_is_said_as_such() {
+        let mut l = started_on("COM4");
+        let mut out = Vec::new();
+        l.sync(&mut out);
+        l.request_not_delivered(&UiCommand::LinemonSetRts(true));
+        assert_eq!(l.open_error, None, "the port is not said to have failed");
+        let interface = l.settings.interface();
+        let line = status_line(&StatusFacts {
+            interface: &interface,
+            started: true,
+            paused: false,
+            open_error: None,
+            line_not_delivered: l.line_not_delivered,
+            run: None,
+            port_unlisted: false,
+        });
+        assert!(line.problem);
+        assert!(
+            line.text.contains("The RTS change did not reach"),
             "{}",
             line.text
         );

@@ -80,11 +80,12 @@ impl LinemonApp {
     }
 
     /// Send a command to the driver. Non-blocking: a full command channel drops
-    /// it rather than stalling the window. A dropped request is not sent again
-    /// on its own; the status line says so, and Start sends it again.
+    /// it rather than stalling the window. Linemon answers a dropped one as
+    /// what it was: an open is said on the status line and Start sends it
+    /// again, a close is sent again, and a line click is said as such.
     fn send(&mut self, command: UiCommand) {
-        if self.bridge.commands.try_send(command).is_err() {
-            self.linemon.request_not_delivered();
+        if let Err(refused) = self.bridge.commands.try_send(command) {
+            self.linemon.request_not_delivered(&refused.into_inner());
         }
     }
 
