@@ -122,6 +122,11 @@ impl ListenerApp {
         // Persist any edit: update this channel's prefs + config and sync the runtime
         // (display + scroll-buffer retention; no restart — see SetViewConfig).
         if let Some(view) = self.state.channel_mut(id) {
+            // The size box's text is kept as typed, whether or not it is a size
+            // yet: rebuilt each frame from the stored copy, a keystroke that
+            // did not change the size was lost, so the box could not even be
+            // cleared to type a new one. Only a changed setting is sent.
+            view.view_prefs.font_text.clone_from(&prefs.font_text);
             if !view.view_prefs.eq_settings(&prefs) {
                 view.view_prefs = prefs.clone();
                 prefs.apply_to_config(&mut view.config);
@@ -599,6 +604,11 @@ pub(in crate::gui) fn show_view_controls(
                     prefs.font_size = v.clamp(*sizes.start(), *sizes.end());
                 }
             }
+        }
+        // Leaving the box shows the size in effect, so text that is no size
+        // does not stay on screen as if it were one.
+        if resp.lost_focus() {
+            prefs.font_text = format!("{:.0}", prefs.font_size);
         }
         ui.menu_button("\u{25BC}", |ui| {
             for &size in MSG_FONT_SIZES {
