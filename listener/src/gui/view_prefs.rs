@@ -188,8 +188,10 @@ mod tests {
     /// still reads, and a save writes `color_scheme`.
     #[test]
     fn the_colour_scheme_reads_its_old_key_and_saves_its_new_one() {
-        let mut view = DisplayViewConfig::default();
-        view.color_scheme = Some("GreenOnBlack".to_owned());
+        let view = DisplayViewConfig {
+            color_scheme: Some("GreenOnBlack".to_owned()),
+            ..DisplayViewConfig::default()
+        };
         let written = toml::to_string(&view).unwrap();
         assert!(written.contains("color_scheme"), "{written}");
         assert!(!written.contains("foreground_color"), "{written}");
