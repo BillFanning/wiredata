@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 2049b5cbf4813a8d5540792b033ce0a314dc89a766946f6bd1706fc71f0b8fb5 # shrinks to (talker, sentence_type) = ("Q", "AAAA"), fields = [""]
+cc ae4afa851c8d29e29c57f275f6e69a578aac73cd5c20e990ba30e5ede9a74a50 # shrinks to (talker, sentence_type) = ("QAA", "AA"), fields = [""]

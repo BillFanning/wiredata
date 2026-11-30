@@ -11,12 +11,16 @@ use crate::checksum;
 use crate::error::NmeaError;
 
 /// An AIS VHF data-link sentence — `!AIVDM` (received from other vessels) or
-/// `!AIVDO` (own-vessel report).
+/// `!AIVDO` (own-vessel report), or the same sentences under another talker,
+/// such as a base station's `!ABVDM` or a shore station's `!SAVDM`.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AisSentence {
-    /// `false` → `!AIVDM`; `true` → `!AIVDO`.
+    /// The two-character talker: `AI` for a mobile station, or another such as
+    /// `AB` (base station), `AN` (aid to navigation) or `SA` (shore station).
+    pub talker: String,
+    /// `false` → `VDM`; `true` → `VDO`.
     pub own_vessel: bool,
     /// Total number of fragments this message spans (usually 1).
     pub fragment_count: u32,
@@ -39,6 +43,7 @@ impl AisSentence {
     pub fn new(own_vessel: bool, channel: impl Into<String>, data: &[u8]) -> Self {
         let (payload, fill_bits) = armor(data);
         Self {
+            talker: "AI".to_owned(),
             own_vessel,
             fragment_count: 1,
             fragment_number: 1,
@@ -49,13 +54,11 @@ impl AisSentence {
         }
     }
 
-    /// The sentence formatter identifier: `"AIVDM"` or `"AIVDO"`.
-    pub fn formatter(&self) -> &'static str {
-        if self.own_vessel {
-            "AIVDO"
-        } else {
-            "AIVDM"
-        }
+    /// The sentence formatter identifier: the talker and `VDM` or `VDO`, such
+    /// as `"AIVDM"`.
+    pub fn formatter(&self) -> String {
+        let kind = if self.own_vessel { "VDO" } else { "VDM" };
+        format!("{}{kind}", self.talker)
     }
 
     /// Serialize to wire format including `\r\n`:
@@ -102,12 +105,19 @@ impl AisSentence {
             )));
         }
 
-        let own_vessel = match parts[0] {
-            "AIVDM" => false,
-            "AIVDO" => true,
-            other => {
+        // Any two-character talker: VDM and VDO are sent by base stations,
+        // aids to navigation and shore stations too, not only `AI` (SH-8).
+        let (talker, kind) = match parts[0].len() {
+            5 => parts[0].split_at(2),
+            _ => ("", parts[0]),
+        };
+        let own_vessel = match kind {
+            "VDM" if !talker.is_empty() => false,
+            "VDO" if !talker.is_empty() => true,
+            _ => {
                 return Err(NmeaError::Parse(format!(
-                    "not an AIS sentence: formatter {other:?}"
+                    "not an AIS sentence: formatter {:?}",
+                    parts[0]
                 )))
             }
         };
@@ -126,6 +136,7 @@ impl AisSentence {
             .ok_or_else(|| NmeaError::Parse(format!("invalid fill bits: {:?}", parts[6])))?;
 
         Ok(Self {
+            talker: talker.to_owned(),
             own_vessel,
             fragment_count,
             fragment_number,
@@ -320,6 +331,24 @@ mod tests {
         let s = AisSentence::new(false, "A", &data);
         let parsed = AisSentence::parse(&s.to_wire()).unwrap();
         assert_eq!(unarmor(&parsed.payload, parsed.fill_bits).unwrap(), data);
+    }
+
+    /// SH-8: a base station's or shore station's VDM is an AIS sentence too.
+    #[test]
+    fn vdm_parses_under_any_talker() {
+        for talker in ["AB", "BS", "AN", "SA"] {
+            let mut sentence = AisSentence::new(false, "A", &[0x10, 0x20]);
+            sentence.talker = talker.to_owned();
+            let wire = sentence.to_wire();
+            assert!(wire.starts_with(&format!("!{talker}VDM,")), "{wire}");
+            assert_eq!(AisSentence::parse(&wire).unwrap(), sentence);
+        }
+        let mut odd = AisSentence::new(false, "A", &[0x10]);
+        odd.talker = "ABC".to_owned();
+        assert!(
+            AisSentence::parse(&odd.to_wire()).is_err(),
+            "a three-character talker"
+        );
     }
 
     #[test]

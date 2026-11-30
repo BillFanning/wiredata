@@ -111,11 +111,14 @@ impl NmeaSentence {
             None => (body, Vec::new()),
         };
 
-        // Standard sentences: talker is 2 chars, sentence type is 3 chars → header is 5 chars.
-        if header.len() < 5 {
+        // A standard header is a two-character talker and a three-character
+        // sentence type. Any other length is refused: split as "all but the
+        // last three", `$GPGGAX` read as talker `GPG` and type `GAX` (SH-9).
+        // Building one is still allowed, for testing how a device reacts.
+        if header.len() != 5 {
             return Err(NmeaError::InvalidTalkerId(header.to_string()));
         }
-        let (talker_str, type_str) = header.split_at(header.len() - 3);
+        let (talker_str, type_str) = header.split_at(2);
         let talker_id: TalkerId = TalkerId::from(talker_str);
         let sentence_type: SentenceType = SentenceType::from(type_str);
 
@@ -382,12 +385,13 @@ mod tests {
                 prop_assert_eq!(parsed.unwrap(), built);
             }
 
-            /// A header that is not a two-character talker and a
-            /// three-character type is refused, never split into the wrong
-            /// talker and type. SH-9 fails this until the parser checks the
-            /// header's length.
+            /// A header that is not five characters is refused (SH-9: `GP` +
+            /// `ASHR` read as `GPA` + `SHR`). One that is five characters,
+            /// however it was built, is read as a two-character talker and a
+            /// three-character type: `QAA` + `AA` and `QA` + `AAA` are the same
+            /// text on the wire, so no parser can tell them apart. What holds
+            /// for every built sentence is that a parse never changes the text.
             #[test]
-            #[ignore = "SH-9: fixed by core redesign step 2 (strict parsing)"]
             fn a_non_standard_header_is_never_mis_split(
                 (talker, sentence_type) in ("[A-NQ-Z]{1,4}", "[A-Z]{2,5}")
                     .prop_filter("not standard", |(t, s)| t.len() != 2 || s.len() != 3),
@@ -398,8 +402,10 @@ mod tests {
                     SentenceType::from(sentence_type.as_str()),
                     fields,
                 );
-                if let Ok(parsed) = NmeaSentence::parse(&built.to_wire()) {
-                    prop_assert_eq!(parsed, built);
+                let wire = built.to_wire();
+                match NmeaSentence::parse(&wire) {
+                    Ok(parsed) => prop_assert_eq!(parsed.to_wire(), wire),
+                    Err(_) => prop_assert_ne!(talker.len() + sentence_type.len(), 5),
                 }
             }
         }
