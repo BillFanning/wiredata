@@ -339,4 +339,69 @@ mod tests {
         assert_eq!(s.field(0), Some("a"));
         assert_eq!(s.field(1), None);
     }
+
+    /// Generated sentences: building then parsing gives back what was built,
+    /// inside the parser's domain, and nothing outside it is mis-split.
+    mod generated {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn talker() -> impl Strategy<Value = TalkerId> {
+            let standard: Vec<&str> = crate::talker_id::ALL
+                .iter()
+                .copied()
+                .filter(|t| t.len() == 2)
+                .collect();
+            prop::sample::select(standard).prop_map(TalkerId::from)
+        }
+
+        fn sentence_type() -> impl Strategy<Value = SentenceType> {
+            let standard: Vec<&str> = crate::sentence_type::ALL
+                .iter()
+                .copied()
+                .filter(|s| s.len() == 3)
+                .collect();
+            prop::sample::select(standard).prop_map(SentenceType::from)
+        }
+
+        /// Field text never holds framing characters; empty fields are kept.
+        fn fields() -> impl Strategy<Value = Vec<String>> {
+            proptest::collection::vec("[A-Za-z0-9.+-]{0,8}", 1..8)
+        }
+
+        proptest! {
+            #[test]
+            fn a_standard_sentence_round_trips(
+                talker in talker(),
+                sentence_type in sentence_type(),
+                fields in fields(),
+            ) {
+                let built = NmeaSentence::new(talker, sentence_type, fields);
+                let parsed = NmeaSentence::parse(&built.to_wire());
+                prop_assert!(parsed.is_ok(), "{:?} refused: {:?}", built.to_wire(), parsed);
+                prop_assert_eq!(parsed.unwrap(), built);
+            }
+
+            /// A header that is not a two-character talker and a
+            /// three-character type is refused, never split into the wrong
+            /// talker and type. SH-9 fails this until the parser checks the
+            /// header's length.
+            #[test]
+            #[ignore = "SH-9: fixed by core redesign step 2 (strict parsing)"]
+            fn a_non_standard_header_is_never_mis_split(
+                (talker, sentence_type) in ("[A-NQ-Z]{1,4}", "[A-Z]{2,5}")
+                    .prop_filter("not standard", |(t, s)| t.len() != 2 || s.len() != 3),
+                fields in fields(),
+            ) {
+                let built = NmeaSentence::new(
+                    TalkerId::from(talker.as_str()),
+                    SentenceType::from(sentence_type.as_str()),
+                    fields,
+                );
+                if let Ok(parsed) = NmeaSentence::parse(&built.to_wire()) {
+                    prop_assert_eq!(parsed, built);
+                }
+            }
+        }
+    }
 }

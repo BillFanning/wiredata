@@ -123,3 +123,7 @@ winresource = { version = "0.1.34", default-features = false }
 
 # ── Benchmarks (dev-only; talker + listener `benches/`) ──────────────────────
 criterion = "0.8"
+
+# ── Generated tests (dev-only; the core redesign's harnesses) ────────────────
+# proptest generates inputs and shrinks a failure to its smallest case.
+proptest = "1.12"

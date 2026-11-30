@@ -28,4 +28,5 @@ serde   = ["dep:serde"]
 
 [dev-dependencies]
 # Unit tests live at the bottom of each source file per project convention.
-# No additional test-only dependencies required at this time.
+# proptest generates sentences for the build-then-parse round trip.
+proptest = { workspace = true }

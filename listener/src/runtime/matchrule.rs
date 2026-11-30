@@ -682,6 +682,67 @@ mod tests {
         }
     }
 
+    /// Generated rules, streams and splits. The same matches occur, at the same
+    /// offsets, however the stream is split into reads, empty reads included.
+    /// Matches are compared as a set: order is defined only within one read,
+    /// since matches that complete in different reads fire as they complete.
+    /// Streams stay far below the per-read firing cap, which the comparison
+    /// would otherwise make split-dependent by design.
+    mod generated {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn condition() -> impl Strategy<Value = MatchCondition> {
+            prop_oneof![
+                proptest::collection::vec(prop::sample::select(b"ABC".to_vec()), 1..5)
+                    .prop_map(|pattern| MatchCondition::BytePattern { pattern }),
+                proptest::sample::subsequence(b"ABC".to_vec(), 1..=3)
+                    .prop_map(|bytes| MatchCondition::AnyByte { bytes }),
+            ]
+        }
+
+        fn occurrences(rules: &[MatchRule], reads: &[&[u8]]) -> Vec<(usize, Option<u64>)> {
+            let mut set = MatchRuleSet::compile(rules);
+            let ids = set.ids();
+            let mut offset = 0;
+            let mut out = Vec::new();
+            for read in reads {
+                for fired in set.evaluate_stream(read, offset) {
+                    let rule = ids.iter().position(|id| *id == fired.id).unwrap();
+                    out.push((rule, fired.match_offset));
+                }
+                offset += read.len() as u64;
+            }
+            out.sort_unstable();
+            out
+        }
+
+        proptest! {
+            #[test]
+            fn every_split_fires_the_same_matches(
+                conditions in proptest::collection::vec(condition(), 1..4),
+                stream in proptest::collection::vec(prop::sample::select(b"ABCx".to_vec()), 0..40),
+                cuts in proptest::collection::vec(0usize..41, 0..8),
+            ) {
+                let rules: Vec<MatchRule> = conditions
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, condition)| rule(&format!("r{i}"), condition))
+                    .collect();
+                let mut cuts: Vec<usize> = cuts.into_iter().map(|c| c.min(stream.len())).collect();
+                cuts.sort_unstable();
+                let mut reads = Vec::new();
+                let mut start = 0;
+                for cut in cuts {
+                    reads.push(&stream[start..cut]);
+                    start = cut;
+                }
+                reads.push(&stream[start..]);
+                prop_assert_eq!(occurrences(&rules, &reads), occurrences(&rules, &[&stream]));
+            }
+        }
+    }
+
     #[test]
     fn an_in_chunk_match_after_the_carry_is_not_a_boundary_split() {
         let mut set = MatchRuleSet::compile(&[rule(

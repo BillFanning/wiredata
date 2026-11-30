@@ -1228,4 +1228,102 @@ mod tests {
         let anns = [ann(3, AnnotationPlacement::Before, "|")];
         assert_eq!(v.render_text_annotated("aéb".as_bytes(), &anns), "aé|b");
     }
+
+    /// Generated streams, splits and views for [`StreamRenderer`].
+    mod generated {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn any_view() -> impl Strategy<Value = DisplayView> {
+            (
+                prop::sample::select(vec![
+                    DisplayMode::Raw,
+                    DisplayMode::Rendered,
+                    DisplayMode::Hex,
+                ]),
+                prop::sample::select(vec![
+                    DisplayEncoding::Ascii,
+                    DisplayEncoding::Utf8,
+                    DisplayEncoding::Utf16Le,
+                    DisplayEncoding::Utf16Be,
+                    DisplayEncoding::Latin1,
+                ]),
+                prop::sample::select(vec![
+                    CharacterRendering::Native,
+                    CharacterRendering::Token,
+                    CharacterRendering::Glyph,
+                    CharacterRendering::HexEscape,
+                ]),
+            )
+                .prop_map(|(mode, encoding, character_rendering)| DisplayView {
+                    mode,
+                    encoding,
+                    character_rendering,
+                    hex_bytes_per_line: 0,
+                    ..DisplayView::default()
+                })
+        }
+
+        /// Bytes that exercise multi-byte lead bytes, tabs and line ends.
+        fn stream() -> impl Strategy<Value = Vec<u8>> {
+            proptest::collection::vec(
+                prop::sample::select(vec![
+                    b'a', b'\t', b'\r', b'\n', 0x00, 0x7f, 0xc3, 0xa9, 0xe5, 0x80, 0xd8, 0xff,
+                ]),
+                0..48,
+            )
+        }
+
+        fn reads(stream: &[u8], cuts: Vec<usize>) -> Vec<&[u8]> {
+            let mut cuts: Vec<usize> = cuts.into_iter().map(|c| c.min(stream.len())).collect();
+            cuts.sort_unstable();
+            let mut out = Vec::new();
+            let mut start = 0;
+            for cut in cuts {
+                out.push(&stream[start..cut]);
+                start = cut;
+            }
+            out.push(&stream[start..]);
+            out
+        }
+
+        proptest! {
+            /// The renderer's own promise: a recording renders the same text
+            /// however the stream was split into reads, empty reads included.
+            #[test]
+            fn any_split_renders_the_same_text(
+                view in any_view(),
+                stream in stream(),
+                cuts in proptest::collection::vec(0usize..49, 0..8),
+            ) {
+                let mut whole = StreamRenderer::new(view.clone());
+                let expected = whole.render_chunk(&stream, &[]) + &whole.finish();
+                let mut split = StreamRenderer::new(view);
+                let mut got = String::new();
+                for read in reads(&stream, cuts) {
+                    got += &split.render_chunk(read, &[]);
+                }
+                got += &split.finish();
+                prop_assert_eq!(got, expected);
+            }
+
+            /// Hex shows bytes, not characters, so it has nothing to wait for:
+            /// every byte of a read is rendered by that read, and finishing
+            /// adds nothing. LC-3 (hex holds back a possible UTF-8 tail) fails
+            /// this until the renderer keeps its carry per display mode.
+            #[test]
+            #[ignore = "LC-3: fixed by core redesign step 8 (renderer state per display mode)"]
+            fn hex_renders_every_byte_of_each_read(
+                view in any_view().prop_map(|v| DisplayView { mode: DisplayMode::Hex, ..v }),
+                stream in stream(),
+                cuts in proptest::collection::vec(0usize..49, 0..8),
+            ) {
+                let mut renderer = StreamRenderer::new(view);
+                for read in reads(&stream, cuts) {
+                    let _ = renderer.render_chunk(read, &[]);
+                }
+                prop_assert_eq!(renderer.finish(), String::new());
+            }
+        }
+    }
 }

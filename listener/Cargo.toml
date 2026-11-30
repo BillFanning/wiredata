@@ -114,6 +114,7 @@ winresource = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+proptest = { workspace = true }
 # Cross-app loopback tests drive Talker's real UDP interface into Listener's
 # orchestrator. This is test-only; Listener has no production dependency on Talker.
 talker = { path = "../talker" }
