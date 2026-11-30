@@ -3274,6 +3274,50 @@ lasts. UDP sends one datagram per call and is unchanged.
 message at a low baud rate. The device may receive the start of a message
 without its end, which the log records.
 
+## ADR-082 — The window's drafts are a channel's settings until Save, and live changes name their target
+
+**Status:** Accepted 2026-11-30.
+
+**Context:** A review (core redesign, step 6) found the window holding channels
+by position where positions change. A Remove confirmation kept a position across
+frames, so Ctrl+N or Ctrl+O under the open dialog made it remove another channel
+or panic. A live interval change named a message by its position in the editor,
+so after a message was added or removed it retuned another one, and it was sent
+even when the value had not changed, which re-phased the message. The window also
+kept a second copy of every channel, the profile's, in step with the drafts edit
+by edit, for a drift check nothing read, and could put a new channel's settings
+at the wrong index. UDP boxes left without Enter did not mark the profile
+unsaved, and Insert Byte found its editor by format, not by message.
+
+**Decision:**
+
+- **A pending removal names the channel by its stable id** (ADR-020), and finds
+  its position when it acts. A new or loaded profile mints new ids, so a stale
+  removal finds nothing.
+- **A live interval change is sent only when it changes the interval of the same
+  message in the run**: the value differs from the run's, and the drafts match
+  the run message for message apart from their intervals. Anything else waits
+  for Apply & Restart.
+- **The drafts are a channel's settings until Save.** Save rebuilds the profile's
+  channels from them, Start reads them, and a stopped channel has no drift.
+- **Any edit to a box marks the profile unsaved**, committed or not.
+- **An editor's insert target is scoped to its message**, through the `ui` the
+  editor and its button share.
+
+**Boundary:** Closing the window still does not ask about unsaved changes; that
+is a separate decision about what a close may block.
+
+**Alternatives considered:**
+
+- **Clear the pending removal on New and Load only:** kept as well, but on its
+  own it leaves any other path that changes the list to the same fault.
+- **Send interval changes by message identity:** messages have no identity of
+  their own, and giving them one changes the profile schema, which waits for the
+  reset at release.
+
+**Consequences:** An interval change after messages were added or removed shows
+as pending for Apply & Restart instead of going out at once.
+
 ## Open questions
 
 The following decisions are deferred until the relevant module is written. They are recorded here so they are not forgotten and so the eventual decision (in a future ADR or commit) can reference the context.
