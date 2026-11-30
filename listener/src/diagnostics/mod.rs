@@ -415,7 +415,7 @@ where
     let config = LogFileConfig {
         directory: folder.to_path_buf(),
         prefix: EVENT_LOG_PREFIX.to_owned(),
-        rotation: Rotation::DailyLocal,
+        rotation: Rotation::Daily,
     };
     sink.toggle.enable(config.clone())?;
     let layer = tracing_subscriber::fmt::layer()

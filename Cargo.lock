@@ -4705,7 +4705,6 @@ dependencies = [
  "crossbeam-channel",
  "jiff",
  "tracing",
- "tracing-appender",
  "tracing-subscriber",
 ]
 

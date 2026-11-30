@@ -2447,6 +2447,10 @@ exactly the details that make it trustworthy.
 
 - It owns the file worker thread, the bounded handoff, loss accounting, gap
   lines, failure reporting, daily rotation by local date, and flush and close.
+  (Correction, 2026-11-30: only listener's rotation was local; talker's daily
+  and hourly went through `tracing-appender`, which rolls at UTC boundaries
+  and names files by the UTC date. Every rotation, hourly included, is now the
+  crate's own and local, and the crate no longer uses `tracing-appender`.)
   It deleted log files past a caller-given age until ADR-069 removed that.
 - Callers own everything else: the `tracing` layers and formatting, the level
   policy, what is logged, the folder and file prefix, and presentation.

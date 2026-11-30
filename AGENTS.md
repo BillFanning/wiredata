@@ -366,7 +366,8 @@ the timestamp and optional live NMEA time/date fields are rendered per send.
 
 `tracing` facade + `tracing-subscriber`. The GUI status pane is a
 `tracing_subscriber::Layer` that forwards events to the UI thread via `crossbeam-channel`.
-File log rotation uses `tracing-appender` (a workspace dependency).
+File log rotation is `wiredata-log`'s own, on local time boundaries (talker
+ADR-061); `tracing-appender` supplies only the console's non-blocking writer.
 
 ---
 

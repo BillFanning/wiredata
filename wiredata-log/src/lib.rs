@@ -51,110 +51,100 @@ impl LogFileConfig {
     }
 }
 
-/// When a log file is closed and the next one opened.
+/// When a log file is closed and the next one opened. Every boundary is local
+/// time, and so is every file name, as talker ADR-067 has it: hourly and daily
+/// rotation rolled at UTC boundaries and named files by the UTC date, so at
+/// UTC-5 a file dated the 29th began at 19:00 on the 28th (SH-4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Rotation {
+    /// One file, `<prefix>`.
     Never,
-    /// At each UTC hour.
+    /// At each local hour: `<prefix>.<YYYY-MM-DD-HH>`.
     Hourly,
-    /// At each UTC midnight.
+    /// At each local midnight, so a file holds the operator's calendar day:
+    /// `<prefix>.<YYYY-MM-DD>`.
     #[default]
     Daily,
-    /// At each local midnight, so a file holds the operator's calendar day.
-    DailyLocal,
 }
 
 /// Open a rotating log file.
 pub fn open_rolling_file(config: &LogFileConfig) -> anyhow::Result<RollingLogFile> {
-    let context = || {
+    LocalRollingFile::open(
+        &config.directory,
+        &config.prefix,
+        config.rotation,
+        &jiff::ZonedDateTime::now(),
+    )
+    .map(|file| RollingLogFile { file })
+    .with_context(|| {
         format!(
             "opening file log {:?} in {:?}",
             config.prefix, config.directory
         )
-    };
-    let utc_rotation = match config.rotation {
-        Rotation::Never => Some(tracing_appender::rolling::Rotation::NEVER),
-        Rotation::Hourly => Some(tracing_appender::rolling::Rotation::HOURLY),
-        Rotation::Daily => Some(tracing_appender::rolling::Rotation::DAILY),
-        Rotation::DailyLocal => None,
-    };
-    let inner = match utc_rotation {
-        Some(rotation) => RollingInner::Utc(
-            tracing_appender::rolling::RollingFileAppender::builder()
-                .rotation(rotation)
-                .filename_prefix(config.prefix.clone())
-                .build(&config.directory)
-                .with_context(context)?,
-        ),
-        None => RollingInner::Local(
-            LocalDailyFile::open(
-                &config.directory,
-                &config.prefix,
-                &jiff::ZonedDateTime::now(),
-            )
-            .with_context(context)?,
-        ),
-    };
-    Ok(RollingLogFile { inner })
+    })
 }
 
 /// A rotating log file.
 pub struct RollingLogFile {
-    inner: RollingInner,
-}
-
-enum RollingInner {
-    Utc(tracing_appender::rolling::RollingFileAppender),
-    Local(LocalDailyFile),
+    file: LocalRollingFile,
 }
 
 impl Write for RollingLogFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match &mut self.inner {
-            RollingInner::Utc(appender) => appender.write(buf),
-            RollingInner::Local(file) => file.write(buf),
-        }
+        self.file.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        match &mut self.inner {
-            RollingInner::Utc(appender) => appender.flush(),
-            RollingInner::Local(file) => file.flush(),
-        }
+        self.file.flush()
     }
 }
 
-/// A log file named for the local calendar day, `<prefix>.<YYYY-MM-DD>`, that
-/// moves to the next day's file at local midnight. Appends when the day's file
-/// already exists, so a restart continues the same day's log.
-struct LocalDailyFile {
+/// A log file named for its local period that moves to the next period's
+/// file at the local boundary. Appends when the period's file already
+/// exists, so a restart continues the same period's log.
+struct LocalRollingFile {
     directory: PathBuf,
     prefix: String,
+    rotation: Rotation,
     file: std::fs::File,
-    /// When the next day's file takes over.
-    rollover_at: jiff::Timestamp,
+    /// When the next period's file takes over; `None` for [`Rotation::Never`].
+    rollover_at: Option<jiff::Timestamp>,
 }
 
-impl LocalDailyFile {
-    fn open(directory: &Path, prefix: &str, now: &jiff::ZonedDateTime) -> io::Result<Self> {
+impl LocalRollingFile {
+    fn open(
+        directory: &Path,
+        prefix: &str,
+        rotation: Rotation,
+        now: &jiff::ZonedDateTime,
+    ) -> io::Result<Self> {
         std::fs::create_dir_all(directory)?;
         let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(directory.join(local_day_file_name(prefix, now.date())))?;
+            .open(directory.join(local_file_name(prefix, rotation, now)))?;
         Ok(Self {
             directory: directory.to_path_buf(),
             prefix: prefix.to_owned(),
+            rotation,
             file,
-            rollover_at: next_local_midnight(now).timestamp(),
+            rollover_at: next_local_boundary(rotation, now).map(|next| next.timestamp()),
         })
     }
 }
 
-impl Write for LocalDailyFile {
+impl Write for LocalRollingFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if jiff::Timestamp::now() >= self.rollover_at {
-            let next = Self::open(&self.directory, &self.prefix, &jiff::ZonedDateTime::now())?;
+        if self
+            .rollover_at
+            .is_some_and(|at| jiff::Timestamp::now() >= at)
+        {
+            let next = Self::open(
+                &self.directory,
+                &self.prefix,
+                self.rotation,
+                &jiff::ZonedDateTime::now(),
+            )?;
             self.file.flush()?;
             *self = next;
         }
@@ -166,6 +156,19 @@ impl Write for LocalDailyFile {
     }
 }
 
+/// The file name for the local period holding `now`.
+fn local_file_name(prefix: &str, rotation: Rotation, now: &jiff::ZonedDateTime) -> String {
+    match rotation {
+        Rotation::Never => prefix.to_owned(),
+        Rotation::Hourly => format!(
+            "{}-{:02}",
+            local_day_file_name(prefix, now.date()),
+            now.hour()
+        ),
+        Rotation::Daily => local_day_file_name(prefix, now.date()),
+    }
+}
+
 fn local_day_file_name(prefix: &str, day: jiff::civil::Date) -> String {
     format!(
         "{prefix}.{:04}-{:02}-{:02}",
@@ -173,6 +176,31 @@ fn local_day_file_name(prefix: &str, day: jiff::civil::Date) -> String {
         day.month(),
         day.day()
     )
+}
+
+/// The start of the local period after the one holding `now`; `None` when the
+/// file never rotates.
+fn next_local_boundary(
+    rotation: Rotation,
+    now: &jiff::ZonedDateTime,
+) -> Option<jiff::ZonedDateTime> {
+    match rotation {
+        Rotation::Never => None,
+        Rotation::Hourly => Some(next_local_hour(now)),
+        Rotation::Daily => Some(next_local_midnight(now)),
+    }
+}
+
+/// The first instant of the local hour after `now`. Local hours start where
+/// the local minute is 0, so the next one is the rest of this hour away in
+/// absolute time, whatever the zone's offset; across a daylight-saving change
+/// the hour that is skipped or repeated is still an hour of the clock.
+fn next_local_hour(now: &jiff::ZonedDateTime) -> jiff::ZonedDateTime {
+    let into_hour =
+        jiff::SignedDuration::from_secs(i64::from(now.minute()) * 60 + i64::from(now.second()))
+            + jiff::SignedDuration::from_nanos(i64::from(now.subsec_nanosecond()));
+    now.checked_add(jiff::SignedDuration::from_hours(1) - into_hour)
+        .unwrap_or_else(|_| now.clone())
 }
 
 /// The first instant of the local day after `now`, in `now`'s zone. Where a
@@ -1084,11 +1112,52 @@ mod tests {
         );
     }
 
+    /// SH-4: hourly files are named for the local hour and roll at the next
+    /// local hour; a file that never rotates is the prefix alone.
+    #[test]
+    fn an_hourly_file_is_named_for_the_local_hour_and_rolls_at_the_next() {
+        let zone = jiff::tz::TimeZone::get("America/New_York").unwrap();
+        let now = jiff::civil::date(2026, 11, 30)
+            .at(17, 22, 3, 512_000_000)
+            .to_zoned_datetime(zone)
+            .unwrap();
+        assert_eq!(
+            local_file_name("talker.log", Rotation::Hourly, &now),
+            "talker.log.2026-11-30-17"
+        );
+        assert_eq!(
+            local_file_name("talker.log", Rotation::Daily, &now),
+            "talker.log.2026-11-30"
+        );
+        assert_eq!(
+            local_file_name("talker.log", Rotation::Never, &now),
+            "talker.log"
+        );
+        assert_eq!(
+            next_local_boundary(Rotation::Hourly, &now)
+                .unwrap()
+                .to_string(),
+            "2026-11-30T18:00:00-05:00[America/New_York]"
+        );
+        assert_eq!(next_local_boundary(Rotation::Never, &now), None);
+
+        // A zone half an hour off UTC still rolls on its own hour.
+        let india = jiff::tz::TimeZone::get("Asia/Kolkata").unwrap();
+        let there = jiff::civil::date(2026, 11, 30)
+            .at(9, 45, 0, 0)
+            .to_zoned_datetime(india)
+            .unwrap();
+        assert_eq!(
+            next_local_hour(&there).to_string(),
+            "2026-11-30T10:00:00+05:30[Asia/Kolkata]"
+        );
+    }
+
     #[test]
     fn a_restart_on_the_same_local_day_appends_to_that_day_s_file() {
         let dir = temp_folder("local_daily");
         let config = LogFileConfig {
-            rotation: Rotation::DailyLocal,
+            rotation: Rotation::Daily,
             ..LogFileConfig::new(&dir, "app.log")
         };
         for line in [b"first run\n".as_slice(), b"second run\n"] {

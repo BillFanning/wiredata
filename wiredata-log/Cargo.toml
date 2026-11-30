@@ -12,7 +12,6 @@ rust-version.workspace = true
 anyhow = { workspace = true }
 jiff = { workspace = true }
 crossbeam-channel = { workspace = true }
-tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
