@@ -28,6 +28,14 @@ pub const MAX_MARK_SEPARATOR_BYTES: usize = 256;
 pub const MAX_BYTE_SET_ENTRIES: usize = 256;
 /// The receive queue, in chunks of up to 64 KiB: 16 MiB at most (ADR-048).
 pub const MAX_INGEST_CHUNKS: usize = 256;
+/// A match rule's name, in bytes. Every marker line and Notify line copies it,
+/// so an unbounded name would unbound the work of one read (ADR-065).
+pub const MAX_RULE_NAME_BYTES: usize = 128;
+/// A quiet (`Idle`) rule's timeout, in milliseconds: 0.1 s to one day. At 0
+/// every read would be its own quiet episode.
+pub const IDLE_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 100..=86_400_000;
+/// The display font size, in points.
+pub const FONT_SIZE: std::ops::RangeInclusive<f32> = 6.0..=72.0;
 /// Each recording's queue, in bytes (ADR-043, ADR-048).
 pub const MAX_RECORDING_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 /// The runtime-to-UI event queue, shared by every Channel. An event is small,
@@ -65,6 +73,15 @@ pub enum LimitError {
          {MAX_MARK_SEPARATOR_BYTES} bytes"
     )]
     MarkSeparator { rule: String, found: usize },
+    #[error("a match rule's name is {found} bytes; the limit is {MAX_RULE_NAME_BYTES} bytes")]
+    RuleName { found: usize },
+    #[error(
+        "match rule \"{rule}\" waits {found} ms for quiet; it must be from 100 ms (0.1 s) to \
+         one day"
+    )]
+    IdleTimeout { rule: String, found: u64 },
+    #[error("a font size of {found} is outside 6 to 72 points")]
+    FontSize { found: String },
     #[error(
         "match rules \"{stop}\" and \"{begin}\" overlap. A match of the Stop pattern can end \
          inside a match of the Begin pattern, so what is recorded would depend on how the \
@@ -114,7 +131,18 @@ pub fn match_rule_errors(rules: &[MatchRule]) -> Vec<LimitError> {
         errors.push(LimitError::MatchRules { found: rules.len() });
     }
     for rule in rules {
+        if rule.name.len() > MAX_RULE_NAME_BYTES {
+            errors.push(LimitError::RuleName {
+                found: rule.name.len(),
+            });
+        }
         match &rule.condition {
+            MatchCondition::Idle { timeout_ms } if !IDLE_TIMEOUT_MS.contains(timeout_ms) => {
+                errors.push(LimitError::IdleTimeout {
+                    rule: rule.name.clone(),
+                    found: *timeout_ms,
+                });
+            }
             MatchCondition::BytePattern { pattern } if pattern.len() > MAX_MATCH_PATTERN_BYTES => {
                 errors.push(LimitError::MatchPattern {
                     rule: rule.name.clone(),

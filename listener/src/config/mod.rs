@@ -222,8 +222,22 @@ pub struct SkippedChannel {
 }
 
 /// The form in which two channel names count as the same (§6, ADR-014).
+/// Lower case is Unicode's, not ASCII's: "Über" and "über" are one file on
+/// NTFS and on case-insensitive APFS (LC-14).
 pub fn name_key(name: &str) -> String {
-    name.to_ascii_lowercase()
+    name.to_lowercase()
+}
+
+/// An IP address as a profile writes it: IPv4, or IPv6 with or without the
+/// brackets a socket address needs (`::`, `[::]`). The one parser for every
+/// address field, so the check and the transport build agree.
+pub fn parse_ip(text: &str) -> Option<std::net::IpAddr> {
+    let text = text.trim();
+    let bare = text
+        .strip_prefix('[')
+        .and_then(|t| t.strip_suffix(']'))
+        .unwrap_or(text);
+    bare.parse().ok()
 }
 
 /// A channel with each profile default written in where the channel leaves
@@ -322,6 +336,33 @@ fn channel_errors(channel: &ChannelConfig) -> Vec<ChannelConfigError> {
         if udp.shared_port && udp.mode == UdpMode::Unicast {
             errors.push(ChannelConfigError::SharedPortUnicast);
         }
+        if parse_ip(&udp.bind_address).is_none() {
+            errors.push(ChannelConfigError::InvalidAddress {
+                field: "bind address",
+                value: udp.bind_address.clone(),
+            });
+        }
+        if let Some(group) = udp
+            .multicast_group
+            .as_deref()
+            .filter(|g| !g.trim().is_empty())
+        {
+            if !parse_ip(group).is_some_and(|ip| ip.is_multicast()) {
+                errors.push(ChannelConfigError::InvalidAddress {
+                    field: "multicast group",
+                    value: group.to_string(),
+                });
+            }
+        }
+        // The transport joins a group on an IPv4 interface only.
+        if let Some(iface) = udp.multicast_interface.as_deref() {
+            if !parse_ip(iface).is_some_and(|ip| ip.is_ipv4()) {
+                errors.push(ChannelConfigError::InvalidAddress {
+                    field: "multicast interface",
+                    value: iface.to_string(),
+                });
+            }
+        }
     }
 
     if name_must_be_filesystem_safe(channel) && !is_filesystem_safe(channel.name.as_str()) {
@@ -354,6 +395,14 @@ fn channel_errors(channel: &ChannelConfig) -> Vec<ChannelConfigError> {
                     errors.push(ChannelConfigError::InvalidZdaTalkerId(error));
                 }
             }
+        }
+    }
+
+    if let Some(size) = channel.display.view.font_size {
+        if !limits::FONT_SIZE.contains(&size) {
+            errors.push(ChannelConfigError::Limit(LimitError::FontSize {
+                found: size.to_string(),
+            }));
         }
     }
 
@@ -469,6 +518,8 @@ pub enum ChannelConfigError {
     EmptyMatchPattern,
     #[error("a match rule's byte set is empty; it would never match")]
     EmptyByteSet,
+    #[error("the {field} \"{value}\" is not a valid address here")]
+    InvalidAddress { field: &'static str, value: String },
     #[error("invalid NMEA ZDA Mark talker ID: {0}")]
     InvalidZdaTalkerId(crate::core::ZdaTalkerIdError),
     /// A setting outside its limit (ADR-048, §71).
@@ -780,6 +831,109 @@ mod tests {
                 .unwrap()
                 .mark_gaps
         );
+    }
+
+    fn udp_with(edit: impl FnOnce(&mut schema::UdpConfig)) -> ChannelConfig {
+        let mut channel = templates::udp_template();
+        if let InterfaceConfig::Udp(udp) = &mut channel.interface {
+            edit(udp);
+        }
+        channel
+    }
+
+    fn errors_of(channel: ChannelConfig) -> Vec<ChannelConfigError> {
+        check_channel(channel, &DefaultConfig::default())
+            .err()
+            .unwrap_or_default()
+    }
+
+    /// LC-5: every marker line and Notify line copies the rule's name, so a
+    /// name without a limit unbounds the work of one read.
+    #[test]
+    fn a_rule_name_past_its_limit_is_refused() {
+        let mut channel = templates::udp_template();
+        channel.match_rules.push(MatchRule {
+            name: "n".repeat(limits::MAX_RULE_NAME_BYTES + 1),
+            condition: MatchCondition::BytePattern {
+                pattern: b"$".to_vec(),
+            },
+            actions: Vec::new(),
+            enabled: true,
+        });
+        let errors = errors_of(channel);
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, ChannelConfigError::Limit(LimitError::RuleName { .. }))),
+            "{errors:?}"
+        );
+    }
+
+    /// LC-10: at 0 every read is its own quiet episode.
+    #[test]
+    fn a_quiet_rule_needs_a_timeout_from_a_tenth_of_a_second_to_a_day() {
+        for (timeout_ms, ok) in [(0, false), (99, false), (100, true), (86_400_001, false)] {
+            let mut channel = templates::udp_template();
+            channel.match_rules.push(MatchRule {
+                name: "quiet".into(),
+                condition: MatchCondition::Idle { timeout_ms },
+                actions: Vec::new(),
+                enabled: true,
+            });
+            assert_eq!(errors_of(channel).is_empty(), ok, "{timeout_ms} ms");
+        }
+    }
+
+    /// LP-3: "nan" parses as an f32 and was saved into the profile.
+    #[test]
+    fn a_font_size_must_be_a_real_size() {
+        for (size, ok) in [
+            (f32::NAN, false),
+            (f32::INFINITY, false),
+            (5.0, false),
+            (13.0, true),
+        ] {
+            let mut channel = templates::udp_template();
+            channel.display.view.font_size = Some(size);
+            assert_eq!(errors_of(channel).is_empty(), ok, "{size}");
+        }
+    }
+
+    /// LC-10, LR-9: addresses are parsed by one parser, which takes IPv6 with
+    /// or without brackets; a multicast group must be one.
+    #[test]
+    fn addresses_are_checked_by_the_parser_the_transport_uses() {
+        for bind in ["0.0.0.0", "::", "[::]", "fe80::1"] {
+            assert!(
+                errors_of(udp_with(|u| u.bind_address = bind.into())).is_empty(),
+                "{bind}"
+            );
+        }
+        assert!(!errors_of(udp_with(|u| u.bind_address = "localhost".into())).is_empty());
+        let group = |g: &str| {
+            udp_with(|u| {
+                u.mode = UdpMode::Multicast;
+                u.multicast_group = Some(g.into());
+            })
+        };
+        assert!(errors_of(group("239.1.2.3")).is_empty());
+        assert!(
+            !errors_of(group("192.168.1.5")).is_empty(),
+            "not a multicast group"
+        );
+        assert!(!errors_of(udp_with(|u| u.multicast_interface = Some("::1".into()))).is_empty());
+    }
+
+    /// LC-14: names fold Unicode case, as NTFS and case-insensitive APFS do.
+    #[test]
+    fn names_differing_only_in_unicode_case_are_duplicates() {
+        let mut profile = Profile::new("names");
+        let mut a = templates::udp_template();
+        a.name = crate::core::ChannelName::new("Über");
+        let mut b = templates::udp_template();
+        b.name = crate::core::ChannelName::new("über");
+        profile.channels = vec![a, b];
+        assert!(profile.validate().iter().all(|(_, result)| result.is_err()));
     }
 
     #[test]

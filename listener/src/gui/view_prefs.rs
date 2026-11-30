@@ -116,12 +116,14 @@ impl ViewPrefs {
     /// Mode and ctrl-chars map directly; the font face and color scheme are parsed
     /// from their persisted preset tokens; an absent font size falls back to default.
     pub(crate) fn from_config(config: &crate::config::ChannelConfig) -> Self {
-        // Scroll buffer comes from retention, a channel-level field.
+        // Scroll buffer comes from retention, a channel-level field. The value
+        // passed the channel check, so it is shown as it is: clamping it to the
+        // presets' range rewrote a setting the user never touched on the next
+        // save (LG-7).
         let scroll_buffer_bytes = config
             .retention
             .byte_limit
-            .unwrap_or(DEFAULT_SCROLL_BUFFER_BYTES)
-            .clamp(MIN_SCROLL_BUFFER_BYTES, MAX_SCROLL_BUFFER_BYTES);
+            .unwrap_or(DEFAULT_SCROLL_BUFFER_BYTES);
         let view = &config.display.view;
         let font_size = view.font_size.unwrap_or(DEFAULT_FONT_SIZE);
         Self {
@@ -159,6 +161,20 @@ fn apply_to_view(prefs: &ViewPrefs, view: &mut DisplayViewConfig) {
 mod tests {
     use super::*;
     use crate::config::templates;
+
+    /// LG-7: a scroll buffer outside the presets' range is shown and saved
+    /// as it is, not clamped and silently rewritten on the next edit.
+    #[test]
+    fn a_checked_scroll_buffer_outside_the_presets_is_kept() {
+        for bytes in [1_000, 1024 * 1024] {
+            let mut config = templates::udp_template();
+            config.retention.byte_limit = Some(bytes);
+            let prefs = ViewPrefs::from_config(&config);
+            let mut saved = config.clone();
+            prefs.apply_to_config(&mut saved);
+            assert_eq!(saved.retention.byte_limit, Some(bytes));
+        }
+    }
 
     #[test]
     fn view_prefs_round_trip_through_a_channel_config() {

@@ -133,9 +133,9 @@ fn lines_at_open(config: &SerialConfig) -> (Option<bool>, Option<bool>) {
 }
 
 fn socket_addr(address: &str, port: u16) -> Result<SocketAddr, BuildError> {
-    format!("{address}:{port}")
-        .parse()
-        .map_err(|_| BuildError::InvalidSocketAddr {
+    crate::config::parse_ip(address)
+        .map(|ip| SocketAddr::new(ip, port))
+        .ok_or_else(|| BuildError::InvalidSocketAddr {
             address: address.to_string(),
             port,
         })
@@ -146,15 +146,15 @@ pub fn build_udp(channel_id: ChannelId, config: &UdpConfig) -> Result<UdpTranspo
     let addr = socket_addr(&config.bind_address, config.port)?;
     let mut transport = UdpTransport::new(channel_id, addr, config.mode);
     if let Some(group) = &config.multicast_group {
-        let ip = group
-            .parse()
-            .map_err(|_| BuildError::InvalidMulticastGroup(group.clone()))?;
+        let ip = crate::config::parse_ip(group)
+            .ok_or_else(|| BuildError::InvalidMulticastGroup(group.clone()))?;
         transport = transport.with_multicast_group(ip);
     }
     if let Some(iface) = &config.multicast_interface {
-        let ip = iface
-            .parse()
-            .map_err(|_| BuildError::InvalidMulticastInterface(iface.clone()))?;
+        let ip = match crate::config::parse_ip(iface) {
+            Some(std::net::IpAddr::V4(ip)) => ip,
+            _ => return Err(BuildError::InvalidMulticastInterface(iface.clone())),
+        };
         transport = transport.with_multicast_interface(ip);
     }
     transport = transport.with_recv_buffer(

@@ -592,8 +592,12 @@ pub(in crate::gui) fn show_view_controls(
         // the ▾ menu; the text is the source of truth while editing.
         let resp = ui.add(egui::TextEdit::singleline(&mut prefs.font_text).desired_width(40.0));
         if resp.changed() {
+            // "nan" and "inf" parse as f32 but are no size (LP-3).
             if let Ok(v) = prefs.font_text.trim().parse::<f32>() {
-                prefs.font_size = v.clamp(6.0, 72.0);
+                if v.is_finite() {
+                    let sizes = &crate::config::limits::FONT_SIZE;
+                    prefs.font_size = v.clamp(*sizes.start(), *sizes.end());
+                }
             }
         }
         ui.menu_button("\u{25BC}", |ui| {

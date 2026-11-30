@@ -1804,6 +1804,10 @@ pub fn spawn(repaint: impl Fn() + Send + 'static) -> anyhow::Result<BridgeHandle
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A valid address no local interface holds (TEST-NET-1, RFC 5737): the
+    /// channel passes its check, and binding it fails at start.
+    const UNBINDABLE: &str = "192.0.2.1";
     use crate::config::{templates, InterfaceConfig};
 
     // Shared with the other lib-test modules so concurrent callers in this one
@@ -2974,7 +2978,7 @@ mod tests {
         // A channel whose bind address is invalid → Start faults it.
         let mut bad = udp_config(free_udp_port());
         if let InterfaceConfig::Udp(udp) = &mut bad.interface {
-            udp.bind_address = "not-an-ip-address".to_string();
+            udp.bind_address = UNBINDABLE.to_string();
         }
         cmd_tx
             .send(UiCommand::AddChannel(Box::new(bad)))

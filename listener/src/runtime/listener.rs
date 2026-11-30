@@ -2117,6 +2117,10 @@ async fn drain_handle(handle: Option<MonitoredChannel>) -> Drained {
 mod tests {
     use super::*;
 
+    /// A valid address no local interface holds (TEST-NET-1, RFC 5737): the
+    /// channel passes its check, and binding it fails at start.
+    const UNBINDABLE: &str = "192.0.2.1";
+
     /// A test config that passes the channel check, as the runtime requires.
     fn checked(config: ChannelConfig) -> CheckedChannel {
         check_channel(config, &DefaultConfig::default()).expect("test config passes the check")
@@ -2874,7 +2878,7 @@ mod tests {
         let mut listener = Listener::with_default_capacities();
         let mut config = udp_channel();
         if let InterfaceConfig::Udp(udp) = &mut config.interface {
-            udp.bind_address = "not-an-ip-address".to_string();
+            udp.bind_address = UNBINDABLE.to_string();
         }
         let id = listener.add_channel(checked(config));
 
@@ -2956,7 +2960,7 @@ mod tests {
         let mut events = listener.take_events().unwrap();
         let mut config = udp_channel();
         if let InterfaceConfig::Udp(udp) = &mut config.interface {
-            udp.bind_address = "not-an-ip-address".to_string();
+            udp.bind_address = UNBINDABLE.to_string();
         }
         let id = listener.add_channel(checked(config));
 
@@ -2986,7 +2990,7 @@ mod tests {
         let _ = listener.take_events();
         let mut bad = udp_channel();
         if let InterfaceConfig::Udp(udp) = &mut bad.interface {
-            udp.bind_address = "not-an-ip-address".to_string();
+            udp.bind_address = UNBINDABLE.to_string();
         }
         let id = listener.add_channel(checked(bad));
         assert!(listener.start(id).await.is_err());
@@ -3439,7 +3443,7 @@ mod tests {
         let _events = listener.take_events();
         let mut config = udp_channel();
         if let InterfaceConfig::Udp(udp) = &mut config.interface {
-            udp.bind_address = "not-an-ip-address".to_string(); // start always fails
+            udp.bind_address = UNBINDABLE.to_string(); // start always fails
         }
         listener.reconnect_backoff = crate::retry::Backoff {
             first: Duration::from_secs(60),
@@ -3531,7 +3535,7 @@ mod tests {
         let _events = listener.take_events();
         let mut config = udp_channel();
         if let InterfaceConfig::Udp(udp) = &mut config.interface {
-            udp.bind_address = "not-an-ip-address".to_string(); // start always fails
+            udp.bind_address = UNBINDABLE.to_string(); // start always fails
         }
         config.reconnect = reconnect_on();
         let id = listener.add_channel(checked(config));
@@ -3646,7 +3650,7 @@ mod tests {
         let _ = listener.take_events();
         let mut config = udp_channel();
         if let InterfaceConfig::Udp(udp) = &mut config.interface {
-            udp.bind_address = "not-an-ip-address".to_string(); // start always fails
+            udp.bind_address = UNBINDABLE.to_string(); // start always fails
         }
         let id = listener.add_channel(checked(config));
         // Stop then Start, as `reconnect_tick` does.

@@ -39,7 +39,7 @@ pub struct Cli {
     profile: Option<PathBuf>,
 
     /// Quick start: receive UDP datagrams on this port (binds 0.0.0.0).
-    #[arg(long, value_name = "PORT")]
+    #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
     udp: Option<u16>,
 
     /// Quick start: open this serial port (e.g. COM3 or /dev/ttyUSB0).
@@ -751,6 +751,14 @@ mod tests {
         mpsc::UnboundedReceiver<String>,
     ) {
         mpsc::unbounded_channel()
+    }
+
+    /// LC-10: a quick-start port of 0 would bind a port the OS picks, which
+    /// nobody could send to.
+    #[test]
+    fn a_quick_start_port_of_zero_is_refused() {
+        assert!(Cli::try_parse_from(["listener", "--cli", "--udp", "0"]).is_err());
+        assert!(Cli::try_parse_from(["listener", "--cli", "--udp", "10110"]).is_ok());
     }
 
     fn base_cli() -> Cli {
