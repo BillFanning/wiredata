@@ -947,6 +947,7 @@ mod tests {
             stream_end_offset: total_bytes,
             ingest_queue: crate::runtime::QueueDepth::default(),
             raw_recording_queue: None,
+            incomplete_recording_evidence: false,
             raw_recording_status: None,
             display_recording_status: None,
         }
@@ -1130,6 +1131,7 @@ mod tests {
                 transport_health: crate::runtime::TransportHealth::default(),
                 ingest_queue: crate::runtime::QueueDepth::default(),
                 raw_recording_queue: None,
+                incomplete_recording_evidence: false,
                 raw_recording_status: None,
                 display_recording_status: None,
             }),

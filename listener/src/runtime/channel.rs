@@ -79,11 +79,15 @@ pub struct RecordingFaultTally(Arc<[AtomicU64; 2]>);
 
 impl RecordingFaultTally {
     pub(crate) fn note(&self, tap: RecordingTap) {
+        self.add(tap, 1);
+    }
+
+    pub(crate) fn add(&self, tap: RecordingTap, count: u64) {
         let slot = match tap {
             RecordingTap::Raw => 0,
             RecordingTap::Display => 1,
         };
-        self.0[slot].fetch_add(1, Ordering::Relaxed);
+        self.0[slot].fetch_add(count, Ordering::Relaxed);
     }
 
     /// Faults and gaps so far, Raw then Display.

@@ -178,6 +178,10 @@ fn retained_snapshot(id: ChannelId, channel: &ManagedChannel) -> ChannelSnapshot
         stream_end_offset: 0,
         ingest_queue: crate::runtime::QueueDepth::default(),
         raw_recording_queue: None,
+        incomplete_recording_evidence: channel
+            .last_run_summary
+            .as_ref()
+            .is_some_and(|summary| summary.incomplete_recording_evidence),
         raw_recording_status: None,
         display_recording_status: None,
     }
@@ -220,6 +224,10 @@ fn retained_stats(channel: &ManagedChannel) -> ChannelStats {
         transport_health: kept.transport_health,
         ingest_queue: crate::runtime::QueueDepth::default(),
         raw_recording_queue: None,
+        incomplete_recording_evidence: channel
+            .last_run_summary
+            .as_ref()
+            .is_some_and(|summary| summary.incomplete_recording_evidence),
         raw_recording_status: None,
         display_recording_status: None,
     }
@@ -882,6 +890,14 @@ impl Listener {
     /// The recording faults and gaps Channel `id` has had over all its runs,
     /// Raw then Display: what the CLI's summary reports. Counted where they
     /// happen, so none is lost with an event the queue dropped (LC-2).
+    /// Whether the completed run lost recorder continuity notices.
+    pub fn incomplete_recording_evidence(&self, id: ChannelId) -> bool {
+        self.channels
+            .get(&id)
+            .and_then(|channel| channel.last_run_summary.as_ref())
+            .is_some_and(|summary| summary.incomplete_recording_evidence)
+    }
+
     pub fn recording_faults(&self, id: ChannelId) -> [u64; 2] {
         self.channels
             .get(&id)

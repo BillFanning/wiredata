@@ -281,8 +281,14 @@ struct ViewRecorder {
 
 /// A detached recorder stop's outcome: the arguments
 /// [`ChannelPipeline::note_recording_stop`] needs to report it honestly —
-/// `(tap, how it ended, announce_clean)`.
-type RetiredRecording = (RecordingTap, Finalized, bool);
+/// `(tap, how it ended, announce_clean, generation, episodes_already_counted)`.
+type RetiredRecording = (RecordingTap, Finalized, bool, Arc<()>, u64);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BeginOrigin {
+    User,
+    Automatic,
+}
 
 /// One Channel's stream pipeline (§102). Driven synchronously via
 /// [`ChannelPipeline::ingest`]; [`run_channel`] is the async loop around it.
@@ -360,6 +366,7 @@ pub struct ChannelPipeline {
     /// Set when [`finish`](Self::finish) gave up at the stop grace: the end of
     /// a recording may be missing, though the task itself ended.
     finalization_abandoned: bool,
+    incomplete_recording_evidence: bool,
     /// Anchor for the `Idle` condition before any data has arrived (§50.2): idle is
     /// measured from the last data, or from this instant when none has arrived yet.
     created_at: Instant,
@@ -393,6 +400,9 @@ struct Tap<S> {
     /// `Faulted` instead (so the GUI shows ⚠, not ■). Cleared on a begin or a
     /// stop.
     begin_faulted: bool,
+    generation: Arc<()>,
+    episodes_seen: u64,
+    automatic_begins_suppressed: u64,
     /// "Record on start" (§53, §54): when set, `run_channel` begins once at
     /// startup, through the same path as the live Record toggle, so a start
     /// failure (e.g. Refuse over an existing file) records a diagnostic and
@@ -408,6 +418,9 @@ impl<S> Default for Tap<S> {
         Self {
             settings: None,
             begin_faulted: false,
+            generation: Arc::new(()),
+            episodes_seen: 0,
+            automatic_begins_suppressed: 0,
             auto_begin: false,
             disk: DiskWatch::default(),
         }
@@ -560,6 +573,7 @@ impl ChannelPipeline {
             match_limit_noted: false,
             retiring: JoinSet::new(),
             finalization_abandoned: false,
+            incomplete_recording_evidence: false,
             created_at: Instant::now(),
             stream_buf: VecDeque::new(),
             stream_cap: caps.stream_display,
@@ -856,6 +870,7 @@ impl ChannelPipeline {
     /// recorder opens files and meets faults in its own task, so on a quiet
     /// stream there is no later chunk to report them on.
     pub fn poll_recorders(&mut self) {
+        self.collect_recording_evidence();
         let raw = self
             .raw_recorder
             .as_ref()
@@ -877,9 +892,41 @@ impl ChannelPipeline {
     /// Turn one recorder report into a diagnostic — which also reaches the
     /// event log (§118) — and, where §137 names one, an event (§56.1).
     fn note_recorder_report(&mut self, tap: RecordingTap, report: RecorderReport) {
+        self.note_recorder_report_for(tap, report, true);
+    }
+
+    fn note_recorder_report_for(
+        &mut self,
+        tap: RecordingTap,
+        report: RecorderReport,
+        current: bool,
+    ) {
+        let count_refusal = matches!(&report, RecorderReport::CouldNotBegin { .. });
+        if matches!(&report, RecorderReport::MissingNotices { .. }) {
+            self.incomplete_recording_evidence = true;
+        }
         let what = format!("{} recording", tap.label());
         let channel = self.channel_name.clone();
         let (diagnostic, event) = match report {
+            RecorderReport::GapDetail { detail } => (
+                Some(Diagnostic::error(format!("{what} gap detail on channel {channel}: {detail}"))),
+                None,
+            ),
+            RecorderReport::GapEndedByRefusal { reason, start } => (
+                Some(Diagnostic::error(format!(
+                    "{what} gap on channel {channel} ended by Begin refusal: {} (first affected stream offset: {:?})",
+                    reason.describe(), start.map(|pos| pos.offset)
+                ))),
+                None,
+            ),
+            RecorderReport::MissingNotices { total } => (
+                Some(Diagnostic::error(format!("{what} on channel {channel}: incomplete recording evidence; {total} notices lost"))),
+                None,
+            ),
+            RecorderReport::AccountingFailed => (
+                Some(Diagnostic::error(format!("{what} on channel {channel}: recording accounting failed; admission stopped"))),
+                None,
+            ),
             RecorderReport::SegmentOpened { path, kind } => {
                 let file = path.map_or_else(|| "its file".to_owned(), |p| p.display().to_string());
                 match kind {
@@ -973,7 +1020,7 @@ impl ChannelPipeline {
                 )
             }
             RecorderReport::CouldNotBegin { detail } => {
-                let target = match tap {
+                let target = if !current { None } else { match tap {
                     RecordingTap::Raw => self
                         .raw
                         .settings
@@ -984,7 +1031,7 @@ impl ChannelPipeline {
                         .settings
                         .as_ref()
                         .map(|s| (s.destination.display().to_string(), s.overwrite)),
-                };
+                }};
                 let to = target
                     .map(|(dest, overwrite)| format!(" to {dest} (on-exists: {overwrite:?})"))
                     .unwrap_or_default();
@@ -996,11 +1043,17 @@ impl ChannelPipeline {
                 )
             }
         };
-        if let Some(diagnostic) = diagnostic {
+        if let Some(mut diagnostic) = diagnostic {
+            if !current {
+                diagnostic.message.push_str(" (previous recording session)");
+            }
             self.diagnostics.record(diagnostic);
         }
-        if let Some(RuntimeEvent::RecordingFaulted(_, tap)) = &event {
-            self.recording_faults.note(*tap);
+        if count_refusal {
+            self.recording_faults.note(tap);
+        }
+        if !current {
+            return;
         }
         if let (Some(event), Some(events)) = (event, &self.events) {
             let _ = events.try_send(event);
@@ -1270,10 +1323,10 @@ impl ChannelPipeline {
                 match req.control {
                     RecordControl::Begin => {
                         if raw {
-                            self.begin_recording().await;
+                            self.begin_recording(BeginOrigin::Automatic).await;
                         }
                         if display {
-                            self.begin_display_recording().await;
+                            self.begin_display_recording(BeginOrigin::Automatic).await;
                         }
                     }
                     RecordControl::Stop => {
@@ -1318,15 +1371,17 @@ impl ChannelPipeline {
                     .is_some_and(|r| r.state() != RecordingState::Faulted);
                 match control {
                     RecordControl::Begin if !on => {
-                        self.begin_recording().await;
+                        self.begin_recording(BeginOrigin::Automatic).await;
                         from = at;
                     }
-                    RecordControl::Stop if on => {
-                        self.record_raw_span(&read, &joined, base, from, at);
+                    RecordControl::Stop => {
+                        if on {
+                            self.record_raw_span(&read, &joined, base, from, at);
+                        }
                         self.stop_recording().await;
                         from = at;
                     }
-                    RecordControl::Begin | RecordControl::Stop => {}
+                    RecordControl::Begin => {}
                 }
             }
             self.record_raw_span(&read, &joined, base, from, joined.len());
@@ -1344,15 +1399,17 @@ impl ChannelPipeline {
                     .is_some_and(|r| r.recording.state() != RecordingState::Faulted);
                 match control {
                     RecordControl::Begin if !on => {
-                        self.begin_display_recording().await;
+                        self.begin_display_recording(BeginOrigin::Automatic).await;
                         from = at;
                     }
-                    RecordControl::Stop if on => {
-                        self.record_display_span(&read, &joined, base, from, at);
+                    RecordControl::Stop => {
+                        if on {
+                            self.record_display_span(&read, &joined, base, from, at);
+                        }
                         self.stop_display_recording().await;
                         from = at;
                     }
-                    RecordControl::Begin | RecordControl::Stop => {}
+                    RecordControl::Begin => {}
                 }
             }
             self.record_display_span(&read, &joined, base, from, joined.len());
@@ -1467,7 +1524,7 @@ impl ChannelPipeline {
             }
         }
         if enabled {
-            self.begin_recording().await;
+            self.begin_recording(BeginOrigin::User).await;
         } else {
             self.stop_recording().await;
         }
@@ -1479,31 +1536,70 @@ impl ChannelPipeline {
     /// first file in its own task (§56.1): bytes queue meanwhile, and an open that
     /// cannot work (e.g. an existing file under a Refuse policy) arrives as a
     /// report, without faulting the Channel (§55).
-    async fn begin_recording(&mut self) {
-        // Already on — writing, opening or in a gap — so `Begin` is idempotent.
-        // Checked before landing retirements: a no-op Begin (a `Record Begin`
-        // rule can fire on every match) must not wait on a stuck stop.
-        if self
-            .raw_recorder
-            .as_ref()
-            .is_some_and(|r| r.state() != RecordingState::Faulted)
-        {
+    fn begin_allowed(&mut self, tap: RecordingTap, origin: BeginOrigin) -> bool {
+        let state = match tap {
+            RecordingTap::Raw => self.raw_recording_state(),
+            RecordingTap::Display => self.display_recording_state(),
+        };
+        match state {
+            Some(RecordingState::Faulted) if origin == BeginOrigin::Automatic => {
+                let suppressed = match tap {
+                    RecordingTap::Raw => &mut self.raw.automatic_begins_suppressed,
+                    RecordingTap::Display => &mut self.display.automatic_begins_suppressed,
+                };
+                *suppressed = suppressed.saturating_add(1);
+                false
+            }
+            Some(RecordingState::Enabled | RecordingState::Gap(_)) => false,
+            Some(RecordingState::Faulted | RecordingState::Disabled) | None => true,
+        }
+    }
+
+    fn evidence_incomplete(&self) -> bool {
+        self.incomplete_recording_evidence
+            || self
+                .raw_recorder
+                .as_ref()
+                .is_some_and(|r| r.missing_notices() > 0)
+            || self
+                .display_recorder
+                .as_ref()
+                .is_some_and(|r| r.recording.missing_notices() > 0)
+    }
+
+    fn collect_recording_evidence(&mut self) {
+        self.incomplete_recording_evidence = self.evidence_incomplete();
+        if let Some(recorder) = &self.raw_recorder {
+            let episodes = recorder.gap_episodes();
+            self.recording_faults.add(
+                RecordingTap::Raw,
+                episodes.saturating_sub(self.raw.episodes_seen),
+            );
+            self.raw.episodes_seen = episodes;
+        }
+        if let Some(recorder) = &self.display_recorder {
+            let episodes = recorder.recording.gap_episodes();
+            self.recording_faults.add(
+                RecordingTap::Display,
+                episodes.saturating_sub(self.display.episodes_seen),
+            );
+            self.display.episodes_seen = episodes;
+        }
+    }
+
+    async fn begin_recording(&mut self, origin: BeginOrigin) {
+        if !self.begin_allowed(RecordingTap::Raw, origin) {
             return;
         }
+        // The policy check above precedes the bounded retirement wait, so
+        // repeated automatic Begin never waits on a stuck predecessor.
         self.land_retiring_before_begin().await;
-        match self.raw_recorder.as_ref().map(|r| r.state()) {
-            Some(state) if state != RecordingState::Faulted => return,
-            // A recording that could not begin still occupies the slot, and
-            // Begin is the user's retry (the button reads "Record" — it must
-            // work without a channel restart). Drop it, then recreate.
-            Some(_) => {
-                if let Some(recorder) = self.take_raw_recorder() {
-                    let finalized = recorder.finalize().await;
-                    self.note_recording_stop(RecordingTap::Raw, finalized, false);
-                }
-            }
-            None => {}
+        if let Some(recorder) = self.take_raw_recorder() {
+            let finalized = recorder.finalize().await;
+            self.note_recording_stop(RecordingTap::Raw, finalized, false);
         }
+        self.raw.generation = Arc::new(());
+        self.raw.episodes_seen = 0;
         let Some(settings) = self.raw.settings.clone() else {
             // No destination set — a Begin can't record. Surface it instead of a
             // silent no-op (the live toggle would otherwise appear to do nothing).
@@ -1535,9 +1631,11 @@ impl ChannelPipeline {
     async fn stop_recording(&mut self) {
         self.raw.begin_faulted = false;
         if let Some(recorder) = self.take_raw_recorder() {
+            let generation = Arc::clone(&self.raw.generation);
+            let seen = self.raw.episodes_seen;
             self.retiring.spawn(async move {
                 let finalized = recorder.finalize().await;
-                (RecordingTap::Raw, finalized, true)
+                (RecordingTap::Raw, finalized, true, generation, seen)
             });
         }
     }
@@ -1548,8 +1646,22 @@ impl ChannelPipeline {
         retired: Result<RetiredRecording, tokio::task::JoinError>,
     ) {
         match retired {
-            Ok((tap, finalized, announce_clean)) => {
-                self.note_recording_stop(tap, finalized, announce_clean);
+            Ok((tap, finalized, announce_clean, generation, seen)) => {
+                let current = match tap {
+                    RecordingTap::Raw => Arc::ptr_eq(&generation, &self.raw.generation),
+                    RecordingTap::Display => Arc::ptr_eq(&generation, &self.display.generation),
+                };
+                self.recording_faults
+                    .add(tap, finalized.gap_episodes.saturating_sub(seen));
+                if current {
+                    match tap {
+                        RecordingTap::Raw => self.raw.episodes_seen = finalized.gap_episodes,
+                        RecordingTap::Display => {
+                            self.display.episodes_seen = finalized.gap_episodes
+                        }
+                    }
+                }
+                self.note_recording_stop_for(tap, finalized, announce_clean, current);
             }
             // A panicked finalize task cannot report which tap it served;
             // don't let it pass as a clean stop silently (§56.1).
@@ -1604,10 +1716,32 @@ impl ChannelPipeline {
         finalized: Finalized,
         announce_clean: bool,
     ) {
+        let seen = match tap {
+            RecordingTap::Raw => &mut self.raw.episodes_seen,
+            RecordingTap::Display => &mut self.display.episodes_seen,
+        };
+        self.recording_faults
+            .add(tap, finalized.gap_episodes.saturating_sub(*seen));
+        *seen = finalized.gap_episodes;
+        self.note_recording_stop_for(tap, finalized, announce_clean, true);
+    }
+
+    fn note_recording_stop_for(
+        &mut self,
+        tap: RecordingTap,
+        finalized: Finalized,
+        announce_clean: bool,
+        current: bool,
+    ) {
+        self.incomplete_recording_evidence |= finalized.missing_notices > 0;
         for report in finalized.reports {
-            self.note_recorder_report(tap, report);
+            self.note_recorder_report_for(tap, report, current);
         }
-        let what = format!("{} recording", tap.label());
+        let what = format!(
+            "{} recording{}",
+            tap.label(),
+            if current { "" } else { " (previous session)" }
+        );
         match finalized.fault {
             None => {
                 if announce_clean {
@@ -1620,7 +1754,11 @@ impl ChannelPipeline {
                     "{what} faulted while stopping on channel {}: {why}",
                     self.channel_name
                 )));
-                self.raise_recording_fault(tap);
+                if current {
+                    self.raise_recording_fault(tap);
+                } else {
+                    self.recording_faults.note(tap);
+                }
             }
         }
     }
@@ -1645,7 +1783,7 @@ impl ChannelPipeline {
             }
         }
         if enabled {
-            self.begin_display_recording().await;
+            self.begin_display_recording(BeginOrigin::User).await;
         } else {
             self.stop_display_recording().await;
         }
@@ -1654,30 +1792,18 @@ impl ChannelPipeline {
     /// Lazily create the Display recording on a begin (§54, §55): a no-op if one
     /// is already on; no destination reports a fault rather than a silent
     /// no-op; the first file opens in the recorder's task, as for Raw.
-    async fn begin_display_recording(&mut self) {
-        // Already on — begin is idempotent, and must not wait on a stuck stop
-        // (see `begin_recording`).
-        if self
-            .display_recorder
-            .as_ref()
-            .is_some_and(|r| r.recording.state() != RecordingState::Faulted)
-        {
+    async fn begin_display_recording(&mut self, origin: BeginOrigin) {
+        if !self.begin_allowed(RecordingTap::Display, origin) {
             return;
         }
         self.land_retiring_before_begin().await;
-        match self.display_recorder.as_ref().map(|r| r.recording.state()) {
-            Some(state) if state != RecordingState::Faulted => return,
-            // Could not begin: Begin is the retry — drop it first (the Raw
-            // sibling's rule).
-            Some(_) => {
-                if let Some(rec) = self.take_display_recorder() {
-                    let end = self.stream_pos_now();
-                    let finalized = finalize_view_recorder(self.channel_id, rec, end).await;
-                    self.note_recording_stop(RecordingTap::Display, finalized, false);
-                }
-            }
-            None => {}
+        if let Some(rec) = self.take_display_recorder() {
+            let end = self.stream_pos_now();
+            let finalized = finalize_view_recorder(self.channel_id, rec, end).await;
+            self.note_recording_stop(RecordingTap::Display, finalized, false);
         }
+        self.display.generation = Arc::new(());
+        self.display.episodes_seen = 0;
         let Some(settings) = self.display.settings.clone() else {
             self.display.begin_faulted = true;
             self.diagnostics.record(Diagnostic::error(
@@ -1705,9 +1831,11 @@ impl ChannelPipeline {
         if let Some(rec) = self.take_display_recorder() {
             let channel_id = self.channel_id;
             let end = self.stream_pos_now();
+            let generation = Arc::clone(&self.display.generation);
+            let seen = self.display.episodes_seen;
             self.retiring.spawn(async move {
                 let finalized = finalize_view_recorder(channel_id, rec, end).await;
-                (RecordingTap::Display, finalized, true)
+                (RecordingTap::Display, finalized, true, generation, seen)
             });
         }
     }
@@ -2108,6 +2236,7 @@ impl ChannelPipeline {
             transport_health: self.transport_health_at(now),
             ingest_queue: self.ingest_queue(),
             raw_recording_queue: self.raw_recording_queue(),
+            incomplete_recording_evidence: self.evidence_incomplete(),
         }
     }
 
@@ -2122,6 +2251,7 @@ impl ChannelPipeline {
 
     /// Take the active Raw recorder while preserving its queue high-water mark.
     fn take_raw_recorder(&mut self) -> Option<Recording<Arc<ReceivedData>>> {
+        self.collect_recording_evidence();
         if let Some(recorder) = self.raw_recorder.as_ref() {
             let (_, peak, capacity) = recorder.queue_depth();
             let retained = self.raw_recording_queue_history.get_or_insert_default();
@@ -2135,6 +2265,7 @@ impl ChannelPipeline {
 
     /// Take the Display recorder, forgetting its disk watch.
     fn take_display_recorder(&mut self) -> Option<ViewRecorder> {
+        self.collect_recording_evidence();
         self.display.disk = DiskWatch::default();
         self.display_recorder.take()
     }
@@ -2190,6 +2321,7 @@ impl ChannelPipeline {
     /// included — they are fetched incrementally via [`stream_delta`](Self::stream_delta)
     /// so this stays cheap at high throughput.
     pub fn snapshot(&mut self) -> ChannelSnapshot {
+        self.collect_recording_evidence();
         let now = Instant::now();
         let diagnostics = self.diagnostics_snapshot();
         ChannelSnapshot {
@@ -2222,6 +2354,7 @@ impl ChannelPipeline {
             stream_end_offset: self.stream_end_offset(),
             ingest_queue: self.ingest_queue(),
             raw_recording_queue: self.raw_recording_queue(),
+            incomplete_recording_evidence: self.evidence_incomplete(),
         }
     }
 
@@ -2456,10 +2589,12 @@ pub async fn run_channel(
     // Record toggle, so a failure (e.g. Refuse over an existing file) records a
     // diagnostic and emits RecordingFaulted instead of failing silently.
     if pipeline.should_auto_begin_recording() {
-        pipeline.begin_recording().await;
+        pipeline.begin_recording(BeginOrigin::Automatic).await;
     }
     if pipeline.display.auto_begin {
-        pipeline.begin_display_recording().await;
+        pipeline
+            .begin_display_recording(BeginOrigin::Automatic)
+            .await;
     }
     loop {
         // Detached recorder stops (§56.1): report any outcome that landed
@@ -2605,6 +2740,233 @@ mod tests {
     use crate::config::MatchCondition;
     use crate::core::ChunkTime;
     use crate::record::{start_raw_recording, RawFileRecorder};
+    use std::time::SystemTime;
+
+    #[test]
+    fn a30_new_recorder_reports_reach_diagnostics_and_the_event_log() {
+        let cid = ChannelId::new();
+        let mut p = pipeline(cid, PipelineCapacities::default()).with_channel_name("GPS");
+        let log = crate::diagnostics::test_support::capture(|| {
+            for report in [
+                RecorderReport::GapDetail {
+                    detail: "overflow close failed".to_owned(),
+                },
+                RecorderReport::GapEndedByRefusal {
+                    reason: crate::core::GapReason::OpenFailed,
+                    start: None,
+                },
+                RecorderReport::MissingNotices { total: 17 },
+                RecorderReport::AccountingFailed,
+            ] {
+                p.note_recorder_report(RecordingTap::Raw, report);
+            }
+        });
+        for phrase in [
+            "overflow close failed",
+            "ended by Begin refusal",
+            "incomplete recording evidence",
+            "accounting failed",
+        ] {
+            assert!(log.contains(phrase), "{log}");
+            assert!(p.diagnostics().errors().any(|d| d.message.contains(phrase)));
+        }
+        assert!(p.snapshot().incomplete_recording_evidence);
+        assert!(p.stats().incomplete_recording_evidence);
+        let snapshot = p.snapshot();
+        let summary = crate::runtime::run_summary::ListenerRunSummary::completed(
+            crate::runtime::run_summary::RunId::mint(),
+            cid,
+            "GPS".to_owned(),
+            "udp".to_owned(),
+            SystemTime::now(),
+            SystemTime::now(),
+            Duration::ZERO,
+            crate::runtime::run_summary::RunEndReason::StopRequested,
+            Some(&snapshot),
+            true,
+        );
+        assert!(summary.incomplete_recording_evidence);
+        assert!(summary
+            .to_report_text()
+            .contains("incomplete_recording_evidence=true"));
+    }
+
+    #[tokio::test]
+    async fn a22_a23_automatic_missing_destination_is_suppressed_until_stop_or_user_retry() {
+        for idle in [false, true] {
+            let cid = ChannelId::new();
+            let mut rules = [byte_rule(
+                "begin",
+                b"B",
+                vec![MatchAction::Record {
+                    target: RecordTarget::Both,
+                    control: RecordControl::Begin,
+                }],
+            )];
+            if idle {
+                rules[0].condition = MatchCondition::Idle { timeout_ms: 0 };
+            }
+            let mut p = pipeline(cid, PipelineCapacities::default()).with_match_rules(&rules);
+            for _ in 0..3 {
+                p.ingest(bytes_chunk(cid, b"B"));
+                if idle {
+                    p.evaluate_idle_rules(Instant::now() + Duration::from_secs(1));
+                }
+                p.apply_pending_records().await;
+            }
+            assert_eq!(p.diagnostics().errors().count(), 2);
+            assert_eq!(p.raw.automatic_begins_suppressed, 2);
+            assert_eq!(p.display.automatic_begins_suppressed, 2);
+            p.set_recording(true, None).await;
+            p.set_display_recording(true, None).await;
+            assert_eq!(p.diagnostics().errors().count(), 4);
+            p.stop_recording().await;
+            p.stop_display_recording().await;
+            p.ingest(bytes_chunk(cid, b"B"));
+            if idle {
+                p.evaluate_idle_rules(Instant::now() + Duration::from_secs(1));
+            }
+            p.apply_pending_records().await;
+            assert_eq!(p.diagnostics().errors().count(), 6);
+        }
+    }
+
+    #[tokio::test]
+    async fn a22_file_refusal_suppresses_raw_and_display_byte_and_idle_begins() {
+        for idle in [false, true] {
+            let cid = ChannelId::new();
+            let raw_path = temp_path("automatic-refusal-raw");
+            let display_path = temp_path("automatic-refusal-display");
+            tokio::fs::write(&raw_path, b"keep raw").await.unwrap();
+            tokio::fs::write(&display_path, b"keep display")
+                .await
+                .unwrap();
+            let mut rules = [byte_rule(
+                "begin",
+                b"B",
+                vec![MatchAction::Record {
+                    target: RecordTarget::Both,
+                    control: RecordControl::Begin,
+                }],
+            )];
+            if idle {
+                rules[0].condition = MatchCondition::Idle { timeout_ms: 0 };
+            }
+            let mut raw = raw_settings(&raw_path);
+            raw.overwrite = OverwritePolicy::Refuse;
+            let mut p = pipeline(cid, PipelineCapacities::default())
+                .with_match_rules(&rules)
+                .with_recording_settings(raw)
+                .with_display_recording_settings(DisplayRecordingSettings {
+                    destination: display_path.clone(),
+                    channel_name: "guarded".to_owned(),
+                    overwrite: OverwritePolicy::Refuse,
+                    file_rotation: FileRotationPolicy::None,
+                    queue_budget: DEFAULT_QUEUE_BUDGET,
+                    size_cap: DEFAULT_SIZE_CAP,
+                    extra: DisplayExtra {
+                        renderer: DisplayView::default(),
+                        mark_gaps: false,
+                    },
+                });
+            for attempt in 0..3 {
+                p.ingest(bytes_chunk(cid, b"B"));
+                if idle {
+                    p.evaluate_idle_rules(Instant::now() + Duration::from_secs(1));
+                }
+                p.apply_pending_records().await;
+                if attempt == 0 {
+                    settle(&mut p, "both refused begins", |p| {
+                        p.raw_recording_state() == Some(RecordingState::Faulted)
+                            && p.display_recording_state() == Some(RecordingState::Faulted)
+                    })
+                    .await;
+                }
+            }
+            assert_eq!(p.raw.automatic_begins_suppressed, 2);
+            assert_eq!(p.display.automatic_begins_suppressed, 2);
+            assert_eq!(
+                p.diagnostics()
+                    .errors()
+                    .filter(|d| d.message.contains("could not begin"))
+                    .count(),
+                2
+            );
+            p.set_recording(true, None).await;
+            p.set_display_recording(true, None).await;
+            settle(&mut p, "both explicit retries refused", |p| {
+                p.raw_recording_state() == Some(RecordingState::Faulted)
+                    && p.display_recording_state() == Some(RecordingState::Faulted)
+            })
+            .await;
+            assert_eq!(
+                p.diagnostics()
+                    .errors()
+                    .filter(|d| d.message.contains("could not begin"))
+                    .count(),
+                4
+            );
+            p.finish().await;
+            assert_eq!(tokio::fs::read(&raw_path).await.unwrap(), b"keep raw");
+            assert_eq!(
+                tokio::fs::read(&display_path).await.unwrap(),
+                b"keep display"
+            );
+            tokio::fs::remove_file(raw_path).await.unwrap();
+            tokio::fs::remove_file(display_path).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a21_old_retirement_does_not_publish_events_for_the_new_generation() {
+        let cid = ChannelId::new();
+        let path = temp_path("retired-generation");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut p = pipeline(cid, PipelineCapacities::default()).with_event_sender(tx);
+        let old = Arc::clone(&p.raw.generation);
+        let (release, completed) = tokio::sync::oneshot::channel();
+        p.retiring.spawn(async move {
+            completed.await.unwrap();
+            (
+                RecordingTap::Raw,
+                Finalized {
+                    fault: Some("old close failed".to_owned()),
+                    reports: vec![RecorderReport::CouldNotBegin {
+                        detail: "old refusal".to_owned(),
+                    }],
+                    missing_notices: 3,
+                    gap_episodes: 4,
+                    ..Finalized::default()
+                },
+                true,
+                old,
+                0,
+            )
+        });
+        p.set_recording(true, Some(raw_settings(&path))).await;
+        settle(&mut p, "new recording", |p| {
+            p.raw_recorder
+                .as_ref()
+                .is_some_and(|r| r.current_file().is_some())
+        })
+        .await;
+        while rx.try_recv().is_ok() {}
+        release.send(()).unwrap();
+        p.drain_retiring().await;
+        assert_eq!(p.raw_recording_state(), Some(RecordingState::Enabled));
+        assert!(
+            rx.try_recv().is_err(),
+            "old recorder events must not mutate the live tap"
+        );
+        assert!(p.snapshot().incomplete_recording_evidence);
+        assert!(p
+            .diagnostics()
+            .errors()
+            .any(|d| d.message.contains("old close failed")));
+        assert_eq!(p.recording_faults.counts()[0], 6);
+        p.finish().await;
+        let _ = tokio::fs::remove_file(path).await;
+    }
 
     fn pipeline(cid: ChannelId, caps: PipelineCapacities) -> ChannelPipeline {
         ChannelPipeline::new(cid, caps)

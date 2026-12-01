@@ -1,31 +1,19 @@
-//! Recording continuity (listener ADR-043, spec §56.1, §59).
+//! Recording continuity (listener ADR-093).
 //!
-//! One controller task runs each recording tap, Raw or Display. It owns the file
-//! lifecycle — opening, rotating and finalizing segments — so the pipeline only
-//! enqueues and never waits on a file (§100).
+//! A single gate owns admission, payload accounts, gap episodes and effect
+//! completion. The worker alone owns the file writer and awaits one operation
+//! at a time. No I/O runs under the gate. Queue reservations remain charged
+//! until their payload allocations are released, including during writes.
 //!
-//! A fault does not end the recording. The controller ends the current segment,
-//! opens a **gap**, waits, and continues in a new segment:
+//! Reopening admits recovery candidates; only a successful flush or finalize
+//! confirms continuity. A later overflow remains provisional until the candidate
+//! is confirmed, so retries cannot manufacture extra gap episodes.
 //!
-//! ```text
-//! Off → Opening → Recording → Gap → Opening → …
-//! any state → Stopping → Off
-//! ```
-//!
-//! During a gap, bytes are deliberately omitted, never buffered: the producer
-//! stops enqueueing and drops, and anything already queued is discarded. One gap
-//! stays open until a segment actually starts. Its record — the first byte not
-//! recorded, the first byte recorded again, both times, and the reason — reaches
-//! the pipeline as a [`RecorderReport`], which turns it into a diagnostic and an
-//! event-log line.
-//!
-//! Where segments come from is a [`SegmentSource`]: the file implementation
-//! (`segments`) allocates numbered files under the destination lock and refuses
-//! to recreate a vanished folder; tests supply scripted ones.
+//! Segment selection remains in [`SegmentSource`]. File buffering, sidecars,
+//! and destination acquisition keep their existing implementations.
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -34,9 +22,18 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::{GapMark, RecorderWriter};
+#[cfg(any(test, feature = "recorder-model"))]
+#[doc(hidden)]
+pub mod model;
+mod state;
 use crate::core::{GapReason, RecordError, RecordingState};
 use crate::display::RenderedOutput;
 use crate::transport::ReceivedData;
+#[cfg(feature = "loom")]
+use loom::sync::{Mutex as GateMutex, MutexGuard as GateGuard};
+pub use state::Accounts;
+#[cfg(not(feature = "loom"))]
+use std::sync::{Mutex as GateMutex, MutexGuard as GateGuard};
 
 /// Where an item sits in the Channel's received stream: the stream offset of
 /// its first byte (§25) and its arrival wall-clock time. Gap records carry one
@@ -49,19 +46,31 @@ pub struct StreamPos {
 
 /// What the controller needs to know about a queued item.
 pub trait RecordItem: Send + Sync + 'static {
-    /// Bytes this item adds to its file — for the size cap and queue budget.
+    /// Payload bytes this item adds to its file, used for payload accounting.
     fn byte_len(&self) -> usize;
+
+    /// Backing allocation retained by this item, excluding the fixed item
+    /// overhead. Custom item types with spare capacity should override this.
+    fn retained_bytes(&self) -> usize {
+        self.byte_len()
+    }
 }
 
 impl RecordItem for Arc<ReceivedData> {
     fn byte_len(&self) -> usize {
         self.payload.len()
     }
+    fn retained_bytes(&self) -> usize {
+        self.payload.capacity()
+    }
 }
 
 impl RecordItem for RenderedOutput {
     fn byte_len(&self) -> usize {
         self.text.len()
+    }
+    fn retained_bytes(&self) -> usize {
+        self.text.capacity()
     }
 }
 
@@ -131,6 +140,17 @@ pub trait SegmentSource<I: RecordItem>: Send + 'static {
 /// an event-log line (§56.1).
 #[derive(Clone, Debug, PartialEq)]
 pub enum RecorderReport {
+    /// More evidence for the current gap; does not count another episode.
+    GapDetail { detail: String },
+    /// A first-open refusal ended an existing episode.
+    GapEndedByRefusal {
+        reason: GapReason,
+        start: Option<StreamPos>,
+    },
+    /// Continuity evidence was lost from the bounded report queue.
+    MissingNotices { total: u64 },
+    /// An accounting boundary could not be represented.
+    AccountingFailed,
     /// A segment opened; `kind` says why.
     SegmentOpened {
         path: Option<PathBuf>,
@@ -139,7 +159,7 @@ pub enum RecorderReport {
     /// A gap began: bytes are being omitted.
     GapOpened { reason: GapReason, detail: String },
     /// A gap ended: recording resumed with the byte at `end`. `start` is the
-    /// first byte not recorded, when any was offered during the gap.
+    /// earliest affected offered position; uncertain bytes may exist on disk.
     GapClosed {
         reason: GapReason,
         start: Option<StreamPos>,
@@ -197,6 +217,12 @@ impl Default for Timings {
 /// How a recording ended.
 #[derive(Debug, Default)]
 pub struct Finalized {
+    /// Final payload classifications.
+    pub accounts: Accounts,
+    /// Episodes created, independently of report delivery.
+    pub gap_episodes: u64,
+    /// Lost reports; a nonzero count makes the continuity evidence incomplete.
+    pub missing_notices: u64,
     /// Set when the stop was not clean — accepted data truncated, or the
     /// finalize failed — so it never reads as clean (§56.1).
     pub fault: Option<String>,
@@ -210,27 +236,17 @@ const MAX_PENDING_REPORTS: usize = 256;
 
 struct Queued<I> {
     item: I,
-    pos: StreamPos,
-    cost: usize,
+    ticket: state::Ticket,
 }
 
 enum Command {
-    /// The producer hit the byte budget; end the segment once the queue drains.
     Overflowed,
 }
 
-/// State shared by the producer handle and the controller task.
 struct Shared {
-    /// The fields that must change together; see [`Gate`].
-    gate: Mutex<Gate>,
-    queued_bytes: AtomicUsize,
-    unstable: AtomicBool,
-    reports: Mutex<VecDeque<RecorderReport>>,
-    /// The file being written and its length, for status (§56.2).
+    gate: GateMutex<state::State>,
     file: Mutex<Option<PathBuf>>,
     file_len: AtomicU64,
-    /// Test seam: called where the producer and the controller can interleave,
-    /// so a test can pause one side there.
     #[cfg(test)]
     hook: Mutex<Option<TestHook>>,
 }
@@ -238,33 +254,12 @@ struct Shared {
 #[cfg(test)]
 type TestHook = Arc<dyn Fn(Checkpoint) + Send + Sync>;
 
-/// The four fields the producer and the controller both move through the
-/// overflow, open and gap transitions, under one lock so every transition is
-/// one step to a reader (listener ADR-043). Held only for plain field updates,
-/// the non-blocking enqueue and the report push, never across an await or I/O.
-struct Gate {
-    state: RecordingState,
-    /// Whether the producer may enqueue. False during a gap.
-    accepting: bool,
-    /// The producer hit the budget; the gap starts once the queue drains.
-    overflowed: bool,
-    /// The first byte not recorded in the current gap.
-    gap_start: Option<StreamPos>,
-}
-
-/// Where the overflow transition can be paused in a test. Each point is inside
-/// the critical section that makes the transition atomic.
-#[cfg(test)]
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Checkpoint {
-    /// `try_record`, after clearing `accepting`.
     AfterAccepting,
-    /// `try_record`, after setting `overflowed`.
     AfterOverflowed,
-    /// `try_record`, after setting the Gap state.
     AfterGapState,
-    /// `Controller::open`, after reading `overflowed` and before acting on it.
     OpenAfterOverflowCheck,
 }
 
@@ -274,43 +269,32 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn gate_lock<T>(mutex: &GateMutex<T>) -> GateGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl Shared {
-    fn new() -> Self {
+    fn new(timings: Timings) -> Self {
         Self {
-            gate: Mutex::new(Gate {
-                // Items queue while the first segment opens (§56.1).
-                state: RecordingState::Enabled,
-                accepting: true,
-                overflowed: false,
-                gap_start: None,
-            }),
-            queued_bytes: AtomicUsize::new(0),
-            unstable: AtomicBool::new(false),
-            reports: Mutex::new(VecDeque::new()),
+            gate: GateMutex::new(state::State::new(timings)),
             file: Mutex::new(None),
             file_len: AtomicU64::new(0),
             #[cfg(test)]
             hook: Mutex::new(None),
         }
     }
-
     fn state(&self) -> RecordingState {
-        lock(&self.gate).state
+        gate_lock(&self.gate).state()
     }
-
     #[cfg(test)]
     fn accepting(&self) -> bool {
-        lock(&self.gate).accepting
+        gate_lock(&self.gate).accepting()
     }
-
     fn overflowed(&self) -> bool {
-        lock(&self.gate).overflowed
+        gate_lock(&self.gate).overflowed()
     }
-
-    fn take_gap_start(&self) -> Option<StreamPos> {
-        lock(&self.gate).gap_start.take()
-    }
-
     #[cfg(test)]
     fn checkpoint(&self, point: Checkpoint) {
         let hook = lock(&self.hook).clone();
@@ -318,36 +302,13 @@ impl Shared {
             hook(point);
         }
     }
-
-    fn set_state(&self, state: RecordingState) {
-        lock(&self.gate).state = state;
-    }
-
-    /// Note the first byte not recorded in this gap; later ones change nothing.
-    fn note_gap_start(&self, pos: StreamPos) {
-        lock(&self.gate).gap_start.get_or_insert(pos);
-    }
-
-    /// Move the gap's start back to `pos` when that is earlier than the
-    /// start noted so far.
-    fn widen_gap_start(&self, pos: StreamPos) {
-        let mut gate = lock(&self.gate);
-        if gate.gap_start.is_none_or(|noted| pos.offset < noted.offset) {
-            gate.gap_start = Some(pos);
-        }
-    }
-
     fn report(&self, report: RecorderReport) {
-        let mut reports = lock(&self.reports);
-        if reports.len() == MAX_PENDING_REPORTS {
-            reports.pop_front();
-        }
-        reports.push_back(report);
+        gate_lock(&self.gate).report(report);
     }
 }
 
-/// Producer handle for a running recording. Enqueueing never blocks: a full
-/// budget starts a gap rather than stalling reception (§56.1, §100).
+/// A bounded, nonblocking producer handle. The gate commits admission and
+/// queue ownership together; the worker alone owns the writer.
 pub struct Recording<I: RecordItem> {
     items: mpsc::UnboundedSender<Queued<I>>,
     commands: mpsc::UnboundedSender<Command>,
@@ -355,104 +316,103 @@ pub struct Recording<I: RecordItem> {
     shared: Arc<Shared>,
     task: JoinHandle<Option<String>>,
     budget: usize,
-    peak_bytes: usize,
 }
 
 impl<I: RecordItem> Recording<I> {
     pub fn state(&self) -> RecordingState {
         self.shared.state()
     }
-
-    /// The file being written; `None` while opening or in a gap (§56.2).
     pub fn current_file(&self) -> Option<PathBuf> {
         lock(&self.shared.file).clone()
     }
-
-    /// Bytes in the file being written (§56.2).
     pub fn bytes_written(&self) -> u64 {
         self.shared.file_len.load(Ordering::Relaxed)
     }
-
-    /// Whether faults have repeated enough to slow retries (ADR-043). Stays
-    /// set until the recording is stopped.
     pub fn is_unstable(&self) -> bool {
-        self.shared.unstable.load(Ordering::Acquire)
+        gate_lock(&self.shared.gate).unstable()
     }
-
-    /// Take the reports the controller has made since the last call.
     pub fn take_reports(&self) -> Vec<RecorderReport> {
-        lock(&self.shared.reports).drain(..).collect()
+        gate_lock(&self.shared.gate).take_reports()
     }
-
-    /// Queued bytes now, the most ever queued, and the budget — for
-    /// backpressure diagnosis (§99).
+    /// Payload classifications for this recording session.
+    pub fn accounts(&self) -> Accounts {
+        gate_lock(&self.shared.gate).accounts()
+    }
+    /// Gap episodes created, independently of report delivery.
+    pub fn gap_episodes(&self) -> u64 {
+        gate_lock(&self.shared.gate).episodes()
+    }
+    /// Reports lost to the bounded notice queue. A nonzero value is permanent.
+    pub fn missing_notices(&self) -> u64 {
+        gate_lock(&self.shared.gate).missing_notices()
+    }
+    /// Retained item bytes plus overhead, including the current I/O item.
     pub fn queue_depth(&self) -> (usize, usize, usize) {
-        let current = self.shared.queued_bytes.load(Ordering::Relaxed);
-        (current, self.peak_bytes.max(current), self.budget)
+        let (current, peak) = gate_lock(&self.shared.gate).depth();
+        (current, peak, self.budget)
     }
-
-    /// Offer one item. Never blocks: in a gap the item is dropped, and an item
-    /// that would exceed the byte budget starts one (§56.1).
     pub fn try_record(&mut self, item: I, pos: StreamPos) {
-        // One critical section: the checks, the overflow transition and the
-        // enqueue, so the controller never sees half of any of them and no
-        // item is enqueued after it has closed the gate.
-        let mut gate = lock(&self.shared.gate);
-        if !gate.state.is_on() {
-            return;
-        }
-        if !gate.accepting {
-            gate.gap_start.get_or_insert(pos);
-            return;
-        }
-        let cost = item.byte_len() + PER_ITEM_OVERHEAD;
-        let queued = self.shared.queued_bytes.load(Ordering::Acquire);
-        if queued + cost > self.budget {
-            gate.accepting = false;
+        // byte_len is application code, so evaluate it outside the gate.
+        let len = item.byte_len();
+        let retained = item.retained_bytes();
+        let mut gate = gate_lock(&self.shared.gate);
+        let overflowed = gate.overflowed();
+        let mut rejected_item = None;
+        if let Some(ticket) = gate.offer(len, retained, pos, self.budget, Instant::now()) {
+            if let Err(rejected) = self.items.send(Queued { item, ticket }) {
+                gate.enqueue_failed(ticket, Instant::now());
+                rejected_item = Some(rejected.0);
+            }
+        } else if !overflowed && gate.overflowed() {
             #[cfg(test)]
-            self.shared.checkpoint(Checkpoint::AfterAccepting);
-            gate.overflowed = true;
-            #[cfg(test)]
-            self.shared.checkpoint(Checkpoint::AfterOverflowed);
-            gate.gap_start.get_or_insert(pos);
-            // Bytes are lost from here, so the gap is reported now: the
-            // controller may be stuck in a write that never returns.
-            gate.state = RecordingState::Gap(GapReason::QueueOverflow);
-            #[cfg(test)]
-            self.shared.checkpoint(Checkpoint::AfterGapState);
-            self.shared.report(RecorderReport::GapOpened {
-                reason: GapReason::QueueOverflow,
-                detail: OVERFLOW_DETAIL.to_owned(),
-            });
-            // Wake the controller even if no more items arrive to do it.
+            {
+                self.shared.checkpoint(Checkpoint::AfterAccepting);
+                self.shared.checkpoint(Checkpoint::AfterOverflowed);
+                self.shared.checkpoint(Checkpoint::AfterGapState);
+            }
             let _ = self.commands.send(Command::Overflowed);
-            return;
         }
-        self.shared.queued_bytes.fetch_add(cost, Ordering::AcqRel);
-        self.peak_bytes = self.peak_bytes.max(queued + cost);
-        let _ = self.items.send(Queued { item, pos, cost });
+        drop(gate);
+        if let Some(queued) = rejected_item {
+            let ticket = queued.ticket;
+            // A RecordItem can implement Drop. Never invoke it under the gate,
+            // and keep its reservation until the allocation has been released.
+            drop(queued);
+            gate_lock(&self.shared.gate).release(ticket);
+        }
     }
-
-    /// Stop recording (user disable or Channel stop): the controller writes the
-    /// accepted backlog and finalizes (§56, §110).
     pub async fn finalize(mut self) -> Finalized {
+        gate_lock(&self.shared.gate).request_stop();
         if let Some(terminate) = self.terminate.take() {
             let _ = terminate.send(());
         }
         drop(self.items);
-        let fault = self
-            .task
-            .await
-            .unwrap_or_else(|join| Some(format!("the recording task failed: {join}")));
-        self.shared.set_state(RecordingState::Disabled);
+        let mut fault = match self.task.await {
+            Ok(fault) => fault,
+            Err(join) => {
+                let mut gate = gate_lock(&self.shared.gate);
+                gate.worker_failed();
+                Some(format!("the recording task failed: {join}"))
+            }
+        };
+        let mut gate = gate_lock(&self.shared.gate);
+        if gate.stop_failed() && fault.is_none() {
+            fault = Some("accepted recording work was not confirmed".to_owned());
+        }
+        let accounts = gate.accounts();
+        let gap_episodes = gate.episodes();
+        gate.finish();
+        let missing_notices = gate.missing_notices();
         Finalized {
             fault,
-            reports: lock(&self.shared.reports).drain(..).collect(),
+            reports: gate.take_reports(),
+            accounts,
+            gap_episodes,
+            missing_notices,
         }
     }
 }
 
-/// Start a recording drawing its segments from `source`.
 pub fn start_recording<I, S>(source: S, budget: usize, timings: Timings) -> Recording<I>
 where
     I: RecordItem,
@@ -461,22 +421,8 @@ where
     let (items_tx, items_rx) = mpsc::unbounded_channel();
     let (commands_tx, commands_rx) = mpsc::unbounded_channel();
     let (terminate_tx, terminate_rx) = oneshot::channel();
-    let shared = Arc::new(Shared::new());
-    let controller = Controller {
-        source,
-        shared: Arc::clone(&shared),
-        timings,
-        segment: None,
-        period: None,
-        gap: None,
-        closing_gap: false,
-        ever_opened: false,
-        backoff: timings.retry.first,
-        retry_at: Some(Instant::now()),
-        faults: VecDeque::new(),
-        unflushed_since: None,
-        last_fault: None,
-    };
+    let shared = Arc::new(Shared::new(timings));
+    let controller = Controller::new(source, Arc::clone(&shared), timings);
     let task = tokio::spawn(controller.run(items_rx, commands_rx, terminate_rx));
     Recording {
         items: items_tx,
@@ -485,80 +431,69 @@ where
         shared,
         task,
         budget,
-        peak_bytes: 0,
     }
 }
 
-/// The controller task's state (see the module docs).
+/// Resource owner and serial I/O driver. Every effect completes before another
+/// is dispatched, so operation identities are unnecessary inside this worker.
 struct Controller<I: RecordItem, S: SegmentSource<I>> {
     source: S,
     shared: Arc<Shared>,
     timings: Timings,
     segment: Option<Box<dyn RecorderWriter<I>>>,
-    /// The rotation period of the current or last segment. Rotation only moves
-    /// forward from it (§59).
     period: Option<String>,
-    /// The open gap, if any.
-    gap: Option<GapReason>,
-    /// A segment opened after a gap; the next item written closes the gap.
-    closing_gap: bool,
-    ever_opened: bool,
     backoff: Duration,
-    /// When the next open is due while there is no segment.
     retry_at: Option<Instant>,
-    /// Recent fault times, for instability.
-    faults: VecDeque<Instant>,
-    /// The first item written since the last successful flush: bytes from here
-    /// on may not be on disk if a write or flush then fails.
-    unflushed_since: Option<StreamPos>,
-    /// The detail of the last fault that opened a gap, so a stop can tell
-    /// whether writing its backlog lost anything.
+    flush_at: Instant,
     last_fault: Option<String>,
 }
 
-/// A segment whose finalization failed: what failed, and the earliest stream
-/// position whose bytes may not have reached the disk.
-struct FailedEnd {
-    detail: String,
-    start: Option<StreamPos>,
-}
-
-/// How a controller run ended.
 enum Flow {
     Continue,
     Stop(Option<String>),
 }
 
 impl<I: RecordItem, S: SegmentSource<I>> Controller<I, S> {
+    fn new(source: S, shared: Arc<Shared>, timings: Timings) -> Self {
+        Self {
+            source,
+            shared,
+            timings,
+            segment: None,
+            period: None,
+            backoff: timings.retry.first,
+            retry_at: Some(Instant::now()),
+            flush_at: Instant::now() + timings.flush,
+            last_fault: None,
+        }
+    }
+
     async fn run(
         mut self,
         mut items: mpsc::UnboundedReceiver<Queued<I>>,
         mut commands: mpsc::UnboundedReceiver<Command>,
         mut terminate: oneshot::Receiver<()>,
     ) -> Option<String> {
-        let mut flush_tick =
-            tokio::time::interval_at(Instant::now() + self.timings.flush, self.timings.flush);
-        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            if self.segment.is_none() {
-                if let Some(at) = self.retry_at {
-                    if Instant::now() >= at {
-                        if let Flow::Stop(fault) = self.open_next(&mut items).await {
-                            return fault;
-                        }
-                    }
+            if gate_lock(&self.shared.gate).stopping() {
+                return self.stop(&mut items).await;
+            }
+            if self.segment.is_none() && self.retry_at.is_some_and(|at| Instant::now() >= at) {
+                if let Flow::Stop(fault) = self.open_next(&mut items).await {
+                    return fault;
                 }
+                continue;
+            }
+            if self.segment.is_some() && Instant::now() >= self.flush_at {
+                self.flush(&mut items).await;
+                continue;
             }
             let retry_at = self.retry_at.filter(|_| self.segment.is_none());
             tokio::select! {
                 biased;
-                _ = &mut terminate => {
-                    return self.stop(&mut items).await;
-                }
+                _ = &mut terminate => return self.stop(&mut items).await,
                 Some(command) = commands.recv() => self.on_command(command, &mut items).await,
-                // Before the items, so a queue that never empties cannot
-                // postpone an overdue flush.
-                _ = flush_tick.tick(), if self.segment.is_some() => self.flush(&mut items).await,
+                _ = tokio::time::sleep_until(self.flush_at), if self.segment.is_some() => {},
                 maybe = items.recv() => match maybe {
                     Some(queued) => self.on_item(queued, &mut items).await,
                     None => return self.stop(&mut items).await,
@@ -568,9 +503,8 @@ impl<I: RecordItem, S: SegmentSource<I>> Controller<I, S> {
         }
     }
 
-    /// Open the segment the current state calls for.
     async fn open_next(&mut self, items: &mut mpsc::UnboundedReceiver<Queued<I>>) -> Flow {
-        let kind = if !self.ever_opened && self.gap.is_none() {
+        let kind = if gate_lock(&self.shared.gate).first() {
             OpenKind::First
         } else {
             OpenKind::Recovery
@@ -586,11 +520,15 @@ impl<I: RecordItem, S: SegmentSource<I>> Controller<I, S> {
         items: &mut mpsc::UnboundedReceiver<Queued<I>>,
     ) -> Flow {
         self.retry_at = None;
-        let request = OpenRequest {
-            kind,
-            period: period.clone(),
-        };
-        match self.source.open(request).await {
+        gate_lock(&self.shared.gate).opening();
+        match self
+            .source
+            .open(OpenRequest {
+                kind,
+                period: period.clone(),
+            })
+            .await
+        {
             Ok(mut segment) => {
                 let repaired = segment.take_open_note();
                 let path = segment.path().map(PathBuf::from);
@@ -600,56 +538,48 @@ impl<I: RecordItem, S: SegmentSource<I>> Controller<I, S> {
                     .store(segment.bytes_written(), Ordering::Relaxed);
                 self.segment = Some(segment);
                 self.period = period.or(self.period.take());
-                self.ever_opened = true;
-                self.backoff = self.timings.retry.first;
-                self.shared.report(RecorderReport::SegmentOpened {
+                self.flush_at = Instant::now() + self.timings.flush;
+                let mut gate = gate_lock(&self.shared.gate);
+                #[cfg(test)]
+                self.shared.checkpoint(Checkpoint::OpenAfterOverflowCheck);
+                gate.opened();
+                gate.report(RecorderReport::SegmentOpened {
                     path: path.clone(),
                     kind,
                 });
                 if let Some(detail) = repaired {
-                    self.shared
-                        .report(RecorderReport::IndexRepaired { path, detail });
-                }
-                if self.gap.is_some() {
-                    self.closing_gap = true;
-                }
-                // After an overflow the producer stays stopped: the queued
-                // items are written, then the segment ends where the loss
-                // began (`end_after_overflow`).
-                {
-                    // One step: either the overflow is seen and left alone, or
-                    // the producer is let in, never both.
-                    let mut gate = lock(&self.shared.gate);
-                    let overflowed = gate.overflowed;
-                    #[cfg(test)]
-                    self.shared.checkpoint(Checkpoint::OpenAfterOverflowCheck);
-                    if !overflowed {
-                        gate.state = RecordingState::Enabled;
-                        gate.accepting = true;
-                    }
+                    gate.report(RecorderReport::IndexRepaired { path, detail });
                 }
                 Flow::Continue
             }
-            Err(OpenError::Terminal(error)) if !self.ever_opened => {
-                {
-                    let mut gate = lock(&self.shared.gate);
-                    gate.accepting = false;
-                    gate.state = RecordingState::Faulted;
-                }
-                self.shared.report(RecorderReport::CouldNotBegin {
-                    detail: error.to_string(),
-                });
-                while items.try_recv().is_ok() {}
+            Err(OpenError::Terminal(error)) if gate_lock(&self.shared.gate).first() => {
+                self.last_fault = Some(error.to_string());
+                // Close admission before draining, including when the producer
+                // is on another thread. Refusal is a completed session.
+                gate_lock(&self.shared.gate).request_stop();
+                self.discard_queue(items);
+                gate_lock(&self.shared.gate).terminal_begin(error.to_string());
                 Flow::Stop(None)
             }
             Err(OpenError::Terminal(error)) => {
-                self.begin_gap(GapReason::OpenFailed, error.to_string(), None, items);
+                self.failed(GapReason::OpenFailed, error.to_string(), None, items)
+                    .await;
                 Flow::Continue
             }
             Err(OpenError::Retry { reason, error }) => {
-                self.begin_gap(reason, error.to_string(), None, items);
+                self.failed(reason, error.to_string(), None, items).await;
                 Flow::Continue
             }
+        }
+    }
+
+    fn discard_queue(&mut self, items: &mut mpsc::UnboundedReceiver<Queued<I>>) {
+        while let Ok(queued) = items.try_recv() {
+            let ticket = queued.ticket;
+            drop(queued);
+            let mut gate = gate_lock(&self.shared.gate);
+            gate.discard(ticket);
+            gate.release(ticket);
         }
     }
 
@@ -658,129 +588,218 @@ impl<I: RecordItem, S: SegmentSource<I>> Controller<I, S> {
         self.end_after_overflow(items).await;
     }
 
-    /// Write one item, first starting the segment it belongs in: a new period
-    /// (§59) or, at the size cap, the next numbered segment. A fault opens a
-    /// gap and the item is omitted.
     async fn write_item(
         &mut self,
         queued: Queued<I>,
         items: &mut mpsc::UnboundedReceiver<Queued<I>>,
     ) {
-        self.shared
-            .queued_bytes
-            .fetch_sub(queued.cost, Ordering::AcqRel);
-        if self.segment.is_none() {
-            // In a gap (or its open failed): this byte is omitted.
-            self.shared.note_gap_start(queued.pos);
-            return;
-        }
-        // Rotation only moves forward (§59): an earlier period, from a clock
-        // stepped back, keeps writing the current file.
-        if let Some(period) = self.source.period_of(queued.pos.at) {
-            if self
-                .period
-                .as_ref()
-                .is_some_and(|current| period > *current)
-            {
-                if self.end_rotated_segment(queued.pos, items).await {
-                    return;
+        let mut queued = queued;
+        loop {
+            let ticket = queued.ticket;
+            let attempted = self.write_owned(&queued, items).await;
+            // Drop the allocation before making its reservation reusable.
+            drop(queued);
+            let (confirm, stopping) = {
+                let mut gate = gate_lock(&self.shared.gate);
+                if !attempted {
+                    gate.discard(ticket);
                 }
-                if let Flow::Stop(_) = self.open(OpenKind::Rotation, Some(period), items).await {
-                    return;
-                }
+                gate.release(ticket);
+                (gate.confirmation_due(), gate.stopping())
+            };
+            if !confirm || (stopping && items.is_empty()) {
+                return;
             }
-        }
-        if let (Some(cap), Some(segment)) = (self.source.size_cap(), &self.segment) {
-            let len = segment.bytes_written();
-            if len > 0 && len + queued.item.byte_len() as u64 > cap {
-                let period = self.period.clone();
-                if self.end_rotated_segment(queued.pos, items).await {
+            // Inspect the next accepted item without attempting its payload.
+            // Its required rotation close can confirm the candidate; otherwise
+            // write_owned performs the recovery flush before dispatching it.
+            match items.try_recv() {
+                Ok(next) => queued = next,
+                Err(_) => {
+                    self.flush(items).await;
                     return;
                 }
-                if let Flow::Stop(_) = self.open(OpenKind::SizeCap, period, items).await {
-                    return;
-                }
-            }
-        }
-        let Some(segment) = self.segment.as_mut() else {
-            // The rotation or size-cap open failed: this item begins the gap.
-            self.shared.note_gap_start(queued.pos);
-            return;
-        };
-        // The first item after a gap: a recorder that marks gaps writes its line
-        // now, so it comes just before the item the recording resumed with.
-        let gap_start = lock(&self.shared.gate).gap_start;
-        let marked = match (self.closing_gap, self.gap) {
-            (true, Some(reason)) => match gap_start {
-                Some(start) => {
-                    segment
-                        .mark_gap(&GapMark {
-                            reason,
-                            start,
-                            end: queued.pos,
-                        })
-                        .await
-                }
-                None => Ok(()),
-            },
-            _ => Ok(()),
-        };
-        let written = match marked {
-            Ok(()) => segment.write(&queued.item).await,
-            Err(error) => Err(error),
-        };
-        match written {
-            Ok(()) => {
-                self.shared
-                    .file_len
-                    .store(segment.bytes_written(), Ordering::Relaxed);
-                self.unflushed_since.get_or_insert(queued.pos);
-                if self.closing_gap {
-                    self.closing_gap = false;
-                    if let Some(reason) = self.gap.take() {
-                        let start = self.shared.take_gap_start();
-                        self.shared.report(RecorderReport::GapClosed {
-                            reason,
-                            start,
-                            end: queued.pos,
-                        });
-                    }
-                }
-            }
-            Err(error) => {
-                let start = self.unflushed_since.take().unwrap_or(queued.pos);
-                // The gap that follows accounts for a failed finalize.
-                let _ = self.end_segment().await;
-                self.begin_gap(
-                    GapReason::WriteFailed,
-                    error.to_string(),
-                    Some(start),
-                    items,
-                );
             }
         }
     }
 
-    /// After an overflow, the queued items precede the lost ones and are
-    /// written; once they are, the segment ends and the gap begins.
+    /// False means the payload was never dispatched and must be discarded.
+    async fn write_owned(
+        &mut self,
+        queued: &Queued<I>,
+        items: &mut mpsc::UnboundedReceiver<Queued<I>>,
+    ) -> bool {
+        let ticket = queued.ticket;
+        if self.segment.is_none() {
+            self.last_fault
+                .get_or_insert_with(|| "accepted recording data could not be written".to_owned());
+            return false;
+        }
+        let next_period = self.source.period_of(ticket.pos.at);
+        let rotation = next_period
+            .as_ref()
+            .is_some_and(|next| self.period.as_ref().is_some_and(|current| next > current));
+        let capped = match (self.source.size_cap(), self.segment.as_ref()) {
+            (Some(cap), Some(segment)) => {
+                let len = segment.bytes_written();
+                len > 0
+                    && (ticket.len > u64::MAX as u128
+                        || len
+                            .checked_add(ticket.len as u64)
+                            .is_none_or(|total| total > cap))
+            }
+            _ => false,
+        };
+        if rotation || capped {
+            if let Some(detail) = self.end_segment().await {
+                self.failed(GapReason::WriteFailed, detail, Some(ticket.pos), items)
+                    .await;
+                return false;
+            }
+            let kind = if rotation {
+                OpenKind::Rotation
+            } else {
+                OpenKind::SizeCap
+            };
+            let period = if rotation {
+                next_period
+            } else {
+                self.period.clone()
+            };
+            if let Flow::Stop(_) = self.open(kind, period, items).await {
+                return false;
+            }
+        }
+        if Instant::now() >= self.flush_at || gate_lock(&self.shared.gate).confirmation_due() {
+            self.flush(items).await;
+        }
+        let Some(segment) = self.segment.as_mut() else {
+            return false;
+        };
+        let marker = gate_lock(&self.shared.gate).marker(ticket);
+        if let Some(marker) = marker {
+            if let Err(error) = segment.mark_gap(&marker).await {
+                self.failed(
+                    GapReason::WriteFailed,
+                    error.to_string(),
+                    Some(ticket.pos),
+                    items,
+                )
+                .await;
+                return false;
+            }
+        }
+        gate_lock(&self.shared.gate).dispatch(ticket);
+        match segment.write(&queued.item).await {
+            Ok(()) => {
+                self.shared
+                    .file_len
+                    .store(segment.bytes_written(), Ordering::Relaxed);
+                gate_lock(&self.shared.gate).written();
+            }
+            Err(error) => {
+                self.failed(
+                    GapReason::WriteFailed,
+                    error.to_string(),
+                    Some(ticket.pos),
+                    items,
+                )
+                .await
+            }
+        }
+        true
+    }
+
+    fn schedule_retry(&mut self) {
+        let gate = gate_lock(&self.shared.gate);
+        if gate.stopping() {
+            self.retry_at = None;
+            return;
+        }
+        let delay = if gate.unstable() {
+            self.timings.unstable_retry
+        } else {
+            let delay = self.backoff;
+            self.backoff = self.timings.retry.after(delay);
+            delay
+        };
+        self.retry_at = Some(Instant::now() + delay);
+    }
+
+    async fn failed(
+        &mut self,
+        reason: GapReason,
+        detail: String,
+        start: Option<StreamPos>,
+        items: &mut mpsc::UnboundedReceiver<Queued<I>>,
+    ) {
+        gate_lock(&self.shared.gate).fail(reason, &detail, start, Instant::now());
+        self.last_fault = Some(detail);
+        self.discard_queue(items);
+        // Failure classification precedes disposal. Cleanup success never
+        // confirms an earlier failed payload/flush/index operation.
+        if let Some(mut segment) = self.segment.take() {
+            if let Err(error) = segment.finalize().await {
+                self.shared.report(RecorderReport::GapDetail {
+                    detail: format!("cleanup failed: {error}"),
+                });
+            }
+        }
+        self.clear_file();
+        self.schedule_retry();
+    }
+
+    fn clear_file(&self) {
+        *lock(&self.shared.file) = None;
+        self.shared.file_len.store(0, Ordering::Relaxed);
+    }
+
+    async fn flush(&mut self, items: &mut mpsc::UnboundedReceiver<Queued<I>>) {
+        let Some(segment) = self.segment.as_mut() else {
+            return;
+        };
+        gate_lock(&self.shared.gate).confirming(false);
+        match segment.flush().await {
+            Ok(()) => {
+                if gate_lock(&self.shared.gate).confirmed() {
+                    self.backoff = self.timings.retry.first;
+                }
+                self.flush_at = Instant::now() + self.timings.flush;
+            }
+            Err(error) => {
+                self.failed(GapReason::WriteFailed, error.to_string(), None, items)
+                    .await
+            }
+        }
+    }
+
+    async fn end_segment(&mut self) -> Option<String> {
+        let mut segment = self.segment.take()?;
+        gate_lock(&self.shared.gate).confirming(true);
+        let failure = match segment.finalize().await {
+            Ok(()) => {
+                if gate_lock(&self.shared.gate).confirmed() {
+                    self.backoff = self.timings.retry.first;
+                }
+                None
+            }
+            Err(error) => Some(format!(
+                "finalize failed: the segment could not be finalized: {error}"
+            )),
+        };
+        self.clear_file();
+        failure
+    }
+
     async fn end_after_overflow(&mut self, items: &mut mpsc::UnboundedReceiver<Queued<I>>) {
         if self.shared.overflowed() && items.is_empty() {
-            let failed = self.end_segment().await;
-            // The producer reported this gap when the loss began, so a failed
-            // finalize cannot be a report of its own: it widens the gap back
-            // to the bytes that may not have reached the disk and is named in
-            // the fault's detail.
-            let detail = match failed {
-                Some(failed) => {
-                    if let Some(start) = failed.start {
-                        self.shared.widen_gap_start(start);
-                    }
-                    format!("{OVERFLOW_DETAIL}; {}", failed.detail)
-                }
-                None => OVERFLOW_DETAIL.to_owned(),
-            };
-            self.gap.get_or_insert(GapReason::QueueOverflow);
-            self.begin_gap(GapReason::QueueOverflow, detail, None, items);
+            if let Some(detail) = self.end_segment().await {
+                self.failed(GapReason::WriteFailed, detail, None, items)
+                    .await;
+            } else {
+                gate_lock(&self.shared.gate).overflow_drained();
+                self.schedule_retry();
+            }
         }
     }
 
@@ -794,150 +813,200 @@ impl<I: RecordItem, S: SegmentSource<I>> Controller<I, S> {
         }
     }
 
-    async fn flush(&mut self, items: &mut mpsc::UnboundedReceiver<Queued<I>>) {
-        let Some(segment) = self.segment.as_mut() else {
-            return;
-        };
-        match segment.flush().await {
-            Ok(()) => self.unflushed_since = None,
-            Err(error) => {
-                let start = self.unflushed_since.take();
-                // The gap that follows accounts for a failed finalize.
-                let _ = self.end_segment().await;
-                self.begin_gap(GapReason::WriteFailed, error.to_string(), start, items);
-            }
-        }
-    }
-
-    /// Finalize the current segment. A failed finalize is returned with the
-    /// earliest position whose bytes were not known to be on disk; the caller
-    /// reports it unless a gap that already covers those bytes follows.
-    async fn end_segment(&mut self) -> Option<FailedEnd> {
-        let start = self.unflushed_since.take();
-        let failed = match self.segment.take() {
-            Some(mut segment) => segment.finalize().await.err().map(|error| FailedEnd {
-                detail: format!("the segment could not be finalized: {error}"),
-                start,
-            }),
-            None => None,
-        };
-        *lock(&self.shared.file) = None;
-        self.shared.file_len.store(0, Ordering::Relaxed);
-        failed
-    }
-
-    /// End the segment at a rotation boundary. A failed finalize is a fault:
-    /// it opens a gap from the first uncertain byte, or from `next` when
-    /// every earlier byte was flushed, and the next segment opens through
-    /// recovery. Returns whether that happened, so the caller omits `next`.
-    async fn end_rotated_segment(
-        &mut self,
-        next: StreamPos,
-        items: &mut mpsc::UnboundedReceiver<Queued<I>>,
-    ) -> bool {
-        let Some(failed) = self.end_segment().await else {
-            return false;
-        };
-        let start = failed.start.unwrap_or(next);
-        self.begin_gap(GapReason::WriteFailed, failed.detail, Some(start), items);
-        true
-    }
-
-    /// A fault: open a gap, count the fault, and schedule the retry.
-    fn begin_gap(
-        &mut self,
-        reason: GapReason,
-        detail: String,
-        start: Option<StreamPos>,
-        items: &mut mpsc::UnboundedReceiver<Queued<I>>,
-    ) {
-        if let Some(start) = start {
-            self.shared.note_gap_start(start);
-        }
-        self.last_fault = Some(detail.clone());
-        self.enter_gap(reason, detail, items);
-        let now = Instant::now();
-        self.faults.push_back(now);
-        while self
-            .faults
-            .front()
-            .is_some_and(|at| now.duration_since(*at) > self.timings.unstable_window)
-        {
-            self.faults.pop_front();
-        }
-        let unstable = self.faults.len() >= self.timings.unstable_after;
-        if unstable && !self.shared.unstable.swap(true, Ordering::AcqRel) {
-            self.shared.report(RecorderReport::Unstable {
-                faults: self.faults.len(),
-                window: self.timings.unstable_window,
-                retry: self.timings.unstable_retry,
-            });
-        }
-        let delay = if unstable {
-            self.timings.unstable_retry
-        } else {
-            let delay = self.backoff;
-            self.backoff = self.timings.retry.after(self.backoff);
-            delay
-        };
-        self.retry_at = Some(now + delay);
-    }
-
-    /// Mark the recording as in a gap and discard what is queued.
-    fn enter_gap(
-        &mut self,
-        reason: GapReason,
-        detail: String,
-        items: &mut mpsc::UnboundedReceiver<Queued<I>>,
-    ) {
-        // Close the gate in one step, with the gap's state: from here the
-        // producer enqueues nothing, so the drain below sees every item.
-        {
-            let mut gate = lock(&self.shared.gate);
-            gate.accepting = false;
-            gate.overflowed = false;
-            gate.state = RecordingState::Gap(reason);
-        }
-        while let Ok(queued) = items.try_recv() {
-            self.shared
-                .queued_bytes
-                .fetch_sub(queued.cost, Ordering::AcqRel);
-            self.shared.note_gap_start(queued.pos);
-        }
-        self.closing_gap = false;
-        // One gap stays open until a segment starts: a second fault during it
-        // keeps the first reason and start.
-        if self.gap.is_none() {
-            self.gap = Some(reason);
-            self.shared
-                .report(RecorderReport::GapOpened { reason, detail });
-        }
-    }
-
-    /// Stop: write the accepted backlog — under the same
-    /// rotation and size-cap rules as while running — then finalize. Returns
-    /// the fault when the stop was not clean.
     async fn stop(mut self, items: &mut mpsc::UnboundedReceiver<Queued<I>>) -> Option<String> {
+        gate_lock(&self.shared.gate).request_stop();
         self.last_fault = None;
+        self.retry_at = None;
+        // A Stop before initial dispatch may open once to save accepted work.
+        if self.segment.is_none() && !items.is_empty() && gate_lock(&self.shared.gate).first() {
+            self.open_next(items).await;
+        }
         while let Ok(queued) = items.try_recv() {
             self.write_item(queued, items).await;
         }
-        let mut fault = self.last_fault.take();
-        if let Some(mut segment) = self.segment.take() {
-            if let Err(error) = segment.finalize().await {
-                fault.get_or_insert(format!("finalize failed: {error}"));
+        if let Some(detail) = self.end_segment().await {
+            self.failed(GapReason::WriteFailed, detail, None, items)
+                .await;
+        }
+        let mut gate = gate_lock(&self.shared.gate);
+        if gate.stop_failed() {
+            self.last_fault.get_or_insert_with(|| {
+                "recording stopped with accepted work unconfirmed or discarded".to_owned()
+            });
+        }
+        gate.finish();
+        self.last_fault
+    }
+}
+
+#[cfg(all(test, feature = "loom"))]
+mod loom_tests {
+    use super::*;
+    use loom::sync::Arc;
+    use loom::thread;
+    use std::collections::VecDeque;
+
+    fn pos(offset: u64) -> StreamPos {
+        StreamPos {
+            offset,
+            at: SystemTime::UNIX_EPOCH,
+        }
+    }
+    type Queue = GateMutex<VecDeque<state::Ticket>>;
+
+    fn consume(gate: &GateMutex<state::State>, queue: &Queue) {
+        // Match the production protocol: receiving transfers ownership but
+        // does not release the reservation. Never hold the queue lock while
+        // acquiring the state gate.
+        let ticket = gate_lock(queue).pop_front();
+        if let Some(ticket) = ticket {
+            gate_lock(gate).dispatch(ticket);
+            gate_lock(gate).written();
+            {
+                let mut state = gate_lock(gate);
+                state.confirming(false);
+                state.confirmed();
+                state.release(ticket);
             }
         }
-        // A gap still open — an overflow not yet ended, a reopen that wrote
-        // nothing, or a fault while writing the backlog — ends with the
-        // recording.
-        if self.gap.is_some() || self.shared.overflowed() {
-            let reason = self.gap.take().unwrap_or(GapReason::QueueOverflow);
-            let start = self.shared.take_gap_start();
-            self.shared
-                .report(RecorderReport::GapEndedByStop { reason, start });
-        }
-        fault
+    }
+
+    #[test]
+    fn loom_offer_against_failed_write_settles_every_reservation() {
+        loom::model(|| {
+            let gate = Arc::new(GateMutex::new(state::State::new(Timings::default())));
+            let queue = Arc::new(Queue::new(VecDeque::new()));
+            let in_flight = {
+                let mut state = gate_lock(&gate);
+                state.opening();
+                state.opened();
+                let ticket = state.offer(1, 1, pos(0), 130, Instant::now()).unwrap();
+                state.dispatch(ticket);
+                ticket
+            };
+            let producer = {
+                let gate = gate.clone();
+                let queue = queue.clone();
+                thread::spawn(move || {
+                    let mut state = gate_lock(&gate);
+                    if let Some(ticket) = state.offer(1, 1, pos(1), 130, Instant::now()) {
+                        gate_lock(&queue).push_back(ticket);
+                    }
+                })
+            };
+            let worker = {
+                let gate = gate.clone();
+                let queue = queue.clone();
+                thread::spawn(move || {
+                    {
+                        let mut state = gate_lock(&gate);
+                        state.fail(GapReason::WriteFailed, "write failed", None, Instant::now());
+                        state.release(in_flight);
+                    }
+                    let ticket = gate_lock(&queue).pop_front();
+                    if let Some(ticket) = ticket {
+                        let mut state = gate_lock(&gate);
+                        state.discard(ticket);
+                        state.release(ticket);
+                    }
+                })
+            };
+            producer.join().unwrap();
+            worker.join().unwrap();
+            let mut state = gate_lock(&gate);
+            assert_eq!(state.accounts().offered, 2);
+            assert_eq!(state.accounts().uncertain, 1);
+            assert_eq!(state.accounts().discarded, 1);
+            assert_eq!(state.depth().0, 0);
+            assert_eq!(state.episodes(), 1);
+            state.finish();
+        });
+    }
+
+    #[test]
+    fn loom_open_overflow_and_stop_share_one_cutoff() {
+        loom::model(|| {
+            let gate = Arc::new(GateMutex::new(state::State::new(Timings::default())));
+            let queue = Arc::new(Queue::new(VecDeque::new()));
+            gate_lock(&gate).opening();
+            let producer = {
+                let gate = gate.clone();
+                let queue = queue.clone();
+                thread::spawn(move || {
+                    for offset in 0..2 {
+                        let mut state = gate_lock(&gate);
+                        if let Some(ticket) = state.offer(1, 1, pos(offset), 65, Instant::now()) {
+                            gate_lock(&queue).push_back(ticket);
+                        }
+                    }
+                })
+            };
+            let worker = {
+                let gate = gate.clone();
+                let queue = queue.clone();
+                thread::spawn(move || {
+                    gate_lock(&gate).opened();
+                    consume(&gate, &queue);
+                })
+            };
+            gate_lock(&gate).request_stop();
+            producer.join().unwrap();
+            worker.join().unwrap();
+            while !gate_lock(&queue).is_empty() {
+                consume(&gate, &queue);
+            }
+            let mut state = gate_lock(&gate);
+            assert!(!state.accepting());
+            assert_eq!(state.depth().0, 0);
+            let accounts = state.accounts();
+            assert_eq!(accounts.offered, accounts.confirmed + accounts.discarded);
+            state.finish();
+        });
+    }
+
+    #[test]
+    fn loom_recovery_candidate_is_fenced_from_later_overflow() {
+        loom::model(|| {
+            let gate = Arc::new(GateMutex::new(state::State::new(Timings::default())));
+            let queue = Arc::new(Queue::new(VecDeque::new()));
+            {
+                let mut state = gate_lock(&gate);
+                state.fail(
+                    GapReason::OpenFailed,
+                    "initial failure",
+                    Some(pos(0)),
+                    Instant::now(),
+                );
+                state.opening();
+                state.opened();
+            }
+            let producer = {
+                let gate = gate.clone();
+                let queue = queue.clone();
+                thread::spawn(move || {
+                    for offset in [100, 300] {
+                        let mut state = gate_lock(&gate);
+                        if let Some(ticket) = state.offer(1, 1, pos(offset), 65, Instant::now()) {
+                            gate_lock(&queue).push_back(ticket);
+                        }
+                    }
+                })
+            };
+            let worker = {
+                let gate = gate.clone();
+                let queue = queue.clone();
+                thread::spawn(move || consume(&gate, &queue))
+            };
+            producer.join().unwrap();
+            worker.join().unwrap();
+            while !gate_lock(&queue).is_empty() {
+                consume(&gate, &queue);
+            }
+            let mut state = gate_lock(&gate);
+            assert_eq!(state.episodes(), 1 + state.accounts().discarded as u64);
+            assert_eq!(state.accounts().offered, 2);
+            state.finish();
+        });
     }
 }
 
@@ -945,7 +1014,7 @@ impl<I: RecordItem, S: SegmentSource<I>> Controller<I, S> {
 mod tests {
     use super::*;
     use crate::core::{ChannelId, ChunkTime};
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 
     type Item = Arc<ReceivedData>;
 
@@ -1325,7 +1394,7 @@ mod tests {
     async fn repeated_faults_mark_the_recording_unstable_and_slow_retries() {
         // ADR-043: a third fault within the window stretches the retry and marks
         // the recording unstable, so sustained overload cannot churn segments.
-        let source = ScriptedSource::new(|_| Ok(Some(1))); // every segment's first write fails
+        let source = ScriptedSource::new(|_| Ok(Some(2))); // recovery succeeds before the next distinct loss
         let opens = Arc::clone(&source.opens);
         let mut recording = start_recording(source, DEFAULT_QUEUE_BUDGET, fast());
         let mut offset = 0;
@@ -1646,22 +1715,8 @@ mod tests {
         let (items_tx, mut items) = mpsc::unbounded_channel();
         let (commands_tx, mut commands) = mpsc::unbounded_channel();
         let budget = 230;
-        let shared = Arc::new(Shared::new());
-        let mut controller = Controller {
-            source,
-            shared: Arc::clone(&shared),
-            timings: fast(),
-            segment: None,
-            period: None,
-            gap: None,
-            closing_gap: false,
-            ever_opened: false,
-            backoff: fast().retry.first,
-            retry_at: Some(Instant::now()),
-            faults: VecDeque::new(),
-            unflushed_since: None,
-            last_fault: None,
-        };
+        let shared = Arc::new(Shared::new(fast()));
+        let mut controller = Controller::new(source, Arc::clone(&shared), fast());
         let mut recording = Recording {
             items: items_tx,
             commands: commands_tx,
@@ -1669,7 +1724,6 @@ mod tests {
             shared: Arc::clone(&shared),
             task: tokio::spawn(async { None }),
             budget,
-            peak_bytes: 0,
         };
         // Two items fill the queue to 148 of 230 bytes while the first
         // segment is still opening.
@@ -1746,10 +1800,10 @@ mod tests {
             "{why}: the producer must not be accepting"
         );
         assert!(shared.overflowed(), "{why}: overflowed");
-        let queued = shared.queued_bytes.load(Ordering::Acquire);
+        let queued = gate_lock(&shared.gate).depth().0;
         recording.try_record(chunk(&[4; 10]), pos(30)); // cost 74: fits, if accepted
         assert_eq!(
-            shared.queued_bytes.load(Ordering::Acquire),
+            gate_lock(&shared.gate).depth().0,
             queued,
             "{why}: an item offered after the loss was accepted"
         );
@@ -1769,7 +1823,7 @@ mod tests {
         assert!(!shared.accepting(), "{why}");
         assert!(!shared.overflowed(), "{why}");
         assert_eq!(
-            lock(&shared.gate).gap_start.map(|p| p.offset),
+            gate_lock(&shared.gate).gap_start().map(|p| p.offset),
             Some(20),
             "{why}: the gap starts at the item that did not fit"
         );

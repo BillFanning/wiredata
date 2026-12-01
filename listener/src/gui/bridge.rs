@@ -3449,6 +3449,7 @@ mod tests {
                 transport_health: TransportHealth::default(),
                 ingest_queue: QueueDepth::default(),
                 raw_recording_queue: None,
+                incomplete_recording_evidence: false,
                 raw_recording_status: None,
                 display_recording_status: None,
             }),

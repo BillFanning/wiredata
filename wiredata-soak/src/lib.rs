@@ -121,6 +121,8 @@ pub struct LoggedGaps {
     pub resumed_in: Vec<String>,
     /// The recording stopped while a gap was open.
     pub stopped_in_gap: bool,
+    /// The recorder or final summary declares missing continuity evidence.
+    pub incomplete_evidence: bool,
 }
 
 impl LoggedGaps {
@@ -131,6 +133,12 @@ impl LoggedGaps {
         let stopped = format!("Raw recording on channel {channel} stopped during a gap");
         let mut gaps = Self::default();
         for line in log.lines() {
+            if (line.contains(&format!("recording on channel {channel}:"))
+                && line.contains("incomplete recording evidence"))
+                || line.contains("incomplete_recording_evidence=true")
+            {
+                gaps.incomplete_evidence = true;
+            }
             if let Some(at) = line.find(&resumed) {
                 let path = line[at + resumed.len()..].trim();
                 // The line may carry fields after the message; the path ends
@@ -154,6 +162,8 @@ pub fn file_name(path: &str) -> &str {
 /// One finding against the rules in this crate's documentation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Finding {
+    /// Missing notices prevent a continuity verdict.
+    IncompleteEvidence,
     /// Sequence numbers no segment holds and no logged gap explains.
     Missing { from: u64, to: u64, at: String },
     /// A sequence number recorded more than once.
@@ -171,6 +181,7 @@ pub enum Finding {
 impl fmt::Display for Finding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::IncompleteEvidence => f.write_str("incomplete recording evidence"),
             Self::Missing { from, to, at } if from == to => {
                 write!(f, "missing {from}, {at}")
             }
@@ -210,6 +221,9 @@ pub fn verify(
     gaps: &LoggedGaps,
 ) -> Verdict {
     let mut verdict = Verdict::default();
+    if gaps.incomplete_evidence {
+        verdict.findings.push(Finding::IncompleteEvidence);
+    }
     for segment in &segments {
         for what in &segment.damaged {
             verdict.findings.push(Finding::Damaged {
@@ -310,6 +324,22 @@ pub fn verify(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn incomplete_recording_evidence_prevents_certification() {
+        for log in [
+            "Raw recording on channel GPS: incomplete recording evidence; 17 notices lost",
+            "incomplete_recording_evidence=true",
+        ] {
+            let gaps = super::LoggedGaps::read("GPS", log);
+            assert!(gaps.incomplete_evidence);
+            let verdict = super::verify(1, 0, 0, Vec::new(), &gaps);
+            assert!(!verdict.passed());
+            assert!(verdict
+                .findings
+                .contains(&super::Finding::IncompleteEvidence));
+        }
+    }
+
     use super::*;
 
     fn segment(name: &str, seqs: impl IntoIterator<Item = u64>) -> Segment {

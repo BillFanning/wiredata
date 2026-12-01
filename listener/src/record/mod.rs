@@ -509,7 +509,7 @@ mod tests {
 
         let (current, peak, budget) = recording.queue_depth();
         assert_eq!((peak, budget), (5 * per_item, 1024));
-        assert!(current < peak, "the controller took an item off the queue");
+        assert_eq!(current, peak, "the in-flight payload is still retained");
 
         release.notify_one();
         let _ = recording.finalize().await;

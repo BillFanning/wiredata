@@ -237,6 +237,8 @@ pub struct ChannelStats {
     /// no recorder is attached. A `peak` near `capacity` precedes a queue-overflow
     /// gap — i.e. the disk can't keep up with the inflow.
     pub raw_recording_queue: Option<QueueDepth>,
+    /// At least one recorder notice was lost; continuity cannot be certified.
+    pub incomplete_recording_evidence: bool,
 }
 
 /// A point-in-time, owned copy of one Channel's *small* observable pipeline state
@@ -314,6 +316,8 @@ pub struct ChannelSnapshot {
     /// Raw-recording queue occupancy in bytes (§56.1), or `None` when no recorder is
     /// attached — see [`ChannelStats::raw_recording_queue`].
     pub raw_recording_queue: Option<QueueDepth>,
+    /// At least one recorder notice was lost; continuity cannot be certified.
+    pub incomplete_recording_evidence: bool,
 }
 
 /// A single rule firing (§50.2). Records which rule fired and, for a data

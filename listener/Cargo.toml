@@ -25,7 +25,14 @@ path = "src/bin/listener-gui.rs"
 name = "linemon"
 path = "src/bin/linemon.rs"
 
+[features]
+recorder-model = []
+
 [dependencies]
+
+# Test-only build mode: substitute the recorder gate lock for Loom exploration.
+loom = { version = "0.7", optional = true }
+
 
 # Shared GUI chrome: fonts, palette, base style (ADR-019)
 wiredata-ui = { path = "../wiredata-ui" }

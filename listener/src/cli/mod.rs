@@ -404,7 +404,12 @@ async fn run_cli(
         // From the runtime's own tally: counting RecordingFaulted events here
         // lost those the shared queue dropped (LC-2).
         let note = recording_note(listener.recording_faults(id));
-        closing.push(Closing::Out(format!("  {line}{note}")));
+        let evidence = if listener.incomplete_recording_evidence(id) {
+            "; incomplete_recording_evidence=true"
+        } else {
+            ""
+        };
+        closing.push(Closing::Out(format!("  {line}{note}{evidence}")));
     }
     let lost = event_log.lost_entries();
     if lost > 0 {
