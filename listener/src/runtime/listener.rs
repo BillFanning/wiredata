@@ -344,11 +344,14 @@ impl StartTicket {
                     .await
                     .map(OpenedInterface::Serial)
                     .map_err(OrchestratorError::SerialOpen),
-                UnopenedInterface::Udp(transport) => transport
-                    .bind()
-                    .await
-                    .map(OpenedInterface::Udp)
-                    .map_err(OrchestratorError::Bind),
+                UnopenedInterface::Udp(transport) => {
+                    let address = transport.bind_address();
+                    transport
+                        .bind()
+                        .await
+                        .map(OpenedInterface::Udp)
+                        .map_err(|source| OrchestratorError::Bind { address, source })
+                }
             }
             .map(|interface| (caps, interface)),
         };
@@ -683,8 +686,14 @@ pub enum OrchestratorError {
     /// The transport's error names the port and the open already.
     #[error(transparent)]
     SerialOpen(serialport::Error),
-    #[error("{prefix}: {0}", prefix = BIND_FAILURE)]
-    Bind(#[source] std::io::Error),
+    /// Names the address, which the system's words do not (the hint below
+    /// the error says "this port").
+    #[error("{prefix} {address}: {source}", prefix = BIND_FAILURE)]
+    Bind {
+        address: std::net::SocketAddr,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("serial control is not available (not a running serial channel)")]
     SerialControlUnavailable(ChannelId),
     /// A command's bounded queue stayed full (see `COMMAND_HANDOFF_WAIT`), so the

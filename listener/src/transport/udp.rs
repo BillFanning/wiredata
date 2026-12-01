@@ -123,6 +123,11 @@ impl UdpTransport {
         self
     }
 
+    /// The local address this transport binds.
+    pub fn bind_address(&self) -> SocketAddr {
+        self.bind_addr
+    }
+
     /// Bind the socket and apply mode-specific setup (§8.2). Fallible so the
     /// runtime can take Starting → Faulted on failure (§9, §71).
     pub async fn bind(self) -> io::Result<BoundUdpTransport> {

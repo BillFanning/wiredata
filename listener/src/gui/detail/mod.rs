@@ -1119,10 +1119,15 @@ mod tests {
     /// words after it, and nothing else.
     #[test]
     fn a_refused_bind_gets_the_hint_and_other_errors_do_not() {
-        let refused = crate::runtime::OrchestratorError::Bind(std::io::Error::from(
-            std::io::ErrorKind::AddrInUse,
-        ))
+        let refused = crate::runtime::OrchestratorError::Bind {
+            address: "0.0.0.0:5005".parse().unwrap(),
+            source: std::io::Error::from(std::io::ErrorKind::AddrInUse),
+        }
         .to_string();
+        assert!(
+            refused.contains("0.0.0.0:5005"),
+            "the error names the address: {refused}"
+        );
         assert_eq!(
             udp_bind_hint(true, Some(&refused)),
             Some(wiredata_ui::format::UDP_BIND_HINT)

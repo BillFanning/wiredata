@@ -4041,7 +4041,8 @@ mod tests {
     /// wait doubling to its limit, and carries the channel's stable id.
     #[test]
     fn a_failed_open_says_when_it_is_tried_again() {
-        let (cfg, _holder) = held_local_port();
+        let (cfg, holder) = held_local_port();
+        let port = holder.local_addr().unwrap().port();
         let schedule = Schedule::compile(&[msg("AB", 100)], Instant::now()).unwrap();
         let (cmd_tx, cmd_rx) = crossbeam_channel::bounded::<TalkerCommand>(8);
         let (status_tx, status_rx) = crossbeam_channel::bounded(8);
@@ -4073,6 +4074,12 @@ mod tests {
                     assert_eq!(channel, id, "OpenFailed carries the stable id");
                     assert!(
                         message.contains(crate::core::channel::UDP_BIND_CONTEXT),
+                        "message was: {message}"
+                    );
+                    // The hint below it says "this port", so the error names
+                    // which one.
+                    assert!(
+                        message.contains(&format!("to local port {port}")),
                         "message was: {message}"
                     );
                     retries.push(retry);

@@ -471,14 +471,19 @@ fn with_full_stop(reason: &str) -> String {
 
 /// An open error without the words that say it was an open: the serial
 /// transport's `opening serial port "COM3": `, or the runtime's `failed to
-/// bind interface: `. The status line already says the port could not be
-/// opened.
+/// bind interface 0.0.0.0:5005: `. The status line already names the port and
+/// says it could not be opened.
 fn without_open_prefix<'a>(reason: &'a str, interface: &InterfaceConfig) -> &'a str {
-    let prefix = match interface {
-        InterfaceConfig::Serial(serial) => open_error_prefix(&serial.port),
-        InterfaceConfig::Udp(_) => format!("{BIND_FAILURE}: "),
-    };
-    reason.strip_prefix(prefix.as_str()).unwrap_or(reason)
+    match interface {
+        InterfaceConfig::Serial(serial) => reason
+            .strip_prefix(open_error_prefix(&serial.port).as_str())
+            .unwrap_or(reason),
+        // The address holds colons, but never a colon and a space.
+        InterfaceConfig::Udp(_) => reason
+            .strip_prefix(BIND_FAILURE)
+            .and_then(|rest| rest.split_once(": "))
+            .map_or(reason, |(_, why)| why),
+    }
 }
 
 /// A serial setting's data bits as a number.
@@ -1769,9 +1774,10 @@ mod tests {
     fn a_refused_bind_says_what_may_hold_the_port() {
         let u = net(5005);
         let glyph = tone_marker(SignalTone::Warning);
-        let refused = crate::runtime::OrchestratorError::Bind(std::io::Error::other(
-            "Only one usage of each socket address is permitted.",
-        ))
+        let refused = crate::runtime::OrchestratorError::Bind {
+            address: "0.0.0.0:5005".parse().unwrap(),
+            source: std::io::Error::other("Only one usage of each socket address is permitted."),
+        }
         .to_string();
         let mut f = facts(&u);
         f.open_error = Some(&refused);

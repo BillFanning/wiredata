@@ -39,7 +39,14 @@ impl Bound {
             Ipv4Addr::UNSPECIFIED.into()
         };
         let local_port = config.local_port.unwrap_or(0);
-        let socket = UdpSocket::bind((any, local_port)).context(UDP_BIND_CONTEXT)?;
+        // Names the port, which the system's words do not: the hint below the
+        // error says "this port" (UDP_BIND_CONTEXT stays the error's start, so
+        // the hint still finds it).
+        let socket =
+            UdpSocket::bind((any, local_port)).with_context(|| match config.local_port {
+                Some(port) => format!("{UDP_BIND_CONTEXT} to local port {port}"),
+                None => format!("{UDP_BIND_CONTEXT} to a free local port"),
+            })?;
         let destination = apply_socket_config(&socket, config, false)?;
         Ok(Self {
             socket,
