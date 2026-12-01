@@ -238,6 +238,8 @@ Ten crates in a Cargo workspace:
   goes where"). `core_redesign_evidence.txt` is the ledger of past defects the
   core redesign tests against, beside the parallel design `core_redesign.md`
   and `core_redesign_dispositions.md`, which says how each record is tested.
+  `core_redesign_step3/` holds the approved contract for step 3, the
+  recorder; start with its README.
 
 ```
 talker/src/
