@@ -3285,6 +3285,35 @@ recorded another. The colour scheme was stored under `foreground_color`.
 **Consequences:** A profile with a non-UTF-8 encoding now shows its data the way
 its recording writes it.
 
+## ADR-091 — Listener's window opens where it was when it closed
+
+**Status:** Accepted 2026-11-30.
+
+**Context:** Listener opened at its default size and place on every launch,
+since eframe's `persist_window` was turned off for the jump it made on launch
+(ADR-019 and talker ADR-016). Talker gained its own placement record (talker
+ADR-084), and he asked, in a hand check, for listener to do the same.
+
+**Decision:** Listener uses talker's mechanism. The record, its one-line file
+form and the per-frame watch are shared in `wiredata-ui`'s `placement` module;
+listener keeps `window-placement.txt` beside its own eframe storage, writes it
+whenever eframe saves the GUI state, and applies it to the window before it
+exists. On Windows a saved place no longer on any monitor is dropped, keeping
+the size.
+
+**Boundary:** The main window only. Linemon is a separate program and still
+opens at its default; pop-out windows are not restored either.
+
+**Alternatives considered:**
+
+- **A copy of talker's module in listener:** two copies of the same record and
+  its file form would drift; the shared part is egui only, which `wiredata-ui`
+  allows. The file location and the monitor check stay in each app, since they
+  need eframe and windows-sys.
+
+**Consequences:** Both programs open where they were. The spec says nothing on
+window geometry, so it needs no change.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_

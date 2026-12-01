@@ -101,7 +101,12 @@ dirs = { workspace = true }                           # event log folder (§118)
 # the console (FreeConsole) so a double-click doesn't leave an empty console window.
 # WinSock: SO_EXCLUSIVEADDRUSE on a UDP port that is not shared (ADR-079).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Console", "Win32_Networking_WinSock"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinSock",
+    "Win32_System_Console",
+] }
 
 # Linux ancillary receive metadata: per-socket SO_RXQ_OVFL counts and optional
 # SO_TIMESTAMPNS software arrival timestamps.

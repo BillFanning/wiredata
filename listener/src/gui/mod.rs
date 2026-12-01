@@ -16,6 +16,7 @@ mod icon;
 mod linemon;
 mod linemon_app;
 mod linemon_window;
+mod placement;
 mod popout;
 mod port_list;
 
@@ -61,8 +62,8 @@ fn detach_console() {
 #[cfg(not(windows))]
 fn detach_console() {}
 
-/// The window size every launch opens at (window geometry isn't persisted — see
-/// `persist_window: false` in [`run`]).
+/// The window size a first launch opens at; later ones open where the window
+/// was when it closed (ADR-091).
 const DEFAULT_WINDOW_SIZE: [f32; 2] = [1100.0, 740.0];
 /// Smallest size the window can be dragged to (a usability floor).
 const MIN_WINDOW_SIZE: [f32; 2] = [640.0, 480.0];
@@ -85,27 +86,28 @@ pub fn run() -> anyhow::Result<()> {
     let (event_log, _console) = crate::diagnostics::init_logging();
     let event_log_status = event_log.status();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            // Title carries the version, like talker's. The `run_native` app
-            // name below stays the bare "Listener" — eframe keys its storage
-            // location on it, so changing it would orphan persisted settings.
-            .with_title(format!("Listener v{}", env!("CARGO_PKG_VERSION")))
-            .with_icon(icon::listener())
-            .with_inner_size(DEFAULT_WINDOW_SIZE)
-            .with_min_inner_size(MIN_WINDOW_SIZE),
-        // Don't persist/restore window geometry. eframe restores the saved window state
-        // (size, position, and — the one that bit us — `maximized`) *after* the window
-        // is shown, so the window appeared at the default size and then jumped to its
-        // saved geometry: the double frame/title-bar flash on launch. With this off the
-        // window always opens at DEFAULT_WINDOW_SIZE with no post-show move, and a bad
-        // tiny geometry can't be restored either. Trade-off: it no longer reopens where
-        // it was last; the recent-profiles list is persisted separately via `save`, so
-        // that still survives.
+        // Opens where it was when it closed (ADR-091), from listener's own
+        // record, applied before the window exists, so it does not jump.
+        viewport: placement::restore(
+            egui::ViewportBuilder::default()
+                // Title carries the version, like talker's. The `run_native`
+                // app name stays the bare "Listener" — eframe keys its storage
+                // location on it, so changing it would orphan persisted
+                // settings.
+                .with_title(format!("Listener v{}", env!("CARGO_PKG_VERSION")))
+                .with_icon(icon::listener())
+                .with_inner_size(DEFAULT_WINDOW_SIZE)
+                .with_min_inner_size(MIN_WINDOW_SIZE),
+        ),
+        // eframe's own restore of the window's geometry comes after the
+        // window is shown, so the window appeared at the default size and then
+        // jumped: the double frame/title-bar flash on launch. It stays off;
+        // `placement` restores the geometry before the window is shown.
         persist_window: false,
         ..Default::default()
     };
     let result = eframe::run_native(
-        "Listener",
+        APP_ID,
         options,
         Box::new(|cc| {
             apply_style(&cc.egui_ctx);
@@ -185,8 +187,13 @@ pub(super) fn apply_style(ctx: &egui::Context) {
 
 /// The eframe application root: the runtime bridge, the folded view-model, the
 /// selected channel, and the add-channel form's draft state.
+/// The name eframe keys listener's storage on.
+const APP_ID: &str = "Listener";
+
 struct ListenerApp {
     bridge: BridgeHandle,
+    /// Where the window is, saved with the rest of the GUI state (ADR-091).
+    placement: wiredata_ui::placement::PlacementWatch,
     /// The driver's repaint coalescer (shared with the bridge callback);
     /// re-armed at the top of each frame, before the update drain.
     repaint: std::sync::Arc<wiredata_ui::repaint::RepaintCoalescer>,
@@ -409,6 +416,7 @@ impl ListenerApp {
             recent_profiles,
             command_drop: None,
             event_log,
+            placement: wiredata_ui::placement::PlacementWatch::default(),
         };
         // Resume on launch (ADR-045): the driver checks the registered profile,
         // opening nothing; the countdown follows only if the check passes.
@@ -819,6 +827,7 @@ impl eframe::App for ListenerApp {
             .and_then(std::path::Path::to_str)
             .unwrap_or_default();
         storage.set_string(RESUME_PROFILE_KEY, resume.to_owned());
+        placement::save(&self.placement);
     }
 
     /// On window close (the X button) or any app exit, shut the driver down and wait
@@ -852,6 +861,7 @@ impl eframe::App for ListenerApp {
 
     // This workspace's eframe surfaces a `Ui` directly (App::ui), like talker's GUI.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.placement.observe(ui.ctx());
         self.handle_tab_keys(ui.ctx());
         self.show_command_drop_banner(ui);
         self.show_resume_banner(ui);

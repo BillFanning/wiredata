@@ -89,12 +89,11 @@ pub fn run(initial_profile: Option<PathBuf>, profile_dir: Option<PathBuf>) -> an
     let options = eframe::NativeOptions {
         // Opens where it was when it closed (ADR-084), from talker's own
         // record, applied before the window exists, so it does not jump.
-        viewport: placement::apply(
+        viewport: placement::restore(
             egui::ViewportBuilder::default()
                 .with_icon(window_icon())
                 .with_inner_size([1100.0, 740.0])
                 .with_min_inner_size([640.0, 480.0]),
-            placement::load(),
         ),
         // eframe's own restore of the window's geometry comes after the
         // window is shown, which made it jump on every launch (ADR-016), so
@@ -628,7 +627,7 @@ struct TalkerApp {
     /// removing by it panicked or removed another channel (TG-1).
     confirm_remove: Option<ChannelId>,
     /// Where the window is, saved with the rest of the GUI state (ADR-084).
-    placement: placement::PlacementWatch,
+    placement: wiredata_ui::placement::PlacementWatch,
     /// Mutations that the channel-card render loop has requested. Drained at
     /// the END of each frame (after egui's layout passes complete) — never
     /// mid-frame — so the state changes can't cause widgets to appear,
@@ -883,7 +882,7 @@ impl TalkerApp {
                 .unwrap_or_default(),
             confirm_remove: None,
             deferred: DeferredActions::default(),
-            placement: placement::PlacementWatch::default(),
+            placement: wiredata_ui::placement::PlacementWatch::default(),
         };
         app.refresh_serial_ports();
         app.address_list.refresh();
@@ -1552,7 +1551,7 @@ impl eframe::App for TalkerApp {
             .collect::<Vec<_>>()
             .join("\n");
         storage.set_string(RECENT_PROFILES_KEY, recents);
-        self.placement.save();
+        placement::save(&self.placement);
     }
 
     /// On window close (the X button) or any app exit: orderly shutdown.

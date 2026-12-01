@@ -17,6 +17,7 @@ pub mod format;
 pub mod glyphs;
 pub mod hover;
 pub mod palette;
+pub mod placement;
 pub mod repaint;
 pub mod selection;
 pub mod serial;

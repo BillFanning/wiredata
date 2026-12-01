@@ -3372,8 +3372,9 @@ window opens at its saved size in the default place. A missing or damaged file
 opens the default window.
 
 **Boundary:** Window placement only. The profile, theme and zoom were already
-restored. Listener and Linemon still open at their defaults (listener ADR-019);
-the same mechanism would serve them, as a separate decision.
+restored. The record and the watching live in `wiredata-ui`'s `placement`
+module, shared with listener (listener ADR-091); where the file lives and the
+monitor check stay in each app. Linemon still opens at its default.
 
 **Alternatives considered:**
 
