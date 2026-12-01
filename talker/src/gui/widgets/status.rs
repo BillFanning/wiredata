@@ -62,7 +62,8 @@ pub(in crate::gui) fn run_summary(
     retrying: usize,
 ) -> String {
     let mut parts = Vec::new();
-    if sending == total {
+    // With no channels, none is running: "All running" claimed otherwise.
+    if sending > 0 && sending == total {
         parts.push("All running".to_owned());
     } else if sending > 0 {
         parts.push(format!("{sending}/{total} running"));
@@ -189,6 +190,7 @@ mod tests {
     #[test]
     fn the_run_summary_counts_channels_not_yet_open_apart() {
         assert_eq!(run_summary(2, 0, 0, 0), "\u{2022} Stopped");
+        assert_eq!(run_summary(0, 0, 0, 0), "\u{2022} Stopped", "no channels");
         assert_eq!(run_summary(2, 2, 0, 0), "\u{2022} All running");
         assert_eq!(run_summary(3, 2, 0, 0), "\u{2022} 2/3 running");
         assert_eq!(run_summary(1, 0, 0, 1), "\u{2022} 1 retrying");
