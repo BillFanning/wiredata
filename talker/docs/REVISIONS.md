@@ -15,6 +15,12 @@ the specification, the specification is right and this is history.
 
 ## Specification
 
+Revision note (2026-11-30) — a channel with nothing to send:
+
+- **§3.2, §8.1** — a running channel whose messages are all dormant reads
+  "running, nothing to send", and the status bar counts it so. The status
+  bar's words are in the text colour, with the state's colour on the dot.
+
 Revision note (2026-11-30) — the window's place:
 
 - **§3.2 (ADR-084)** — the window opens where it was when it closed, with its

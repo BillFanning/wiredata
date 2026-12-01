@@ -1,13 +1,14 @@
 # Talker — Program Specification
-**Version:** 2.6.9
+**Version:** 2.6.10
 **Language:** Rust
 **Target Platforms:** Windows, macOS, Linux
 
-Revision note (2026-11-30) — a channel with nothing to send:
+Revision note (2026-12-01) — colour on the symbol:
 
-- **§3.2, §8.1** — a running channel whose messages are all dormant reads
-  "running, nothing to send", and the status bar counts it so. The status
-  bar's words are in the text colour, with the state's colour on the dot.
+- **§3.2, §5.7, §9.2 (ADR-085)** — a state's colour is drawn on its symbol (the
+  ⚠, a status glyph at full size) and never on the words, which are in the text
+  colour: a channel's error, notices, the Output header, the log pane and the
+  status bar.
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -794,7 +795,8 @@ updates land in Output, not because the queue is Output-only (ADR-052):
    it describes a condition that stays true.
 
 While the dropped-update warning is unacknowledged, the **Output** section
-header itself reads `Output ⚠ <n> dropped` in the warning accent. The pane is
+header itself reads `Output ⚠ <n> dropped`, its ⚠ in the warning accent and
+its words in the text colour (ADR-085). The pane is
 collapsed by default and the diagnostics card has no badge to raise, so
 without the marked header a reader could sit in front of the condition
 and never see it. The marker and the count carry it; the accent only reinforces
