@@ -1259,13 +1259,13 @@ impl Linemon {
             // A list being read again may be the one about to say it is back.
             port_unlisted: self.port_unlisted() && !self.port_list.is_reading(),
         });
-        let mut text = egui::RichText::new(line.text);
-        if line.problem {
-            // The colour Listener draws a channel's error in, so the same kind
-            // of message looks the same in both programs. The ⚠ it leads with
-            // says so without the colour.
-            text = text.color(wiredata_ui::palette::active(ui).fault);
-        }
+        // A problem's ⚠ is in the colour Listener draws a channel's error in,
+        // and its words are in the text colour, as everywhere (ADR-092).
+        let tone = if line.problem {
+            wiredata_ui::diagnostics::SignalTone::Fault
+        } else {
+            wiredata_ui::diagnostics::SignalTone::Neutral
+        };
         // A framed box the full width of the window, so the line that says what
         // Linemon is doing is easy to find.
         let visuals = ui.visuals();
@@ -1276,7 +1276,7 @@ impl Linemon {
             .inner_margin(8.0)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(text);
+                wiredata_ui::diagnostics::attention_label(ui, &line.text, tone);
             });
     }
 }

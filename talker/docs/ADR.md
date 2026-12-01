@@ -3388,6 +3388,42 @@ restored place is on screen. A placement is measured in logical points, so
 across monitors with different scaling the window may open slightly off its old
 place.
 
+## ADR-085 — A state's colour goes on its symbol, never on the words
+
+**Status:** Accepted 2026-12-01. Applies to all three programs (listener ADR-092).
+
+**Context:** Lines that wanted attention were drawn wholly in the warning or
+fault colour: a channel's error, its hints, the status bar's run summary, log
+lines, diagnostics. In a hand check he could not read the status bar's words in
+its colour, and colour that carries a state is the one channel he cannot rely on
+(colour blindness). The status bar's dot was also a small bullet, smaller than
+the status glyphs elsewhere.
+
+**Decision:**
+
+- A state's colour is drawn on its symbol only: the ⚠ for a warning or fault, a
+  status glyph for a lifecycle state. The words beside it are in the theme's text
+  colour.
+- Symbols are drawn at the size every status glyph uses (`wiredata_ui::glyphs`).
+  The status bar and each message's status strip show the state's own glyph, so
+  the shape says what the colour says.
+- The helpers live in `wiredata-ui`'s `diagnostics` module (`attention_text`,
+  `attention_label`, `marked_text`), which the shared rows and callouts use too.
+
+**Boundary:** Log lines keep their ⚠ at text size, so every row keeps the one
+height the virtual scrolling needs. Hints that explain an error line follow it
+in the text colour, without a mark of their own. Backgrounds and borders (the
+callout tint, the red border on a refused box) are not text and keep their
+colour.
+
+**Alternatives considered:**
+
+- **Darker warning and fault colours:** the colour would still be the only thing
+  telling a warning line from a calm one.
+
+**Consequences:** Every line that wants attention reads in the text colour, and
+says so with a ⚠ a colour-blind reader can see.
+
 ## Open questions
 
 The following decisions are deferred until the relevant module is written. They are recorded here so they are not forgotten and so the eventual decision (in a future ADR or commit) can reference the context.

@@ -730,22 +730,31 @@ fn show_receive_transport_details(ui: &mut egui::Ui, status: ChannelStatus, view
 
     let shared_port = view.transport_health.udp_shared_port;
     if let Some(words) = shared_port_words(shared_port) {
-        let text = egui::RichText::new(words);
-        ui.label(if shared_port == SharedPortStatus::NotApplied {
-            text.color(palette(ui).warning)
+        if shared_port == SharedPortStatus::NotApplied {
+            ui.label(wiredata_ui::diagnostics::attention_text(
+                ui,
+                words,
+                wiredata_ui::diagnostics::SignalTone::Warning,
+                None,
+            ))
         } else {
-            text.weak()
-        })
+            ui.label(egui::RichText::new(words).weak())
+        }
         .on_hover(&SHARED_PORT_TOOLTIP);
     }
 
     if let Some(buffer) = view.transport_health.udp_receive_buffer {
-        let text = egui::RichText::new(receive_buffer_words(buffer));
-        ui.label(if buffer.is_short() {
-            text.color(palette(ui).warning)
+        let words = receive_buffer_words(buffer);
+        if buffer.is_short() {
+            ui.label(wiredata_ui::diagnostics::attention_text(
+                ui,
+                &words,
+                wiredata_ui::diagnostics::SignalTone::Warning,
+                None,
+            ))
         } else {
-            text.weak()
-        })
+            ui.label(egui::RichText::new(words).weak())
+        }
         .on_hover(&RECEIVE_BUFFER_TOOLTIP);
     }
 
@@ -760,12 +769,17 @@ fn show_receive_transport_details(ui: &mut egui::Ui, status: ChannelStatus, view
         }
         CounterAvailability::Available(dropped) => {
             let reported = reported_udp_drops(dropped);
-            let text = egui::RichText::new(format!("UDP kernel receive-queue drops: {reported}"));
-            ui.label(if dropped > 0 {
-                text.color(palette(ui).warning)
+            let words = format!("UDP kernel receive-queue drops: {reported}");
+            if dropped > 0 {
+                ui.label(wiredata_ui::diagnostics::attention_text(
+                    ui,
+                    &words,
+                    wiredata_ui::diagnostics::SignalTone::Warning,
+                    None,
+                ))
             } else {
-                text.weak()
-            })
+                ui.label(egui::RichText::new(words).weak())
+            }
             .on_hover(&UDP_AVAILABLE_TOOLTIP);
         }
     }
@@ -789,25 +803,29 @@ fn show_receive_transport_details(ui: &mut egui::Ui, status: ChannelStatus, view
                 Some(RecordingState::Gap(reason)) => reason.describe(),
                 _ => "",
             };
-            ui.label(
-                egui::RichText::new(format!(
+            ui.label(wiredata_ui::diagnostics::attention_text(
+                ui,
+                &format!(
                     "Raw record queue (gap — {reason}): highest observed {} of {}",
                     bytes(queue.peak),
                     bytes(queue.capacity)
-                ))
-                .color(palette(ui).fault),
-            )
+                ),
+                wiredata_ui::diagnostics::SignalTone::Fault,
+                None,
+            ))
             .on_hover(&RAW_QUEUE_GAP_TOOLTIP);
         }
         Some(queue) if view.recording == Some(RecordingState::Faulted) => {
-            ui.label(
-                egui::RichText::new(format!(
+            ui.label(wiredata_ui::diagnostics::attention_text(
+                ui,
+                &format!(
                     "Raw record queue (faulted): highest observed {} of {}",
                     bytes(queue.peak),
                     bytes(queue.capacity)
-                ))
-                .color(palette(ui).fault),
-            )
+                ),
+                wiredata_ui::diagnostics::SignalTone::Fault,
+                None,
+            ))
             .on_hover(&RAW_QUEUE_FAULTED_TOOLTIP);
         }
         Some(queue) if view.recording == Some(RecordingState::Enabled) => {

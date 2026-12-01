@@ -5,6 +5,16 @@
 //! signal rows, the ⚠ that marks a row wanting attention, and a restrained
 //! attention callout.
 //!
+//! # Colour goes on the symbol, never on the words
+//!
+//! A state's colour is drawn on its symbol (the ⚠, a status dot), enlarged like
+//! the other status glyphs; the words beside it are in the theme's text colour
+//! (talker ADR-085, listener ADR-092). Words in the warning or fault colour were
+//! too faint to read against the panels, and they told the state by colour,
+//! which a colour-blind reader cannot rely on. [`attention_text`] and
+//! [`attention_label`] draw a line this way, and [`marked_text`] draws any
+//! status glyph before words.
+//!
 //! # Shared readout vocabulary
 //!
 //! A technician may read both applications' panels in one session, so a
@@ -68,7 +78,9 @@
 
 use std::hash::Hash;
 
-use egui::{Color32, Response, RichText, Ui, WidgetText};
+use egui::{
+    text::LayoutJob, Align, Color32, FontId, Response, RichText, TextFormat, Ui, WidgetText,
+};
 
 use crate::palette::{active, tint};
 
@@ -97,16 +109,76 @@ impl SignalTone {
             Self::Fault => palette.fault,
         }
     }
+}
 
-    fn text_color(self, ui: &Ui) -> Color32 {
-        match self {
-            // The shared running green is deliberately bright because it was
-            // chosen for status glyphs. On the light card it is too pale for
-            // small text, so calm states use the theme's foreground color.
-            Self::Neutral | Self::Healthy => ui.visuals().text_color(),
-            Self::Warning | Self::Fault => self.accent(ui),
+/// `text` after `glyph`: the glyph in `glyph_color`, enlarged like every
+/// status glyph ([`crate::glyphs::glyph_size`]) and centred on the line, the
+/// words in the theme's text colour at `font`.
+pub fn marked_text(
+    ui: &Ui,
+    glyph: &str,
+    glyph_color: Color32,
+    text: &str,
+    font: FontId,
+) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.append(
+        glyph,
+        0.0,
+        TextFormat {
+            font_id: FontId::new(
+                font.size * crate::glyphs::glyph_size(glyph),
+                font.family.clone(),
+            ),
+            color: glyph_color,
+            valign: Align::Center,
+            ..TextFormat::default()
+        },
+    );
+    job.append(
+        text,
+        font.size * 0.4,
+        TextFormat {
+            font_id: font,
+            color: ui.visuals().text_color(),
+            valign: Align::Center,
+            ..TextFormat::default()
+        },
+    );
+    job
+}
+
+/// A line that wants attention, or a calm one: for a warning or a fault, the
+/// ⚠ in the tone's colour before the words; otherwise the words alone. A
+/// leading "⚠ " in `text` is taken as that mark, not repeated. The words are
+/// in the theme's text colour at `font`, or the body font.
+pub fn attention_text(ui: &Ui, text: &str, tone: SignalTone, font: Option<FontId>) -> LayoutJob {
+    let font = font.unwrap_or_else(|| egui::TextStyle::Body.resolve(ui.style()));
+    let words = text.strip_prefix("\u{26A0} ").unwrap_or(text);
+    match tone {
+        SignalTone::Warning | SignalTone::Fault => {
+            marked_text(ui, crate::glyphs::FAULT, tone.accent(ui), words, font)
+        }
+        SignalTone::Neutral | SignalTone::Healthy => {
+            let mut job = LayoutJob::default();
+            job.append(
+                words,
+                0.0,
+                TextFormat {
+                    font_id: font,
+                    color: ui.visuals().text_color(),
+                    ..TextFormat::default()
+                },
+            );
+            job
         }
     }
+}
+
+/// [`attention_text`] as a wrapping label.
+pub fn attention_label(ui: &mut Ui, text: &str, tone: SignalTone) -> Response {
+    let job = attention_text(ui, text, tone, None);
+    ui.add(egui::Label::new(job).wrap())
 }
 
 fn translucent(accent: Color32, alpha: u8) -> Color32 {
@@ -172,14 +244,9 @@ pub fn signal_row(
         egui::Label::new(RichText::new(label.into().text()).strong()).sense(egui::Sense::hover()),
     )
     .on_hover_text(tooltip.clone());
-    let text_color = tone.text_color(ui);
-    let value = format!("{}{}", tone_marker(tone), value.into().text());
-    ui.add(
-        egui::Label::new(RichText::new(value).color(text_color))
-            .wrap()
-            .sense(egui::Sense::hover()),
-    )
-    .on_hover_text(tooltip);
+    let job = attention_text(ui, value.into().text(), tone, None);
+    ui.add(egui::Label::new(job).wrap().sense(egui::Sense::hover()))
+        .on_hover_text(tooltip);
     ui.end_row();
 }
 
@@ -211,12 +278,10 @@ fn callout_frame(ui: &Ui, tone: SignalTone) -> egui::Frame {
         .inner_margin(egui::Margin::symmetric(8, 5))
 }
 
-/// The callout's own text, marked and accented.
+/// The callout's own text: its ⚠ in the tone's colour, the words in the text
+/// colour.
 fn callout_label(ui: &mut Ui, text: WidgetText, tone: SignalTone) -> Response {
-    ui.add(
-        egui::Label::new(RichText::new(format!("\u{26A0} {}", text.text())).color(tone.accent(ui)))
-            .wrap(),
-    )
+    attention_label(ui, text.text(), tone)
 }
 
 /// Draw an exceptional condition beneath the summary rows. Healthy information
@@ -405,8 +470,10 @@ mod tests {
         }
     }
 
+    /// Words are in the text colour in every tone and both themes; a
+    /// warning's colour is on its ⚠ alone.
     #[test]
-    fn calm_text_uses_the_theme_foreground_in_both_themes() {
+    fn colour_is_on_the_mark_and_never_on_the_words() {
         for dark in [false, true] {
             let ctx = egui::Context::default();
             ctx.set_theme(if dark {
@@ -415,22 +482,21 @@ mod tests {
                 egui::ThemePreference::Light
             });
             let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-                assert_eq!(
-                    SignalTone::Neutral.text_color(ui),
-                    ui.visuals().text_color()
+                let job = attention_text(
+                    ui,
+                    "\u{26A0} the port did not open",
+                    SignalTone::Fault,
+                    None,
                 );
                 assert_eq!(
-                    SignalTone::Healthy.text_color(ui),
-                    ui.visuals().text_color()
+                    job.text, "\u{26A0}the port did not open",
+                    "one mark, not two"
                 );
-                assert_eq!(
-                    SignalTone::Warning.text_color(ui),
-                    SignalTone::Warning.accent(ui)
-                );
-                assert_eq!(
-                    SignalTone::Fault.text_color(ui),
-                    SignalTone::Fault.accent(ui)
-                );
+                assert_eq!(job.sections[0].format.color, SignalTone::Fault.accent(ui));
+                assert_eq!(job.sections[1].format.color, ui.visuals().text_color());
+                let calm = attention_text(ui, "all well", SignalTone::Healthy, None);
+                assert_eq!(calm.sections.len(), 1);
+                assert_eq!(calm.sections[0].format.color, ui.visuals().text_color());
             });
         }
     }

@@ -520,8 +520,11 @@ impl ListenerApp {
         egui::Panel::top("event_log_notice")
             .resizable(false)
             .show_inside(ui, |ui| {
-                let warn = ui.visuals().warn_fg_color;
-                ui.colored_label(warn, format!("\u{26A0} {message}"));
+                wiredata_ui::diagnostics::attention_label(
+                    ui,
+                    &message,
+                    wiredata_ui::diagnostics::SignalTone::Warning,
+                );
             });
     }
 
@@ -607,9 +610,12 @@ impl ListenerApp {
         egui::Panel::top("recording_faults_notice")
             .resizable(false)
             .show_inside(ui, |ui| {
-                let fault = wiredata_ui::palette::active(ui).fault;
                 for line in lines {
-                    ui.colored_label(fault, format!("\u{26A0} {line}"));
+                    wiredata_ui::diagnostics::attention_label(
+                        ui,
+                        &line,
+                        wiredata_ui::diagnostics::SignalTone::Fault,
+                    );
                 }
             });
     }
@@ -631,8 +637,11 @@ impl ListenerApp {
             .resizable(false)
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let warn = ui.visuals().warn_fg_color;
-                    ui.colored_label(warn, format!("\u{26A0} {message}"));
+                    wiredata_ui::diagnostics::attention_label(
+                        ui,
+                        &message,
+                        wiredata_ui::diagnostics::SignalTone::Warning,
+                    );
                     ui.button("Dismiss").clicked()
                 })
                 .inner

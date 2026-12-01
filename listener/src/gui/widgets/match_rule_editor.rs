@@ -802,8 +802,12 @@ fn mark_zda_talker_field(ui: &mut egui::Ui, talker: &mut String) {
     }
     response.on_hover(&TALKER_HOVER);
     if let Err(error) = validate_zda_talker_id(talker) {
-        ui.colored_label(ui.visuals().error_fg_color, "invalid talker")
-            .on_hover_text(error.to_string());
+        wiredata_ui::diagnostics::attention_label(
+            ui,
+            "invalid talker",
+            wiredata_ui::diagnostics::SignalTone::Fault,
+        )
+        .on_hover_text(error.to_string());
     }
 }
 

@@ -50,7 +50,6 @@ use super::diagnostics::*;
 /// The per-message breakdown: one row per message, with what it suffered and
 /// what it cost the others side by side (ADR-045).
 fn show_per_message_table(ui: &mut egui::Ui, rows: &[MessageRow]) {
-    let pal = theme_palette(ui);
     egui::Grid::new("per_message_grid")
         .num_columns(7)
         .spacing(egui::vec2(14.0, 4.0))
@@ -78,18 +77,26 @@ fn show_per_message_table(ui: &mut egui::Ui, rows: &[MessageRow]) {
                 // Only the culprit column is toned. Lateness is not scored
                 // against an invented budget, so a late row stays neutral;
                 // having delayed another message is an attributable fact.
-                let hold = egui::RichText::new(&row.longest_block).size(12.0);
-                ui.label(if row.costs_others {
-                    hold.color(pal.warning)
+                // The culprit's cells carry the ⚠; their words stay in the
+                // text colour (ADR-085).
+                let tone = if row.costs_others {
+                    wiredata_ui::diagnostics::SignalTone::Warning
                 } else {
-                    hold
-                });
-                let caused = egui::RichText::new(&row.cost_to_others).size(12.0);
-                ui.label(if row.costs_others {
-                    caused.color(pal.warning)
-                } else {
-                    caused
-                });
+                    wiredata_ui::diagnostics::SignalTone::Neutral
+                };
+                let small = egui::FontId::proportional(12.0);
+                ui.label(wiredata_ui::diagnostics::attention_text(
+                    ui,
+                    &row.longest_block,
+                    tone,
+                    Some(small.clone()),
+                ));
+                ui.label(wiredata_ui::diagnostics::attention_text(
+                    ui,
+                    &row.cost_to_others,
+                    tone,
+                    Some(small),
+                ));
                 ui.end_row();
             }
         });
@@ -141,12 +148,17 @@ fn show_last_run_summary(ui: &mut egui::Ui, summary: &RunSummary) {
             ))
             .on_hover(&SENT_MEANING_TOOLTIP);
             let (timer_detail, timer_hot) = timer_status_detail(summary.totals.timer);
-            let timer = egui::RichText::new(format!("Timer: {timer_detail}")).weak();
-            ui.label(if timer_hot {
-                timer.color(theme_palette(ui).warning)
+            let timer = format!("Timer: {timer_detail}");
+            if timer_hot {
+                ui.label(wiredata_ui::diagnostics::attention_text(
+                    ui,
+                    &timer,
+                    wiredata_ui::diagnostics::SignalTone::Warning,
+                    None,
+                ))
             } else {
-                timer
-            })
+                ui.label(egui::RichText::new(timer).weak())
+            }
             .on_hover(&TIMER_TOOLTIP);
 
             // Same timing model as every live readout (ADR-046): the worst
@@ -301,11 +313,12 @@ impl TalkerApp {
                     .any(|(j, d)| j != i && d.name == *name);
             ui.push_id("dup_name_hint", |ui| {
                 if duplicate {
-                    ui.label(
-                        egui::RichText::new("duplicate name")
-                            .color(pal.warning)
-                            .size(11.0),
-                    )
+                    ui.label(wiredata_ui::diagnostics::attention_text(
+                        ui,
+                        "duplicate name",
+                        wiredata_ui::diagnostics::SignalTone::Warning,
+                        Some(egui::FontId::proportional(11.0)),
+                    ))
                     .on_hover_text("Another channel has the same name — allowed, but confusing.");
                 }
             });
@@ -325,9 +338,17 @@ impl TalkerApp {
         // Decision-level diagnostics stay compact; the evidence and caveats
         // remain one click away in the card's details section.
         let detail_line = |ui: &mut egui::Ui, text: String, hot: bool, tip: &Hover| {
-            let rt = egui::RichText::new(text).weak();
-            ui.label(if hot { rt.color(pal.warning) } else { rt })
-                .on_hover(tip);
+            if hot {
+                ui.label(wiredata_ui::diagnostics::attention_text(
+                    ui,
+                    &text,
+                    wiredata_ui::diagnostics::SignalTone::Warning,
+                    None,
+                ))
+            } else {
+                ui.label(egui::RichText::new(text).weak())
+            }
+            .on_hover(tip);
         };
 
         let msgs = telemetry.total_count;
@@ -562,7 +583,11 @@ impl TalkerApp {
         // only after scrolling past several collapsible sections, so the same
         // pair of buttons lived in visibly different places in the two apps.
         if let Some(err) = &error {
-            ui.colored_label(pal.fault, format!("\u{26A0} {err}"));
+            wiredata_ui::diagnostics::attention_label(
+                ui,
+                err,
+                wiredata_ui::diagnostics::SignalTone::Fault,
+            );
             // Only the UI knows what is currently enumerated, so only the UI can
             // say whether the port the OS called absent is still in the list.
             // Only a failed open is about that: under a stalled or failed write
@@ -577,20 +602,21 @@ impl TalkerApp {
                 let port = &self.conn_drafts[i].serial_port;
                 if !port.is_empty() {
                     let listed = ports.contains(port);
-                    ui.colored_label(pal.warning, serial_port_hint(port, listed));
+                    ui.label(serial_port_hint(port, listed));
                 }
             }
             // A port that refuses 5 or 6 data bits says only that a parameter
             // is wrong, so say which one it probably is.
             if open_failure && draft_kind == ConnKind::Serial {
                 if let Some(hint) = data_bits_hint(self.conn_drafts[i].data_bits) {
-                    ui.colored_label(pal.warning, hint);
+                    ui.label(hint);
                 }
             }
             // A refused bind of the local port seldom says what holds it, so
             // say what may.
+            // Hints explain the ⚠ line above them, in the text colour.
             if let Some(hint) = udp_bind_hint(open_failure, draft_kind, err) {
-                ui.colored_label(pal.warning, hint);
+                ui.label(hint);
             }
         }
         ui.add_space(12.0); // a blank line between the readouts and the buttons
@@ -1231,10 +1257,12 @@ fn show_schedule_section(
                                     {
                                         to_remove = Some(i);
                                     }
-                                    ui.label(
-                                        egui::RichText::new("Remove this message?")
-                                            .color(palette.warning),
-                                    );
+                                    ui.label(wiredata_ui::diagnostics::attention_text(
+                                        ui,
+                                        "Remove this message?",
+                                        wiredata_ui::diagnostics::SignalTone::Warning,
+                                        None,
+                                    ));
                                 } else if ui
                                     .button(egui::RichText::new("\u{00D7}").size(18.0).strong())
                                     .on_hover_text("Remove this message")
@@ -1535,9 +1563,10 @@ fn show_ascii_payload(
                 .map(|c| format!("'{c}' (U+{:04X})", *c as u32))
                 .collect::<Vec<_>>()
                 .join(", ");
-            ui.colored_label(
-                theme_palette(ui).warning,
-                format!("{} replaced with ?; use UTF-8", summary.count),
+            wiredata_ui::diagnostics::attention_label(
+                ui,
+                &format!("{} replaced with ?; use UTF-8", summary.count),
+                wiredata_ui::diagnostics::SignalTone::Warning,
             )
             .on_hover(&Hover::from(format!(
                 "{} has no code for: {characters}.\n\n\
@@ -1661,8 +1690,12 @@ fn show_nmea_payload(ui: &mut egui::Ui, entry: &mut ScheduleDraft) -> bool {
         changed |= entry.nmea_live_millis != millis_before;
 
         if entry.nmea_live_time && !supports_live_time {
-            ui.colored_label(theme_palette(ui).fault, "Unsupported sentence type")
-                .on_hover_text("Turn Live time off or choose a sentence with defined UTC fields.");
+            wiredata_ui::diagnostics::attention_label(
+                ui,
+                "Unsupported sentence type",
+                wiredata_ui::diagnostics::SignalTone::Fault,
+            )
+            .on_hover_text("Turn Live time off or choose a sentence with defined UTC fields.");
         }
     });
     ui.end_row();
@@ -1843,10 +1876,13 @@ fn show_message_preview(ui: &mut egui::Ui, analysis: &MessageDraftAnalysis) {
             MessagePreview::Text(text) | MessagePreview::Hex(text) => {
                 egui::RichText::new(text).monospace().into()
             }
-            MessagePreview::Invalid(error) => egui::RichText::new(format!("Invalid: {error}"))
-                .color(theme_palette(ui).fault)
-                .monospace()
-                .into(),
+            MessagePreview::Invalid(error) => wiredata_ui::diagnostics::attention_text(
+                ui,
+                &format!("Invalid: {error}"),
+                wiredata_ui::diagnostics::SignalTone::Fault,
+                Some(egui::TextStyle::Monospace.resolve(ui.style())),
+            )
+            .into(),
             MessagePreview::Incomplete => egui::RichText::new("(message is incomplete)")
                 .monospace()
                 .into(),
@@ -1918,10 +1954,13 @@ fn show_message_status(ui: &mut egui::Ui, state: MessageState, sent: u64) {
     ui.add_space(2.0);
     ui.separator();
     let palette = wiredata_ui::palette::active(ui);
-    let dot_color = match state {
-        MessageState::Active => palette.running,
-        MessageState::WaitingToOpen | MessageState::NotInRun => palette.warning,
-        MessageState::Dormant | MessageState::Idle => palette.idle,
+    let (glyph, dot_color) = match state {
+        MessageState::Active => (wiredata_ui::glyphs::RUNNING, palette.running),
+        MessageState::WaitingToOpen | MessageState::NotInRun => {
+            (wiredata_ui::glyphs::RECONNECTING, palette.warning)
+        }
+        MessageState::Dormant => (wiredata_ui::glyphs::LINE_LOW, palette.idle),
+        MessageState::Idle => (wiredata_ui::glyphs::STOPPED, palette.idle),
     };
     let state = state.word();
     // Tinted strip behind the status line. Blending the same accent into the
@@ -1935,7 +1974,14 @@ fn show_message_status(ui: &mut egui::Ui, state: MessageState, sent: u64) {
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.colored_label(dot_color, egui::RichText::new("\u{2022}").size(16.0));
+                // The state's own glyph at the size of every status glyph,
+                // so the shape says it as well as the colour (ADR-085).
+                wiredata_ui::glyphs::paint_glyph(
+                    ui,
+                    glyph,
+                    wiredata_ui::glyphs::glyph_size(glyph),
+                    dot_color,
+                );
                 ui.label(egui::RichText::new(state).strong());
                 ui.separator();
                 ui.label(

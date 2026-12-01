@@ -3315,6 +3315,26 @@ request). Pop-out windows are not restored.
 **Consequences:** Both programs open where they were. The spec says nothing on
 window geometry, so it needs no change.
 
+## ADR-092 — A state's colour goes on its symbol, never on the words
+
+**Status:** Accepted 2026-12-01. The same rule as talker ADR-085.
+
+**Context:** Listener and Linemon drew banners, a channel's error and warning
+lines, the diagnostics headline and log, and Linemon's status line wholly in the
+warning or fault colour. Talker's status bar showed the words were hard to read
+that way, and colour alone must never carry a state.
+
+**Decision:** As talker ADR-085: the ⚠ or status glyph carries the colour, at the
+status glyphs' size, and the words are in the text colour, through
+`wiredata-ui`'s `attention_text` and `attention_label`. The diagnostics log's
+⚠ stays at text size, like talker's log.
+
+**Boundary:** Backgrounds, borders and the channel rows' glyphs are unchanged;
+the rows already coloured only the glyph.
+
+**Consequences:** Listener, Linemon and talker draw an attention line the same
+way.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_

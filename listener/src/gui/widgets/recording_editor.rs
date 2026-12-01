@@ -8,7 +8,6 @@ use crate::config::ChannelConfig;
 use crate::record::{effective_overwrite, FileRotationPolicy, OverwritePolicy};
 
 use wiredata_ui::hover::{Hover, ShowHover};
-use wiredata_ui::palette::active as palette;
 
 /// The shared destination / overwrite / rotation controls for a recording (§55–§59),
 /// used by both the Raw and Display editors (their config structs carry the same
@@ -55,9 +54,10 @@ fn recording_file_fields(
         }
     });
     if destination.is_none() {
-        ui.label(
-            egui::RichText::new("⚠ set a destination — recording won't start without one")
-                .color(palette(ui).warning),
+        wiredata_ui::diagnostics::attention_label(
+            ui,
+            "set a destination — recording won't start without one",
+            wiredata_ui::diagnostics::SignalTone::Warning,
         );
     }
     // With rotation on, each period gets a fresh file, so "Refuse" makes no

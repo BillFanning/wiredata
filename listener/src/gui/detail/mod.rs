@@ -248,7 +248,11 @@ impl ListenerApp {
             (None, None) => None,
         };
         if let Some(text) = text {
-            ui.add(egui::Label::new(egui::RichText::new(text).color(palette(ui).fault)).wrap());
+            wiredata_ui::diagnostics::attention_label(
+                ui,
+                &text,
+                wiredata_ui::diagnostics::SignalTone::Fault,
+            );
         }
         // Configure sits right under Start and Stop (and the start error, which
         // says why the button above failed), as in talker, so what a Start
@@ -368,7 +372,8 @@ impl ListenerApp {
         struct DiagView {
             headline_level: &'static str,
             headline: String,
-            headline_color: egui::Color32,
+            /// The headline's tone, or `None` before the first diagnostic.
+            headline_tone: Option<wiredata_ui::diagnostics::SignalTone>,
             counts: (usize, usize, usize),
             /// The full diagnostics log, chronological (oldest → newest) — the
             /// per-snapshot cache from the view-model (an O(1) `Rc` clone per
@@ -400,28 +405,24 @@ impl ListenerApp {
         // headline so the section doesn't pop into existence on the first entry.
         // The headline is the latest entry, so the newest diagnostic leads — a fresh
         // INFO supersedes an older ERROR, and a just-recorded fault (newest) leads.
-        let (headline_level, headline, headline_color) = match entries.last() {
+        let (headline_level, headline, headline_tone) = match entries.last() {
             Some(d) => {
-                let (level, color) = match d.severity {
+                use wiredata_ui::diagnostics::SignalTone;
+                let (level, tone) = match d.severity {
                     // The headline already prints its level, so INFO is the
-                    // baseline the other two are read against — body text, not
-                    // an accent of its own.
-                    DiagnosticSeverity::Event => ("INFO", ui.visuals().text_color()),
-                    DiagnosticSeverity::Warning => ("WARN", palette(ui).warning),
-                    DiagnosticSeverity::Error => ("ERROR", palette(ui).fault),
+                    // baseline the other two are read against: unmarked.
+                    DiagnosticSeverity::Event => ("INFO", SignalTone::Neutral),
+                    DiagnosticSeverity::Warning => ("WARN", SignalTone::Warning),
+                    DiagnosticSeverity::Error => ("ERROR", SignalTone::Fault),
                 };
-                (level, d.message.clone(), color)
+                (level, d.message.clone(), Some(tone))
             }
-            None => (
-                "",
-                "no diagnostics yet".to_string(),
-                ui.visuals().weak_text_color(),
-            ),
+            None => ("", "no diagnostics yet".to_string(), None),
         };
         let dv = DiagView {
             headline_level,
             headline,
-            headline_color,
+            headline_tone,
             counts,
             entries,
         };
@@ -438,7 +439,7 @@ impl ListenerApp {
             } else {
                 format!("{}  {}", dv.headline_level, headline_phrase(&dv.headline))
             };
-            let headline_color = dv.headline_color;
+            let headline_tone = dv.headline_tone;
             let diag_id = ui.make_persistent_id(("diagnostics", id));
             egui::collapsing_header::CollapsingState::load_with_default_open(
                 ui.ctx(),
@@ -449,10 +450,14 @@ impl ListenerApp {
                 let (e, w, x) = dv.counts;
                 ui.label("Diagnostics");
                 ui.label(egui::RichText::new(format!("({e} info · {w} warn · {x} err)")).weak());
-                ui.add(
-                    egui::Label::new(egui::RichText::new(headline).color(headline_color))
-                        .truncate(),
-                );
+                // The level's colour is on the ⚠, not the words (ADR-092).
+                let headline: egui::WidgetText = match headline_tone {
+                    Some(tone) => {
+                        wiredata_ui::diagnostics::attention_text(ui, &headline, tone, None).into()
+                    }
+                    None => egui::RichText::new(headline).weak().into(),
+                };
+                ui.add(egui::Label::new(headline).truncate());
             })
             .body(|ui| {
                 ui.horizontal(|ui| {
@@ -476,16 +481,27 @@ impl ListenerApp {
                         let mut shown = 0usize;
                         let zone = jiff::tz::TimeZone::system();
                         for d in dv.entries.iter().rev() {
-                            let (enabled, color, level) = match d.severity {
-                                DiagnosticSeverity::Event => {
-                                    (self.show_info, ui.visuals().weak_text_color(), "INFO ")
-                                }
-                                DiagnosticSeverity::Warning => {
-                                    (self.show_warn, palette(ui).warning, "WARN ")
-                                }
-                                DiagnosticSeverity::Error => {
-                                    (self.show_error, palette(ui).fault, "ERROR")
-                                }
+                            // A warning or an error leads with a ⚠ in its
+                            // colour; the words are in the text colour (ADR-092).
+                            let (enabled, mark, color, level) = match d.severity {
+                                DiagnosticSeverity::Event => (
+                                    self.show_info,
+                                    None,
+                                    ui.visuals().weak_text_color(),
+                                    "INFO ",
+                                ),
+                                DiagnosticSeverity::Warning => (
+                                    self.show_warn,
+                                    Some(palette(ui).warning),
+                                    ui.visuals().text_color(),
+                                    "WARN ",
+                                ),
+                                DiagnosticSeverity::Error => (
+                                    self.show_error,
+                                    Some(palette(ui).fault),
+                                    ui.visuals().text_color(),
+                                    "ERROR",
+                                ),
                             };
                             if !enabled {
                                 continue;
@@ -497,19 +513,28 @@ impl ListenerApp {
                             shown += 1;
                             // Wrap long entries so the full message stays readable
                             // (a plain colored_label was clipped at the pane edge).
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(format!(
-                                        "{:02}:{:02}:{:02}.{:03}  {level}  {msg}",
-                                        dt.hour(),
-                                        dt.minute(),
-                                        dt.second(),
-                                        dt.subsec_nanosecond() / 1_000_000
-                                    ))
-                                    .color(color),
-                                )
-                                .wrap(),
+                            let font = egui::TextStyle::Body.resolve(ui.style());
+                            let format = |color| egui::text::TextFormat {
+                                font_id: font.clone(),
+                                color,
+                                ..egui::text::TextFormat::default()
+                            };
+                            let mut job = egui::text::LayoutJob::default();
+                            if let Some(mark) = mark {
+                                job.append("\u{26A0} ", 0.0, format(mark));
+                            }
+                            job.append(
+                                &format!(
+                                    "{:02}:{:02}:{:02}.{:03}  {level}  {msg}",
+                                    dt.hour(),
+                                    dt.minute(),
+                                    dt.second(),
+                                    dt.subsec_nanosecond() / 1_000_000
+                                ),
+                                0.0,
+                                format(color),
                             );
+                            ui.add(egui::Label::new(job).wrap());
                         }
                         if shown == 0 {
                             ui.label(egui::RichText::new("no diagnostics match the filter").weak());
@@ -596,8 +621,10 @@ impl ListenerApp {
         // On its own line and wrapped: in the Name row it ran past this column
         // into the recording block beside it.
         if let Some(problem) = self.name_problem {
-            ui.add(
-                egui::Label::new(egui::RichText::new(problem).color(palette(ui).warning)).wrap(),
+            wiredata_ui::diagnostics::attention_label(
+                ui,
+                problem,
+                wiredata_ui::diagnostics::SignalTone::Warning,
             );
         }
         let reconnect = self.state.channel(id).and_then(|v| v.reconnect);

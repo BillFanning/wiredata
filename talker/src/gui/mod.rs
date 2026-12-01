@@ -1630,18 +1630,25 @@ impl TalkerApp {
                 let retrying = count(&[ChannelPhase::Retrying]);
                 let idle = (0..total).filter(|&i| self.sup.sends_nothing(i)).count();
                 let palette = wiredata_ui::palette::active(ui);
-                let color = if retrying + starting > 0 {
-                    palette.warning
+                let (glyph, color) = if retrying + starting > 0 {
+                    (wiredata_ui::glyphs::RECONNECTING, palette.warning)
                 } else if sending > 0 {
-                    palette.running
+                    (wiredata_ui::glyphs::RUNNING, palette.running)
                 } else {
-                    palette.idle
+                    (wiredata_ui::glyphs::STOPPED, palette.idle)
                 };
                 // The colour is on the dot only. The words are in the theme's
                 // text colour: drawn in the state's colour they were too faint
                 // to read, and they carry the state without it (raised in a
                 // hand check on 2026-11-30).
-                ui.colored_label(color, "\u{2022}");
+                // The state's glyph at the size of every status glyph; it was a
+                // small bullet (ADR-085).
+                wiredata_ui::glyphs::paint_glyph(
+                    ui,
+                    glyph,
+                    wiredata_ui::glyphs::glyph_size(glyph),
+                    color,
+                );
                 ui.label(widgets::run_summary(
                     total, sending, idle, starting, retrying,
                 ));
@@ -1991,15 +1998,8 @@ impl TalkerApp {
                     .auto_shrink([false, false])
                     .show_rows(ui, row_h, visible.len(), |ui, range| {
                         for &(line, level) in &visible[range] {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(line)
-                                        .monospace()
-                                        .color(level_color(ui, level)),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(line);
+                            ui.add(egui::Label::new(log_line(ui, line, level)).truncate())
+                                .on_hover_text(line);
                         }
                     });
             });
@@ -2162,23 +2162,38 @@ fn log_level_label(level: LogLevel) -> &'static str {
 /// background. INFO follows the theme's body text. DEBUG / TRACE are
 /// muted greys, lightened on dark and darkened on light so they
 /// stay legible and still read as "less important than INFO".
-fn level_color(ui: &egui::Ui, level: tracing::Level) -> egui::Color32 {
+/// One log line as the pane draws it. An ERROR or WARN line leads with a ⚠
+/// in its level's colour, and its words are in the text colour: the whole line
+/// in red or amber was too faint to read, and told the level by colour
+/// (ADR-085). The ⚠ is at text size, not enlarged like other status glyphs, so
+/// every row keeps the one height the pane's virtual scrolling needs. Below
+/// INFO the line recedes; INFO is the baseline the others are read against.
+fn log_line(ui: &egui::Ui, line: &str, level: tracing::Level) -> egui::text::LayoutJob {
     let palette = wiredata_ui::palette::active(ui);
-    match level {
-        // The same red as every other "something is wrong" in both apps: a log
-        // line reporting a fault should not be a second shade of it.
-        tracing::Level::ERROR => palette.fault,
-        tracing::Level::WARN => palette.warning,
-        // Below INFO the level is context, not signal, so it recedes rather
-        // than taking an accent of its own. DEBUG and TRACE share one faded
-        // colour deliberately: every line already prints its level (the format
-        // is `[time] [LEVEL] message`), so the word tells them apart and two
-        // near-identical greys bought nothing but a pair to keep distinct.
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let format = |color| egui::text::TextFormat {
+        font_id: font.clone(),
+        color,
+        ..egui::text::TextFormat::default()
+    };
+    let mark = match level {
+        // The same red as every other "something is wrong" in both apps.
+        tracing::Level::ERROR => Some(palette.fault),
+        tracing::Level::WARN => Some(palette.warning),
+        _ => None,
+    };
+    let words = match level {
+        // DEBUG and TRACE share one faded colour: every line prints its level,
+        // so the word tells them apart.
         tracing::Level::DEBUG | tracing::Level::TRACE => ui.visuals().weak_text_color(),
-        // INFO: the theme's body text colour — this line is the baseline the
-        // others are read against, so it takes no accent at all.
         _ => ui.visuals().text_color(),
+    };
+    let mut job = egui::text::LayoutJob::default();
+    if let Some(mark) = mark {
+        job.append("\u{26A0} ", 0.0, format(mark));
     }
+    job.append(line, 0.0, format(words));
+    job
 }
 
 #[cfg(test)]
@@ -2305,7 +2320,8 @@ mod tests {
         );
     }
 
-    /// Log severities come from the shared palette, in both themes.
+    /// Log severities come from the shared palette, in both themes, on the
+    /// mark and never on the words.
     ///
     /// They used to be six hardcoded literals, so "error" in the log panel was a
     /// different red from "faulted" everywhere else. INFO is the exception by
@@ -2322,21 +2338,24 @@ mod tests {
             });
             let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let palette = wiredata_ui::palette::active(ui);
-                assert_eq!(level_color(ui, tracing::Level::ERROR), palette.fault);
-                assert_eq!(level_color(ui, tracing::Level::WARN), palette.warning);
-                assert_eq!(
-                    level_color(ui, tracing::Level::INFO),
-                    ui.visuals().text_color(),
-                    "INFO is the baseline, not an accent"
-                );
+                // ERROR and WARN: the ⚠ carries the level's colour, the words
+                // the text colour (ADR-085).
+                for (level, mark) in [
+                    (tracing::Level::ERROR, palette.fault),
+                    (tracing::Level::WARN, palette.warning),
+                ] {
+                    let job = log_line(ui, "line", level);
+                    assert_eq!(job.sections.len(), 2);
+                    assert_eq!(job.sections[0].format.color, mark);
+                    assert_eq!(job.sections[1].format.color, ui.visuals().text_color());
+                }
+                let info = log_line(ui, "line", tracing::Level::INFO);
+                assert_eq!(info.sections.len(), 1, "INFO is the baseline, unmarked");
+                assert_eq!(info.sections[0].format.color, ui.visuals().text_color());
                 // Below INFO the theme supplies the emphasis, not the palette.
                 for below in [tracing::Level::DEBUG, tracing::Level::TRACE] {
-                    assert_eq!(level_color(ui, below), ui.visuals().weak_text_color());
-                }
-                // Only the two that mean something take an accent.
-                for accented in [tracing::Level::ERROR, tracing::Level::WARN] {
-                    assert_ne!(level_color(ui, accented), ui.visuals().text_color());
-                    assert_ne!(level_color(ui, accented), ui.visuals().weak_text_color());
+                    let job = log_line(ui, "line", below);
+                    assert_eq!(job.sections[0].format.color, ui.visuals().weak_text_color());
                 }
             });
         }
