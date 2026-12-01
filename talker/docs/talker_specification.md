@@ -1,12 +1,13 @@
 # Talker — Program Specification
-**Version:** 2.6.8
+**Version:** 2.6.9
 **Language:** Rust
 **Target Platforms:** Windows, macOS, Linux
 
-Revision note (2026-11-30) — the window's place:
+Revision note (2026-11-30) — a channel with nothing to send:
 
-- **§3.2 (ADR-084)** — the window opens where it was when it closed, with its
-  size and maximized state, placed before it is shown so it does not move.
+- **§3.2, §8.1** — a running channel whose messages are all dormant reads
+  "running, nothing to send", and the status bar counts it so. The status
+  bar's words are in the text colour, with the state's colour on the dot.
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -452,7 +453,9 @@ The **detail pane** (right) shows the selected channel:
   again. A failed open is retried at the open pace (§4.1), keeps the open error
   and its port and data-bits hints on screen, and is logged as one warning for
   the episode, which is what the channel row counts. The status bar counts
-  channels running, starting and retrying apart. Each message's status strip
+  channels running, starting and retrying apart, and says how many of the
+  running ones have nothing to send. Its words are in the text colour, with the
+  state's colour on the dot before them. Each message's status strip
   says Waiting to open. A change made to the interface or an interval before the
   open is not sent to the channel; it stays pending, and Apply & Restart applies
   it. Stop ends the waiting. Once the interface opens, the error clears and
@@ -1017,7 +1020,7 @@ Each channel runs a **priority-queue scheduler**. Each message within the channe
 - When two messages are due at the same time, they fire in list order (the order in which they appear in the message list for that channel).
 - **After a stall** (a blocked send, the machine sleeping), a message that is more than one interval overdue fires **once**, then its next-fire-time jumps forward to the first grid point (`previous-fire-time + k·interval`) still in the future. Missed intervals are skipped, not burst out back-to-back: talker generates test cadence, so a receiver should see the rate resume, not a flood catching up the count.
 
-**Interval = 0 (dormant):** A message with interval = 0 is excluded from the queue and does not send. Changing a message's interval to 0 while the channel is running removes it from the queue immediately; other messages are unaffected and the channel continues running.
+**Interval = 0 (dormant):** A message with interval = 0 is excluded from the queue and does not send. Changing a message's interval to 0 while the channel is running removes it from the queue immediately; other messages are unaffected and the channel continues running. A running channel whose messages are all dormant sends nothing: its status reads "running, nothing to send", and the status bar counts it as running with nothing to send.
 
 **Live interval changes:** When a message's interval is changed to a non-zero value
 while the channel is running, it is removed from the queue and re-inserted at

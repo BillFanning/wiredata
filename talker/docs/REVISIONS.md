@@ -15,6 +15,11 @@ the specification, the specification is right and this is history.
 
 ## Specification
 
+Revision note (2026-11-30) — the window's place:
+
+- **§3.2 (ADR-084)** — the window opens where it was when it closed, with its
+  size and maximized state, placed before it is shown so it does not move.
+
 Revision note (2026-11-30) — the core redesign's talker steps:
 
 - **§3.1, §4.1 (ADR-078)** — one check decides whether a channel can run, for
