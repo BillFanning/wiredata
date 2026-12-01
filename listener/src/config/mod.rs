@@ -1231,7 +1231,6 @@ byte_limit = 65536
 mode = "Hex"
 encoding = "Ascii"
 character_rendering = "Token"
-wrapping = "Wrap"
 font_size = 15.0
 "#;
 
@@ -1240,7 +1239,6 @@ font_size = 15.0
             mode: crate::display::DisplayMode::Hex,
             encoding: crate::display::DisplayEncoding::Ascii,
             character_rendering: crate::display::CharacterRendering::Token,
-            wrapping: crate::display::WrappingMode::Wrap,
             font_size: Some(15.0),
             ..DisplayViewConfig::default()
         }
@@ -1270,9 +1268,9 @@ actions = [{ kind = "PauseDisplay", view = 0 }, { kind = "Notify", severity = "E
     fn an_old_profile_with_several_views_keeps_the_first_and_warns() {
         let views = format!(
             "{HEX_VIEW}\n[[channels.display.views]]\nmode = \"Raw\"\nencoding = \"Utf8\"\n\
-             character_rendering = \"Native\"\nwrapping = \"NoWrap\"\n\n\
+             character_rendering = \"Native\"\n\n\
              [[channels.display.views]]\nmode = \"Rendered\"\nencoding = \"Utf8\"\n\
-             character_rendering = \"Glyph\"\nwrapping = \"NoWrap\"\n"
+             character_rendering = \"Glyph\"\n"
         );
         let (profile, warnings) =
             Profile::from_toml_with_warnings(&old_profile(&views, "")).unwrap();
@@ -1347,9 +1345,9 @@ actions = [{ kind = "PauseDisplay", view = 1 }, { kind = "Notify", severity = "E
     fn an_old_profile_default_display_is_upgraded_too() {
         let text =
             "schema_version = 3\nname = \"d\"\n\n[[defaults.display.views]]\nmode = \"Hex\"\n\
-             encoding = \"Ascii\"\ncharacter_rendering = \"Token\"\nwrapping = \"Wrap\"\n\
+             encoding = \"Ascii\"\ncharacter_rendering = \"Token\"\n\
              font_size = 15.0\n\n[[defaults.display.views]]\nmode = \"Raw\"\n\
-             encoding = \"Utf8\"\ncharacter_rendering = \"Native\"\nwrapping = \"NoWrap\"\n";
+             encoding = \"Utf8\"\ncharacter_rendering = \"Native\"\n";
         let (profile, warnings) = Profile::from_toml_with_warnings(text).unwrap();
         assert_eq!(profile.defaults.display.unwrap().view, hex_view());
         assert!(

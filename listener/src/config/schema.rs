@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::{ChannelKind, ChannelName, StableConfigId, TimestampConfig};
 use crate::diagnostics::DiagnosticSeverity;
-use crate::display::{CharacterRendering, DisplayEncoding, DisplayMode, WrappingMode};
+use crate::display::{CharacterRendering, DisplayEncoding, DisplayMode};
 use crate::record::{FileRotationPolicy, OverwritePolicy};
 use crate::transport::udp::UdpMode;
 
@@ -198,9 +198,6 @@ pub struct DisplayViewConfig {
     /// `foreground_color`, which it never was (LC-4); that key still reads.
     #[serde(default, alias = "foreground_color")]
     pub color_scheme: Option<String>,
-    #[serde(default)]
-    pub background_color: Option<String>,
-    pub wrapping: WrappingMode,
     /// Byte grouping/spacing for the Hex view (§45). Ignored by the other display
     /// modes. `#[serde(default)]` so profiles written before this field round-trip.
     #[serde(default)]
@@ -208,8 +205,8 @@ pub struct DisplayViewConfig {
 }
 
 impl Default for DisplayViewConfig {
-    /// Raw bytes as UTF-8, control characters as control pictures (␊), no
-    /// wrapping (§78, ADR-075).
+    /// Raw bytes as UTF-8, control characters as control pictures (␊)
+    /// (§78, ADR-075).
     fn default() -> Self {
         Self {
             mode: DisplayMode::Raw,
@@ -218,8 +215,6 @@ impl Default for DisplayViewConfig {
             font: None,
             font_size: None,
             color_scheme: None,
-            background_color: None,
-            wrapping: WrappingMode::NoWrap,
             hex_grouping: HexGrouping::default(),
         }
     }

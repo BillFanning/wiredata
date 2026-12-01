@@ -43,7 +43,9 @@ pub fn build_display_view(config: &DisplayViewConfig) -> DisplayView {
         mode: config.mode,
         encoding: config.encoding,
         character_rendering: config.character_rendering,
-        wrapping: config.wrapping,
+        // The view wraps to its pane, and a recording is never hard-wrapped
+        // (ADR-018), so no setting chooses this (ADR-090).
+        wrapping: crate::display::WrappingMode::NoWrap,
         wrap_width: None,
         hex_separator: " ".to_string(),
         hex_bytes_per_group: hex_bytes_per_group(config),

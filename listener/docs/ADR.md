@@ -3269,10 +3269,13 @@ recorded another. The colour scheme was stored under `foreground_color`.
   back, so the screen and the `.disp` agree (§54, ADR-018).
 - The colour scheme's key is `color_scheme`; `foreground_color` still reads.
 
-**Boundary:** The window has no control for the encoding; a profile sets it. The
-`wrapping` and `background_color` keys still have no effect, and are left for a
-decision, since every saved profile carries `wrapping` and removing it would make
-the strict loader (ADR-048) refuse them all.
+- `wrapping` and `background_color` are removed. Neither had any effect: the
+  view always wraps to its pane, a recording is never hard-wrapped, and the
+  colour scheme sets the background. Decided 2026-11-30, knowing that the strict
+  loader (ADR-048) refuses a saved profile carrying them until it is saved
+  again; no profiles are in use yet.
+
+**Boundary:** The window has no control for the encoding; a profile sets it.
 
 **Alternatives considered:**
 

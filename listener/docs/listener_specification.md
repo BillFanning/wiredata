@@ -13,7 +13,9 @@ Revision note (2026-11-30) — the core redesign's listener steps:
   `match_limit_hits` in the stats, the snapshot and the run summary.
 - **§78 (ADR-090).** The view decodes with the profile's encoding, as the
   Display recording does, and the colour scheme's key is `color_scheme`;
-  `foreground_color` still reads.
+  `foreground_color` still reads. `wrapping` and `background_color` are gone:
+  they had no effect, and a profile that has them is refused until it is saved
+  again.
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -867,7 +869,7 @@ Raw Display shall:
 - Not perform whitespace expansion.
 - Display all bytes using configured character rendering.
 - Allow the space character to be replaced by glyph or escape sequence.
-- Wrap at the display boundary when wrapping is enabled.
+- Wrap at the display boundary. A recording is never hard-wrapped (ADR-018).
 - Not insert structure of its own (no synthesized boundaries or separators).
 
 Raw Display is intended for forensic inspection.
@@ -1747,8 +1749,6 @@ struct DisplayViewConfig {
     font: Option<String>,
     color_scheme: Option<String>,      // the scheme's name; read from the
                                        //   former foreground_color key too
-    background_color: Option<String>,
-    wrapping: WrappingMode,
     hex_grouping: HexGrouping,         // §45
 }
 ```
@@ -3232,7 +3232,7 @@ A user shall be able to:
 
 - View Raw, Rendered, and Hex display modes.
 - Switch a Channel's one view among those modes (§48).
-- Configure font, foreground color, background color, wrapping, and character rendering.
+- Configure font, colour scheme, and character rendering.
 - Pause and Resume display without affecting reception or recording.
 
 Raw Display shall show actual data only and shall not insert structure of its own.

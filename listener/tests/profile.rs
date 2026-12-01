@@ -126,13 +126,11 @@ mode = "Unicast"
 mode = "Hex"
 encoding = "Ascii"
 character_rendering = "Token"
-wrapping = "NoWrap"
 
 [[channels.display.views]]
 mode = "Raw"
 encoding = "Utf8"
 character_rendering = "Native"
-wrapping = "NoWrap"
 
 [channels.retention]
 byte_limit = 65536
