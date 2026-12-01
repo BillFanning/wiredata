@@ -10,6 +10,8 @@
 //! The crate owns only that mechanism, plus rotation. It never deletes a log
 //! file (talker ADR-069). What is logged, its level and format, the folder and
 //! file prefix, and how any of it is presented stay in the applications.
+// Tests start and join threads freely; the rule is for shipped code (clippy.toml).
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 use std::{
     io::{self, Write},
@@ -1003,17 +1005,33 @@ impl FileSinkGuard {
         match self.done.recv_timeout(limit) {
             Ok(result) => {
                 // The result is the worker's last act, so this join is immediate.
-                let _ = thread.join();
-                result.map_or(ShutdownOutcome::Clean, ShutdownOutcome::FinalWriteFailed)
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a panic is the WorkerPanicked outcome"
+                )]
+                let joined = thread.join();
+                match joined {
+                    Ok(()) => {
+                        result.map_or(ShutdownOutcome::Clean, ShutdownOutcome::FinalWriteFailed)
+                    }
+                    Err(_) => ShutdownOutcome::WorkerPanicked,
+                }
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 drop(thread);
                 ShutdownOutcome::TimedOut
             }
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => match thread.join() {
-                Ok(()) => ShutdownOutcome::Clean,
-                Err(_) => ShutdownOutcome::WorkerPanicked,
-            },
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a panic is the WorkerPanicked outcome"
+                )]
+                let joined = thread.join();
+                match joined {
+                    Ok(()) => ShutdownOutcome::Clean,
+                    Err(_) => ShutdownOutcome::WorkerPanicked,
+                }
+            }
         }
     }
 }

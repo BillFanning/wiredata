@@ -1850,7 +1850,19 @@ impl BridgeHandle {
         // anyway. `blocking_send` is correct from this (non-async) UI thread.
         let _ = self.commands.blocking_send(UiCommand::Shutdown);
         if let Some(handle) = self.runtime_thread.take() {
-            let _ = handle.join();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a panic of the runtime thread is logged below"
+            )]
+            let joined = handle.join();
+            if let Err(payload) = joined {
+                let why = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "no message".to_owned());
+                tracing::error!("the runtime thread stopped unexpectedly ({why})");
+            }
         }
     }
 }

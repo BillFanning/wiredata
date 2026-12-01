@@ -630,7 +630,22 @@ impl TalkerSupervisor {
             .name(thread_name)
             .spawn(move || {
                 for pred in predecessors {
-                    let _ = pred.join();
+                    // Nothing else sees the previous run's thread end: it was
+                    // handed here to join, so a panic is reported here.
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "a predecessor's panic is logged below"
+                    )]
+                    let joined = pred.join();
+                    if let Err(payload) = joined {
+                        tracing::error!(
+                            channel,
+                            "channel {}: the previous run's sending thread stopped \
+                             unexpectedly ({})",
+                            who.label,
+                            runner::panic_message(payload.as_ref())
+                        );
+                    }
                 }
                 let observer =
                     runner::RunnerObserver::new(status_tx, policy).with_control(control_tx);
@@ -886,7 +901,18 @@ impl TalkerSupervisor {
                 for _ in runner.status_rx.try_iter() {}
             }
             for finished in waiting.extract_if(.., |runner| runner.thread.is_finished()) {
-                let _ = finished.thread.join();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a runner's panic during the close is logged below"
+                )]
+                let joined = finished.thread.join();
+                if let Err(payload) = joined {
+                    tracing::error!(
+                        "a channel's sending thread stopped unexpectedly as the window \
+                         closed ({})",
+                        runner::panic_message(payload.as_ref())
+                    );
+                }
             }
             if waiting.is_empty() || Instant::now() >= deadline {
                 break;
@@ -1021,7 +1047,12 @@ fn reap_finished_runner(
     tally: &mut InternalFaultTally,
     label: &str,
 ) -> Option<String> {
-    let payload = thread.join().err()?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the panic is this function's report"
+    )]
+    let joined = thread.join();
+    let payload = joined.err()?;
     let why = runner::panic_message(payload.as_ref());
     let line = tally.report(
         label,

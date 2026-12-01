@@ -1,0 +1,9 @@
+# Core redesign step 9: a thread is started through std::thread::Builder,
+# whose failure is an error rather than a panic, and joined only where the
+# outcome is handled. A join that dropped a panic with `let _` reported a
+# dead channel as healthy (TG-5). Each join site carries an `expect` naming
+# how its panic is reported; tests are exempt at each crate's root.
+disallowed-methods = [
+    { path = "std::thread::spawn", reason = "start a named thread with std::thread::Builder, whose failure is an error" },
+    { path = "std::thread::JoinHandle::join", reason = "a join must report a panic; mark the site with how it does" },
+]

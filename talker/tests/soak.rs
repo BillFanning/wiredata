@@ -12,6 +12,7 @@
 //! 600+). Assertions are chosen to stay meaningful at any duration: exactness
 //! claims are exact (totals at rest), cadence claims are generous fractions
 //! (a loaded CI VM legitimately misses sends under the stall policy).
+#![allow(clippy::disallowed_methods)] // a test starts and joins threads freely
 
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

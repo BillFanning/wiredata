@@ -24,6 +24,8 @@
 //!
 //! What each request means for the application — its graceful stop, its time
 //! limits, what it prints — stays in the application.
+// Tests start and join threads freely; the rule is for shipped code (clippy.toml).
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex};

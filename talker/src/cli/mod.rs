@@ -539,7 +539,12 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
         // (TG-5): its channel is down, named in the summary, and the run is
         // degraded.
         for (id, handle) in handles {
-            if let Err(payload) = handle.join() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "a runner's panic is reported in the health lines below"
+            )]
+            let joined = handle.join();
+            if let Err(payload) = joined {
                 let why = runner::panic_message(payload.as_ref());
                 tracing::error!(
                     channel = id.as_u64(),
