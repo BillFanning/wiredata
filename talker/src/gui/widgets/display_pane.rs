@@ -87,11 +87,37 @@ pub(in crate::gui) fn show_display_pane(
     queue: LiveUpdateQueueGauge,
 ) {
     let unacknowledged = dropped_updates > 0 && dismissed.showing(dropped_updates);
-    let heading = if unacknowledged {
-        egui::RichText::new(format!("Output  \u{26A0} {dropped_updates} dropped"))
-            .color(wiredata_ui::palette::active(ui).warning)
+    // The ⚠ carries the warning colour; the words stay in the text colour
+    // (ADR-085).
+    let heading: egui::WidgetText = if unacknowledged {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            "Output  ",
+            0.0,
+            egui::text::TextFormat {
+                font_id: font.clone(),
+                color: ui.visuals().text_color(),
+                valign: egui::Align::Center,
+                ..egui::text::TextFormat::default()
+            },
+        );
+        let marked = wiredata_ui::diagnostics::attention_text(
+            ui,
+            &format!("{dropped_updates} dropped"),
+            wiredata_ui::diagnostics::SignalTone::Warning,
+            Some(font),
+        );
+        for section in &marked.sections {
+            job.append(
+                &marked.text[section.byte_range.clone()],
+                section.leading_space,
+                section.format.clone(),
+            );
+        }
+        job.into()
     } else {
-        egui::RichText::new("Output")
+        egui::RichText::new("Output").into()
     };
     egui::CollapsingHeader::new(heading)
         .id_salt("output_pane")
