@@ -259,7 +259,8 @@ impl TalkerApp {
         let retry = telemetry
             .open_retry
             .filter(|_| phase == ChannelPhase::Retrying);
-        let (glyph, glyph_color, status_word) = lifecycle_indicator(phase, error.is_some(), pal);
+        let (glyph, glyph_color, status_word) =
+            lifecycle_indicator(phase, self.sup.sends_nothing(i), error.is_some(), pal);
         // A channel waiting to open says when it tries again (ADR-074).
         let status_word = retry.map_or_else(
             || status_word.to_owned(),

@@ -18,6 +18,8 @@ struct ChannelRow {
     summary: String,
     /// Where its run is (TR-3): only an open interface reads "running".
     phase: crate::core::supervisor::ChannelPhase,
+    /// Running, but every message has interval 0.
+    sends_nothing: bool,
     /// The channel's current error, if any — shown on the row so a fault
     /// on a non-selected channel is visible without opening it.
     error: Option<String>,
@@ -132,6 +134,7 @@ impl TalkerApp {
                     name: selection::channel_title(i + 1, &self.conn_drafts[i].name),
                     summary: interface_summary(&self.conn_drafts[i]),
                     phase: self.sup.phase(i),
+                    sends_nothing: self.sup.sends_nothing(i),
                     error: telemetry.and_then(|t| t.banner_error()).map(str::to_owned),
                     sent: telemetry.map(|t| t.total_count).unwrap_or_default(),
                     per_sec: self.views.get(i).map(|v| v.rate.per_sec).unwrap_or(0.0),
@@ -236,7 +239,7 @@ impl TalkerApp {
                     // shared symbol set as the detail header).
                     let base = egui::TextStyle::Body.resolve(ui.style()).size;
                     let (glyph, color, word) =
-                        lifecycle_indicator(row.phase, row.error.is_some(), pal);
+                        lifecycle_indicator(row.phase, row.sends_nothing, row.error.is_some(), pal);
                     let emphasis = selection::channel_row_emphasis(ui, selected);
                     let mut line1 = egui::text::LayoutJob::default();
                     line1.append(
@@ -353,7 +356,8 @@ impl TalkerApp {
         for i in 0..self.conn_drafts.len() {
             let telemetry = self.sup.telemetry_ref(i);
             let error = telemetry.is_some_and(|t| t.banner_error().is_some());
-            let (glyph, color, _) = lifecycle_indicator(self.sup.phase(i), error, pal);
+            let (glyph, color, _) =
+                lifecycle_indicator(self.sup.phase(i), self.sup.sends_nothing(i), error, pal);
             let selected = self.selected == Some(i);
             let text = egui::RichText::new(glyph)
                 .color(color)

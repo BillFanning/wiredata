@@ -15,13 +15,20 @@ use crate::core::supervisor::ChannelPhase;
 /// Only an open interface reads "running" (TR-3). A channel on but not
 /// sending yet shows listener's reconnecting glyph, and its word says why:
 /// waiting for the previous run, opening, or retrying (ADR-074).
+///
+/// A running channel whose messages all have interval 0 says "running,
+/// nothing to send": its interface is open, but nothing goes out.
 pub(in crate::gui) fn lifecycle_indicator(
     phase: ChannelPhase,
+    sends_nothing: bool,
     has_error: bool,
     pal: &wiredata_ui::palette::Palette,
 ) -> (&'static str, egui::Color32, &'static str) {
     use wiredata_ui::glyphs;
     match (phase, has_error) {
+        (ChannelPhase::Running, false) if sends_nothing => {
+            (glyphs::RUNNING, pal.running, "running, nothing to send")
+        }
         (ChannelPhase::WaitingForPrevious, _) => (
             glyphs::RECONNECTING,
             pal.warning,
@@ -55,9 +62,13 @@ pub(in crate::gui) fn retry_status_words(next_try_at: Instant, now: Instant) -> 
 /// starting (opening, or waiting for a previous run), and how many are
 /// retrying a failed open (ADR-074), each counted apart so "running" never
 /// includes a channel that has not opened yet (TR-3).
+///
+/// `idle` counts the running channels with nothing to send, which are also
+/// among `sending`.
 pub(in crate::gui) fn run_summary(
     total: usize,
     sending: usize,
+    idle: usize,
     starting: usize,
     retrying: usize,
 ) -> String {
@@ -67,6 +78,9 @@ pub(in crate::gui) fn run_summary(
         parts.push("All running".to_owned());
     } else if sending > 0 {
         parts.push(format!("{sending}/{total} running"));
+    }
+    if idle > 0 {
+        parts.push(format!("{idle} with nothing to send"));
     }
     if starting > 0 {
         parts.push(format!("{starting} starting"));
@@ -128,23 +142,26 @@ mod tests {
     fn lifecycle_indicator_maps_states_to_the_shared_glyph_set() {
         use wiredata_ui::glyphs;
         use wiredata_ui::palette::LIGHT;
-        let (g, c, w) = lifecycle_indicator(ChannelPhase::Running, false, &LIGHT);
+        let (g, c, w) = lifecycle_indicator(ChannelPhase::Running, false, false, &LIGHT);
         assert_eq!((g, w), (glyphs::RUNNING, "running"));
         assert_eq!(c, LIGHT.running);
         // Running with a live error: the ⚠ carries the alarm, the word stays
         // honest about the run state; the detail header prints the error below.
-        let (g, c, w) = lifecycle_indicator(ChannelPhase::Running, true, &LIGHT);
+        let (g, c, w) = lifecycle_indicator(ChannelPhase::Running, false, true, &LIGHT);
         assert_eq!((g, w), (glyphs::FAULT, "running"));
         assert_eq!(c, LIGHT.fault);
         // Waiting to open: listener's reconnecting glyph, and the word says so.
-        let (g, c, w) = lifecycle_indicator(ChannelPhase::Retrying, true, &LIGHT);
+        let (g, c, w) = lifecycle_indicator(ChannelPhase::Retrying, false, true, &LIGHT);
         assert_eq!((g, w), (glyphs::RECONNECTING, "retrying"));
         assert_eq!(c, LIGHT.warning);
-        let (g, _, w) = lifecycle_indicator(ChannelPhase::Stopped, true, &LIGHT);
+        let (g, _, w) = lifecycle_indicator(ChannelPhase::Stopped, false, true, &LIGHT);
         assert_eq!((g, w), (glyphs::FAULT, "faulted"));
-        let (g, c, w) = lifecycle_indicator(ChannelPhase::Stopped, false, &LIGHT);
+        let (g, c, w) = lifecycle_indicator(ChannelPhase::Stopped, false, false, &LIGHT);
         assert_eq!((g, w), (glyphs::STOPPED, "stopped"));
         assert_eq!(c, LIGHT.idle);
+        // Open, but every message has interval 0.
+        let (_, _, w) = lifecycle_indicator(ChannelPhase::Running, true, false, &LIGHT);
+        assert_eq!(w, "running, nothing to send");
     }
 
     /// TR-3: a channel started but not yet open read "running", so a
@@ -163,7 +180,7 @@ mod tests {
             (ChannelPhase::Retrying, "retrying"),
         ] {
             for error in [false, true] {
-                let (g, _, w) = lifecycle_indicator(phase, error, &LIGHT);
+                let (g, _, w) = lifecycle_indicator(phase, false, error, &LIGHT);
                 assert_eq!((g, w), (glyphs::RECONNECTING, word));
             }
         }
@@ -189,15 +206,26 @@ mod tests {
     /// as running.
     #[test]
     fn the_run_summary_counts_channels_not_yet_open_apart() {
-        assert_eq!(run_summary(2, 0, 0, 0), "\u{2022} Stopped");
-        assert_eq!(run_summary(0, 0, 0, 0), "\u{2022} Stopped", "no channels");
-        assert_eq!(run_summary(2, 2, 0, 0), "\u{2022} All running");
-        assert_eq!(run_summary(3, 2, 0, 0), "\u{2022} 2/3 running");
-        assert_eq!(run_summary(1, 0, 0, 1), "\u{2022} 1 retrying");
-        assert_eq!(run_summary(3, 1, 0, 1), "\u{2022} 1/3 running, 1 retrying");
-        assert_eq!(run_summary(2, 0, 1, 0), "\u{2022} 1 starting");
+        assert_eq!(run_summary(2, 0, 0, 0, 0), "\u{2022} Stopped");
         assert_eq!(
-            run_summary(3, 1, 1, 1),
+            run_summary(0, 0, 0, 0, 0),
+            "\u{2022} Stopped",
+            "no channels"
+        );
+        assert_eq!(
+            run_summary(1, 1, 1, 0, 0),
+            "\u{2022} All running, 1 with nothing to send"
+        );
+        assert_eq!(run_summary(2, 2, 0, 0, 0), "\u{2022} All running");
+        assert_eq!(run_summary(3, 2, 0, 0, 0), "\u{2022} 2/3 running");
+        assert_eq!(run_summary(1, 0, 0, 0, 1), "\u{2022} 1 retrying");
+        assert_eq!(
+            run_summary(3, 1, 0, 0, 1),
+            "\u{2022} 1/3 running, 1 retrying"
+        );
+        assert_eq!(run_summary(2, 0, 0, 1, 0), "\u{2022} 1 starting");
+        assert_eq!(
+            run_summary(3, 1, 0, 1, 1),
             "\u{2022} 1/3 running, 1 starting, 1 retrying"
         );
     }

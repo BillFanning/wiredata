@@ -1628,6 +1628,7 @@ impl TalkerApp {
                 let sending = count(&[ChannelPhase::Running]);
                 let starting = count(&[ChannelPhase::Opening, ChannelPhase::WaitingForPrevious]);
                 let retrying = count(&[ChannelPhase::Retrying]);
+                let idle = (0..total).filter(|&i| self.sup.sends_nothing(i)).count();
                 let palette = wiredata_ui::palette::active(ui);
                 let color = if retrying + starting > 0 {
                     palette.warning
@@ -1638,7 +1639,7 @@ impl TalkerApp {
                 };
                 ui.colored_label(
                     color,
-                    widgets::run_summary(total, sending, starting, retrying),
+                    widgets::run_summary(total, sending, idle, starting, retrying),
                 );
                 ui.separator();
                 let total_sent = (0..total)

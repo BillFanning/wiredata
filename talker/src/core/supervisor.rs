@@ -517,6 +517,17 @@ impl TalkerSupervisor {
         self.slots.get(i).is_some_and(|s| s.handle.is_some())
     }
 
+    /// Whether channel `i` runs with its interface open but has nothing to
+    /// send: every message of the run has interval 0, so none fires (§8.1).
+    /// "Running" alone said it was sending. A live interval change counts once
+    /// the runner has applied it.
+    pub fn sends_nothing(&self, i: usize) -> bool {
+        self.phase(i) == ChannelPhase::Running
+            && self
+                .applied_run_config(i)
+                .is_some_and(|run| run.messages.iter().all(|m| m.interval_ms == 0))
+    }
+
     /// Where channel `i`'s run is. An out-of-range index is
     /// [`ChannelPhase::Stopped`].
     pub fn phase(&self, i: usize) -> ChannelPhase {
@@ -2094,6 +2105,35 @@ mod tests {
         let _ = sup.stop(0);
         let mut samples = Vec::new();
         poll_until(&mut sup, &mut samples, |s| !s.any_draining());
+    }
+
+    /// A running channel whose messages all have interval 0 is open but
+    /// sends nothing, and says so; one message that fires is enough to send.
+    #[test]
+    fn a_channel_of_dormant_messages_sends_nothing() {
+        let sink = UdpSocket::bind("127.0.0.1:0").expect("bind UDP sink");
+        let interface =
+            InterfaceConfig::Udp(UdpConfig::unicast(sink.local_addr().expect("sink address")));
+        let mut sup = TalkerSupervisor::new(ObserverPolicy::sampled());
+        sup.push_slot();
+        sup.push_slot();
+        sup.start(0, "1", prepared(interface.clone(), vec![msg("AB", 0)]));
+        sup.start(
+            1,
+            "2",
+            prepared(interface, vec![msg("AB", 0), msg("CD", 1_000)]),
+        );
+        assert!(!sup.sends_nothing(0), "not running until it opens");
+        let mut samples = Vec::new();
+        poll_until(&mut sup, &mut samples, |s| {
+            s.phase(0) == ChannelPhase::Running && s.phase(1) == ChannelPhase::Running
+        });
+        assert!(sup.sends_nothing(0));
+        assert!(!sup.sends_nothing(1));
+        sup.stop(0);
+        sup.stop(1);
+        poll_until(&mut sup, &mut samples, |s| !s.any_draining());
+        assert!(!sup.sends_nothing(0), "a stopped channel is not running");
     }
 
     #[test]
