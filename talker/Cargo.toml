@@ -80,7 +80,11 @@ jiff = { workspace = true }
 # double-click of talker.exe into the GUI doesn't keep an empty console window.
 # talker-gui.exe never allocates one in the first place (windows subsystem).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Console",
+] }
 
 # The Windows version resource in each program (build.rs, listener ADR-080).
 [build-dependencies]

@@ -3351,6 +3351,42 @@ early. The line still covers every loss up to its claim.
 **Consequences:** The gap line lands within one queue's length of where the loss
 happened, and can be placed against the other lines by its time.
 
+## ADR-084 — The window opens where it was when it closed
+
+**Status:** Accepted 2026-11-30. Amends ADR-016's window lessons.
+
+**Context:** Talker opened at its default size and place on every launch.
+ADR-016 turned off eframe's `persist_window`, because eframe restores the saved
+geometry only after the window is shown, which made it jump visibly on every
+launch, and could restore a broken tiny geometry. He asked, in a hand check, for
+the window to open where it was when it closed.
+
+**Decision:** Talker records its own placement: the normal position and inner
+size, whether it was maximized, and the scale it was measured at. It writes them
+to `window-placement.txt` beside eframe's storage whenever eframe saves the GUI
+state, and at launch passes them to the window before it exists, so it opens
+there without moving. A minimized window's place is not recorded; a maximized
+one keeps its last normal place, to restore to. On Windows the saved place is
+used only if it is still at least partly on an attached monitor; otherwise the
+window opens at its saved size in the default place. A missing or damaged file
+opens the default window.
+
+**Boundary:** Window placement only. The profile, theme and zoom were already
+restored. Listener and Linemon still open at their defaults (listener ADR-019);
+the same mechanism would serve them, as a separate decision.
+
+**Alternatives considered:**
+
+- **Turn `persist_window` back on:** the jump on launch is the reason it was
+  turned off.
+- **Keep the placement in eframe's storage:** that storage is readable only once
+  the window exists, too late to open it in place.
+
+**Consequences:** On macOS and Linux the window manager decides whether a
+restored place is on screen. A placement is measured in logical points, so
+across monitors with different scaling the window may open slightly off its old
+place.
+
 ## Open questions
 
 The following decisions are deferred until the relevant module is written. They are recorded here so they are not forgotten and so the eventual decision (in a future ADR or commit) can reference the context.
