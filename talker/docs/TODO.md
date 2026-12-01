@@ -16,6 +16,15 @@ found again. Remove an item when it is done: the commit says what changed.
 
 ## GUI
 
+- [ ] **Every box that holds a value the program will refuse is marked the
+  same way.** Raised in a hand check on 2026-11-30: a UDP Destination holding
+  a wrong value was not highlighted, though Start was blocked. Talker marks only
+  some boxes with the red border (`red_bordered` in `gui::widgets::validation`,
+  seven boxes), each with its own rule, and listener marks none. Every box a
+  blocker or a refused Save can name should be marked from the same rule that
+  refuses it (the one check, ADR-078 and listener ADR-088), in both apps, so
+  what is marked and what is refused cannot disagree.
+
 - [ ] **Choices for a UDP destination.** The Destination box
   (`show_udp_destination`) is free text, prefilled with the first three
   numbers of this computer's LAN address. Asked for 2026-11-30: a dropdown
