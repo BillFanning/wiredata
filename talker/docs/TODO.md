@@ -16,6 +16,13 @@ found again. Remove an item when it is done: the commit says what changed.
 
 ## GUI
 
+- [ ] **Choices for a UDP destination.** The Destination box
+  (`show_udp_destination`) is free text, prefilled with the first three
+  numbers of this computer's LAN address. Asked for 2026-11-30: a dropdown
+  beside it offering this computer (`127.0.0.1` and its LAN addresses, from the
+  list the multicast interface choice already uses, `LocalAddress`) and the
+  destinations used recently. Needs a spec amendment to §4.1 first.
+
 - [ ] **A freeze not yet explained (Windows, FTDI).** On 2026-11-22 talker
   stopped responding while flow control was changed in both talker and Linemon
   during a CTS stall, over a null-modem pair. After it was force-closed, a
