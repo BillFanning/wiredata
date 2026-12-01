@@ -22,7 +22,7 @@ libfuzzer-sys = "0.4"
 toml = "1"
 nmea0183 = { path = "../nmea0183" }
 talker = { path = "../talker" }
-listener = { path = "../listener" }
+listener = { path = "../listener", features = ["recorder-model"] }
 
 [workspace]
 members = ["."]
@@ -58,6 +58,13 @@ bench = false
 [[bin]]
 name = "stream_match"
 path = "fuzz_targets/stream_match.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "recorder_state"
+path = "fuzz_targets/recorder_state.rs"
 test = false
 doc = false
 bench = false

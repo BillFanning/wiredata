@@ -2,13 +2,19 @@
 //! waits at a oneshot barrier: tests choose the actual I/O completion order.
 
 use listener::core::RecordError;
-use listener::record::{GapMark, OpenError, OpenRequest, RecordItem, RecorderWriter, SegmentSource};
+use listener::record::{
+    GapMark, OpenError, OpenRequest, RecordItem, RecorderWriter, SegmentSource,
+};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone)]
 pub struct Item(pub Vec<u8>);
-impl RecordItem for Item { fn byte_len(&self) -> usize { self.0.len() } }
+impl RecordItem for Item {
+    fn byte_len(&self) -> usize {
+        self.0.len()
+    }
+}
 
 pub enum WriteResult {
     Success,
@@ -32,19 +38,37 @@ pub struct Source {
 
 pub fn fixture() -> (Source, mpsc::UnboundedReceiver<Operation>) {
     let (tx, rx) = mpsc::unbounded_channel();
-    (Source { tx, disk: Arc::default(), cap: None }, rx)
+    (
+        Source {
+            tx,
+            disk: Arc::default(),
+            cap: None,
+        },
+        rx,
+    )
 }
 
-pub fn fault() -> RecordError { RecordError::Io(std::io::Error::other("scripted I/O failure")) }
+pub fn fault() -> RecordError {
+    RecordError::Io(std::io::Error::other("scripted I/O failure"))
+}
 
 #[async_trait::async_trait]
 impl SegmentSource<Item> for Source {
-    fn size_cap(&self) -> Option<u64> { self.cap }
-    async fn open(&mut self, request: OpenRequest) -> Result<Box<dyn RecorderWriter<Item>>, OpenError> {
+    fn size_cap(&self) -> Option<u64> {
+        self.cap
+    }
+    async fn open(
+        &mut self,
+        request: OpenRequest,
+    ) -> Result<Box<dyn RecorderWriter<Item>>, OpenError> {
         let (tx, rx) = oneshot::channel();
         self.tx.send(Operation::Open(request, tx)).unwrap();
         rx.await.unwrap()?;
-        Ok(Box::new(Writer { tx: self.tx.clone(), disk: self.disk.clone(), len: 0 }))
+        Ok(Box::new(Writer {
+            tx: self.tx.clone(),
+            disk: self.disk.clone(),
+            len: 0,
+        }))
     }
 }
 
@@ -66,7 +90,10 @@ impl RecorderWriter<Item> for Writer {
                 Ok(())
             }
             WriteResult::Partial(count) => {
-                self.disk.lock().unwrap().extend_from_slice(&item.0[..count]);
+                self.disk
+                    .lock()
+                    .unwrap()
+                    .extend_from_slice(&item.0[..count]);
                 Err(fault())
             }
             WriteResult::IndexFailure => {
@@ -77,7 +104,7 @@ impl RecorderWriter<Item> for Writer {
     }
     async fn mark_gap(&mut self, gap: &GapMark) -> Result<(), RecordError> {
         let (tx, rx) = oneshot::channel();
-        self.tx.send(Operation::Mark(gap.clone(), tx)).unwrap();
+        self.tx.send(Operation::Mark(*gap, tx)).unwrap();
         rx.await.unwrap()
     }
     async fn flush(&mut self) -> Result<(), RecordError> {
@@ -90,5 +117,7 @@ impl RecorderWriter<Item> for Writer {
         self.tx.send(Operation::Close(tx)).unwrap();
         rx.await.unwrap()
     }
-    fn bytes_written(&self) -> u64 { self.len }
+    fn bytes_written(&self) -> u64 {
+        self.len
+    }
 }

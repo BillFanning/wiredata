@@ -45,6 +45,9 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      - name: Recorder concurrency model
+        run: cargo test -p listener --features loom --lib loom_
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
