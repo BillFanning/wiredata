@@ -11,6 +11,8 @@ members = [
     "wiredata-cli",
     "wiredata-soak",
 ]
+# The fuzz targets are their own workspace, built on nightly with cargo-fuzz.
+exclude = ["fuzz"]
 resolver = "2"
 
 [workspace.package]

@@ -229,6 +229,10 @@ Ten crates in a Cargo workspace:
 - **`assets/icons/`** — not a crate: the three programs' icons and
   `make_icons.py`, the Pillow script that draws them (listener ADR-085).
   Change an icon in the script and run it; the build only reads its output.
+- **`fuzz/`** — not a workspace member: cargo-fuzz targets for the NMEA parsers,
+  both profile loaders and listener's renderer and matcher, in a workspace of
+  their own so the main one stays on stable and outside `cargo deny`. The
+  Nightly workflow runs them; a crash becomes a regression test in its crate.
 - **`evidence/`** — not a crate: review records kept as they stood (see "What
   goes where"). `core_redesign_evidence.txt` is the ledger of past defects the
   core redesign tests against, beside the parallel design `core_redesign.md`

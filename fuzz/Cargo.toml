@@ -1,0 +1,63 @@
+# Fuzz targets for the parsers and stream code (core redesign, step 9).
+#
+# Their own workspace, so the main one builds and lints on stable without
+# them and `cargo deny` does not take in libfuzzer-sys. Run with cargo-fuzz on
+# nightly, as the Nightly workflow does:
+#
+#     cargo +nightly fuzz run nmea_parse -- -max_total_time=60
+#
+# Each target states what must hold for every input. A crash it finds goes
+# into a regression test in the crate it belongs to, so stable replays it.
+[package]
+name = "wiredata-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+toml = "1"
+nmea0183 = { path = "../nmea0183" }
+talker = { path = "../talker" }
+listener = { path = "../listener" }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "nmea_parse"
+path = "fuzz_targets/nmea_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "talker_profile"
+path = "fuzz_targets/talker_profile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "listener_profile"
+path = "fuzz_targets/listener_profile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stream_render"
+path = "fuzz_targets/stream_render.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stream_match"
+path = "fuzz_targets/stream_match.rs"
+test = false
+doc = false
+bench = false

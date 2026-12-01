@@ -1,8 +1,9 @@
 name: Nightly
 
-# The work too slow for every push (XC-6): the ignored soak tests, which
+# The work too slow for every push: the ignored soak tests (XC-6), which
 # check sustained sending, a failed-send storm and recording every byte at
-# rate, so their evidence does not go stale unnoticed.
+# rate, so their evidence does not go stale unnoticed; and the fuzz targets
+# (core redesign, step 9), each for a bounded time.
 on:
   schedule:
     - cron: "17 5 * * *"
@@ -42,3 +43,41 @@ jobs:
       # sustained rates.
       - name: Soak tests
         run: cargo test --workspace --release -- --ignored
+
+  # cargo-fuzz needs nightly and libFuzzer, so this runs on Linux only. A
+  # crash fails the job and leaves its input in the uploaded artifacts; it
+  # then becomes a regression test in the crate it belongs to.
+  fuzz:
+    name: fuzz
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config libudev-dev \
+            libxkbcommon-dev libwayland-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libgl1-mesa-dev
+
+      - uses: dtolnay/rust-toolchain@nightly
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      - name: Fuzz
+        working-directory: fuzz
+        run: |
+          for target in $(cargo +nightly fuzz list); do
+            cargo +nightly fuzz run "$target" -- -max_total_time=120
+          done
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore
