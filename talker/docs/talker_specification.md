@@ -1,25 +1,12 @@
 # Talker — Program Specification
-**Version:** 2.6.7
+**Version:** 2.6.8
 **Language:** Rust
 **Target Platforms:** Windows, macOS, Linux
 
-Revision note (2026-11-30) — the core redesign's talker steps:
+Revision note (2026-11-30) — the window's place:
 
-- **§3.1, §4.1 (ADR-078)** — one check decides whether a channel can run, for
-  Save, Start, a live change and the CLI alike: a port and a baud rate for
-  serial, a destination port from 1 to 65535, a multicast group in range, a TTL
-  up to 255, at least one message. IPv6 unicast works in the window too. The
-  CLI lists every problem and exits 2.
-- **§3.2, §4.4 (ADR-080)** — a channel is running only once its interface has
-  opened; until then it says it is opening, waiting for the previous run, or
-  retrying. A change made before the open waits for Apply & Restart. Each
-  message's strip says whether it fires.
-- **§4.2 (ADR-081)** — a long serial message is written in parts, and a stop
-  ends it between them; the cut message counts as possibly partial.
-- **§5.6 (ADR-082)** — an interval change goes live only when it changes the
-  same message of the run.
-- **§9.2 (ADR-083)** — the file log's gap line follows the entries queued ahead
-  of the loss and says when it happened.
+- **§3.2 (ADR-084)** — the window opens where it was when it closed, with its
+  size and maximized state, placed before it is shown so it does not move.
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -508,7 +495,7 @@ GUI state and profile data are stored separately and serve different purposes:
   returns to INFO, all five pane visibility switches return on, and Log file
   returns off whenever Talker starts.
 
-On exit, the GUI saves its state automatically. It stops every channel and waits for each to close its port or socket, for no longer than 2 s: the serial write timeout plus 1 s, the same limit as the CLI's stop. A channel whose call into the operating system has not returned by then is left to end with the program, and a warning in the log names it; the log file keeps it when Log file is on. On next launch, the GUI reopens the last active profile and restores zoom and theme. Window geometry is deliberately **not** persisted: eframe restores it only after the window is first shown, which produced a visible double frame/title-bar flash on every launch (and could resurrect a broken tiny geometry) — the window always opens at its default size instead.
+On exit, the GUI saves its state automatically. It stops every channel and waits for each to close its port or socket, for no longer than 2 s: the serial write timeout plus 1 s, the same limit as the CLI's stop. A channel whose call into the operating system has not returned by then is left to end with the program, and a warning in the log names it; the log file keeps it when Log file is on. On next launch, the GUI reopens the last active profile, restores zoom and theme, and opens the window where it was when it closed: its position and size, maximized if it was (ADR-084). The placement is applied before the window is shown, so it does not move on launch. On Windows a position no longer on any monitor is not used, and the window opens at its saved size in the default place.
 
 GUI state is stored in a platform-appropriate config directory (via the `dirs` crate or `eframe`'s default storage path).
 

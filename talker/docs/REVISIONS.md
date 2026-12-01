@@ -15,6 +15,24 @@ the specification, the specification is right and this is history.
 
 ## Specification
 
+Revision note (2026-11-30) — the core redesign's talker steps:
+
+- **§3.1, §4.1 (ADR-078)** — one check decides whether a channel can run, for
+  Save, Start, a live change and the CLI alike: a port and a baud rate for
+  serial, a destination port from 1 to 65535, a multicast group in range, a TTL
+  up to 255, at least one message. IPv6 unicast works in the window too. The
+  CLI lists every problem and exits 2.
+- **§3.2, §4.4 (ADR-080)** — a channel is running only once its interface has
+  opened; until then it says it is opening, waiting for the previous run, or
+  retrying. A change made before the open waits for Apply & Restart. Each
+  message's strip says whether it fires.
+- **§4.2 (ADR-081)** — a long serial message is written in parts, and a stop
+  ends it between them; the cut message counts as possibly partial.
+- **§5.6 (ADR-082)** — an interval change goes live only when it changes the
+  same message of the run.
+- **§9.2 (ADR-083)** — the file log's gap line follows the entries queued ahead
+  of the loss and says when it happened.
+
 Revision note (2026-11-27) — choosing the profile folder:
 
 - **§8.2 (ADR-077)** — `--profile-dir <DIR>` sets the folder the CLI looks
