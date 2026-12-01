@@ -91,7 +91,7 @@ pub(in crate::gui) fn run_summary(
     if parts.is_empty() {
         parts.push("Stopped".to_owned());
     }
-    format!("\u{2022} {}", parts.join(", "))
+    parts.join(", ")
 }
 
 /// The Start-side lifecycle button's label and enabled state — listener's
@@ -206,27 +206,20 @@ mod tests {
     /// as running.
     #[test]
     fn the_run_summary_counts_channels_not_yet_open_apart() {
-        assert_eq!(run_summary(2, 0, 0, 0, 0), "\u{2022} Stopped");
-        assert_eq!(
-            run_summary(0, 0, 0, 0, 0),
-            "\u{2022} Stopped",
-            "no channels"
-        );
+        assert_eq!(run_summary(2, 0, 0, 0, 0), "Stopped");
+        assert_eq!(run_summary(0, 0, 0, 0, 0), "Stopped", "no channels");
         assert_eq!(
             run_summary(1, 1, 1, 0, 0),
-            "\u{2022} All running, 1 with nothing to send"
+            "All running, 1 with nothing to send"
         );
-        assert_eq!(run_summary(2, 2, 0, 0, 0), "\u{2022} All running");
-        assert_eq!(run_summary(3, 2, 0, 0, 0), "\u{2022} 2/3 running");
-        assert_eq!(run_summary(1, 0, 0, 0, 1), "\u{2022} 1 retrying");
-        assert_eq!(
-            run_summary(3, 1, 0, 0, 1),
-            "\u{2022} 1/3 running, 1 retrying"
-        );
-        assert_eq!(run_summary(2, 0, 0, 1, 0), "\u{2022} 1 starting");
+        assert_eq!(run_summary(2, 2, 0, 0, 0), "All running");
+        assert_eq!(run_summary(3, 2, 0, 0, 0), "2/3 running");
+        assert_eq!(run_summary(1, 0, 0, 0, 1), "1 retrying");
+        assert_eq!(run_summary(3, 1, 0, 0, 1), "1/3 running, 1 retrying");
+        assert_eq!(run_summary(2, 0, 0, 1, 0), "1 starting");
         assert_eq!(
             run_summary(3, 1, 0, 1, 1),
-            "\u{2022} 1/3 running, 1 starting, 1 retrying"
+            "1/3 running, 1 starting, 1 retrying"
         );
     }
 

@@ -1637,10 +1637,14 @@ impl TalkerApp {
                 } else {
                     palette.idle
                 };
-                ui.colored_label(
-                    color,
-                    widgets::run_summary(total, sending, idle, starting, retrying),
-                );
+                // The colour is on the dot only. The words are in the theme's
+                // text colour: drawn in the state's colour they were too faint
+                // to read, and they carry the state without it (raised in a
+                // hand check on 2026-11-30).
+                ui.colored_label(color, "\u{2022}");
+                ui.label(widgets::run_summary(
+                    total, sending, idle, starting, retrying,
+                ));
                 ui.separator();
                 let total_sent = (0..total)
                     .filter_map(|i| self.sup.telemetry_ref(i))
