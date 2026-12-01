@@ -1,21 +1,19 @@
-# Listener Specification v2.6.19
+# Listener Specification v2.6.20
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-11-30) — one check for every channel:
+Revision note (2026-11-30) — the core redesign's listener steps:
 
-- **§71 (ADR-088).** Every way a Channel's configuration enters the runtime goes
-  through one check, and a live edit is checked whole before it is stored. A
-  Channel that cannot be read, or fails the check, is kept with its settings
-  and shown as "could not load"; Save writes it back until it is removed. An
-  unknown key inside a Channel keeps only that Channel from loading. New limits:
-  a match rule name, the Idle timeout and the font size; one address parser;
-  names compare in Unicode lower case.
-- **§3.1 (ADR-088).** A profile Channel that fails its check counts in the run,
-  and flags that would be ignored are refused.
+- **§6 (ADR-089).** A running Channel keeps the name it started under for its
+  recordings and log lines until it stops, so a rename to that name is refused.
+- **§50.2 (ADR-089).** Reads cut off at the match firing limit are counted as
+  `match_limit_hits` in the stats, the snapshot and the run summary.
+- **§78 (ADR-090).** The view decodes with the profile's encoding, as the
+  Display recording does, and the colour scheme's key is `color_scheme`;
+  `foreground_color` still reads.
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -313,7 +311,11 @@ Each Channel shall have:
 Channel Names are user configurable and shall be **unique** within a workspace
 (§71, ADR-014): the name appears in generated recording filenames (§59), so two
 Channels sharing a name could collide on a rotating recording destination.
-Uniqueness is enforced at add-channel, at rename, and on profile load.
+Uniqueness is enforced at add-channel, at rename, and on profile load. A
+running Channel keeps the name it started under for its recording files, their
+lock and its log lines until its next start, so that name stays taken until it
+stops: a rename to it is refused, and the window shows the kept name and why
+(ADR-089).
 
 ## 7. Channel Kinds
 
@@ -1017,7 +1019,7 @@ struct TimestampConfig { include_date: bool, include_millis: bool, include_timez
 ```
 
 - **Record** takes effect at its match, not at the end of the read (ADR-064). A Begin starts the recording at its match's first byte, and a Stop ends it just after its match's last byte, so both triggers are in the recording. The same stream records the same bytes however the transport split it into reads, including a trigger split across two reads, whose first bytes come from the few bytes the matcher keeps for cross-read matching. Actions inside one read apply in stream order, not rule order. A Begin while recording, and a Stop while not recording, do nothing. This holds for the Raw and the Display recording alike, and the Display recording keeps the inline Mark timestamps inside the recorded span. No bytes before a Begin trigger are recorded; there is **no pre-match backfill** (§158), and pre-trigger capture is deferred. An `Idle` rule's Record action has no place in the stream and acts between reads.
-- **Order and limit** (ADR-065). Matches fire in stream order of their first byte, and matches starting on the same byte fire in rule order. One read fires at most 4,096 matches (`MAX_FIRINGS_PER_READ`); later matches in that read do not fire and are not acted on. The first time this happens in a run a warning is recorded, and later ones are only counted. A read cut off this way is the one case where what a rule set does depends on read boundaries.
+- **Order and limit** (ADR-065). Matches fire in stream order of their first byte, and matches starting on the same byte fire in rule order. One read fires at most 4,096 matches (`MAX_FIRINGS_PER_READ`); later matches in that read do not fire and are not acted on. The first time this happens in a run a warning is recorded, and later ones are only counted, as `match_limit_hits` in the Channel's stats, snapshot and run summary (ADR-089). A read cut off this way is the one case where what a rule set does depends on read boundaries.
 - **Mark** correlates the match into the display and the Display Recording (`.disp`), plus a tagged event (§137). It is **never** written into the raw `.raw` byte stream, which stays byte-exact (§49, §53). A bare `Mark` (`timestamp = None`) writes a marker line, `‹MARK rule='<name>' offset=<n>›` on a line of its own, into the view and the view's `.disp`, placed just before its match, so it goes into whatever recording span the match's bytes go into (ADR-064). A rule with no name leaves out `rule='…'`, and an `Idle` firing, which has no match, leaves out `offset=…` (ADR-086). For a match that began in an earlier read, the line is placed at the start of the read where it completed. A bare `Mark` from an `Idle` rule is written to the `.disp` between reads, and the view shows it after the last byte it holds; a paused view does not show it. When `timestamp` is `Some`, `Plain` splices the matched chunk's local arrival time, formatted per `TimestampConfig` (time-of-day always shown; date, milliseconds, and local UTC offset independently toggleable). `NmeaZda` instead splices `$<talker>ZDA,<hhmmss[.sss]>,<dd>,<mm>,<yyyy>,<zone-hours>,<zone-minutes>*XX`: time/date are UTC, and the zone fields are NMEA 0183's local zone: the hours and minutes added to local time to get UTC, which is the opposite sign to an ISO 8601 offset, so a zone east of Greenwich is negative and the minutes take the hours' sign (UTC−5 is `+05,00`; UTC+5:30 is `-05,-30`). An offset outside minute precision or the supported ±13:59 range leaves both zone fields empty. Standard two-character talker IDs and custom 1–32-character printable ASCII IDs are accepted; whitespace/control characters and NMEA framing characters `$ ! , *` are invalid. IDs longer than two produce explicitly custom ZDA-shaped output.
 - `Before` attaches immediately before the match's first byte; `After` attaches immediately after its final byte. A Mark anchored on any byte of a multi-byte character (UTF-8, or UTF-16 including a surrogate pair) is placed against the whole character: Before goes before it and After goes after it. Hex view places it at the byte. `separator` is appended after either style and may contain CR/LF. Rendering honors those controls and resets Raw wrap state, Rendered tab columns, and Hex continuation before subsequent data. The style-generated ZDA has no trailing CR/LF of its own. All styles are text insertions in every view mode, not on-screen byte-range styling (contrast removed `Highlight`, ADR-015).
 - **Notify** raises a diagnostic event/warning (§92–94) that names its rule, as `match rule '<name>' fired on channel <channel>`, so two Notify rules on one Channel can be told apart; a rule with no name reads `match rule fired …`. **PauseDisplay** freezes the display view (§50); reception and recording continue.
@@ -1739,10 +1741,12 @@ struct DisplayConfig {
 
 struct DisplayViewConfig {
     mode: DisplayMode,                 // §42: Raw / Rendered / Hex
-    encoding: DisplayEncoding,
+    encoding: DisplayEncoding,         // the view and the Display recording
+                                       //   both decode with it (ADR-090)
     character_rendering: CharacterRendering,
     font: Option<String>,
-    foreground_color: Option<String>,
+    color_scheme: Option<String>,      // the scheme's name; read from the
+                                       //   former foreground_color key too
     background_color: Option<String>,
     wrapping: WrappingMode,
     hex_grouping: HexGrouping,         // §45

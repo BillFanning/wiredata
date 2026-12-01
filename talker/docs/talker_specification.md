@@ -1,15 +1,25 @@
 # Talker — Program Specification
-**Version:** 2.6.6
+**Version:** 2.6.7
 **Language:** Rust
 **Target Platforms:** Windows, macOS, Linux
 
-Revision note (2026-11-27) — choosing the profile folder:
+Revision note (2026-11-30) — the core redesign's talker steps:
 
-- **§8.2 (ADR-077)** — `--profile-dir <DIR>` sets the folder the CLI looks
-  `--profile` names up in and `--list-profiles` lists, in place of the OS
-  config folder.
-- **§3.2** — the GUI's Load and Save As dialogs open beside the open profile,
-  or in the profile folder when none is open.
+- **§3.1, §4.1 (ADR-078)** — one check decides whether a channel can run, for
+  Save, Start, a live change and the CLI alike: a port and a baud rate for
+  serial, a destination port from 1 to 65535, a multicast group in range, a TTL
+  up to 255, at least one message. IPv6 unicast works in the window too. The
+  CLI lists every problem and exits 2.
+- **§3.2, §4.4 (ADR-080)** — a channel is running only once its interface has
+  opened; until then it says it is opening, waiting for the previous run, or
+  retrying. A change made before the open waits for Apply & Restart. Each
+  message's strip says whether it fires.
+- **§4.2 (ADR-081)** — a long serial message is written in parts, and a stop
+  ends it between them; the cut message counts as possibly partial.
+- **§5.6 (ADR-082)** — an interval change goes live only when it changes the
+  same message of the run.
+- **§9.2 (ADR-083)** — the file log's gap line follows the entries queued ahead
+  of the loss and says when it happened.
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -204,11 +214,13 @@ nobody watches the terminal:
 - **Start what can start.** A channel whose interface fails to open is retried
   at the open pace (§4.1) while the others send. `--require-all`
   instead stops everything and exits when any channel fails to open.
-- **Check before opening.** The CLI checks every message against its channel's
-  interface before opening anything, as the GUI does before Start. A message too
-  large for its interface, such as a UDP payload larger than one datagram once
-  its timestamp and checksum are counted, is an error naming the channel and the
-  message by their one-based numbers, and the CLI exits with code 2.
+- **Check before opening.** Before opening anything, the CLI checks every
+  channel as the GUI does before Save and Start (ADR-078): its interface
+  settings (§4.1, §4.2), that it has at least one message, and that every
+  message compiles and fits its interface, such as a UDP payload no larger than
+  one datagram once its timestamp and checksum are counted. Each problem is an
+  error line naming the channel, and the message where there is one, by their
+  one-based numbers. Every problem is listed, and the CLI exits with code 2.
 - **Warn loudly.** A WARNING banner on stderr, not hidden by `--quiet`, names each
   channel that did not open and why, using the word rather than colour. A reminder
   repeats every 5 minutes while any channel is down, giving how long it has been
@@ -239,7 +251,8 @@ holds example definitions.
 Channel and message configuration is fully compatible between CLI and GUI. A
 profile saved from the GUI loads correctly in the CLI and vice versa. A profile
 written by hand in a text editor (valid TOML matching the profile schema) works
-in both.
+in both. The GUI's Save, its Start and the CLI apply one check (ADR-078), so
+Save refuses a channel the CLI would refuse, and says why.
 
 The profile's `[logging]` table is CLI launch policy. GUI **Detail**, **Show in
 pane**, and **Log file** controls are session-local: loading a profile neither
@@ -444,13 +457,19 @@ The **detail pane** (right) shows the selected channel:
   the Send outcomes and Sent lines, and the **Configure interface** and
   **Configure messages** sections (the editors) follow directly beneath them,
   above the Capacity and Cadence readouts and the rest of the diagnostics.
-- **Waiting to open** (ADR-074) — a started channel whose interface has not
-  opened yet is retried at the open pace (§4.1). It shows ◐ in the channel list
-  and "retrying in N s" as its status, and keeps the open error and its port
-  and data-bits hints on screen. Its failure is logged as one warning for the
-  episode, which is what the channel row and the status bar count. Stop
-  ends the retrying; Apply & Restart applies edited settings at once. Once the
-  interface opens, the error clears and sending starts without a click.
+- **Waiting to open** (ADR-074, ADR-080) — a started channel is running only
+  once its interface has opened. Until then it shows ◐ in the channel list and
+  says why it is not sending: "waiting for the previous run to stop" while a
+  restart waits for the old run to finish, "opening" during its first open, and
+  "retrying in N s" after an open failed, counting down to when the runner tries
+  again. A failed open is retried at the open pace (§4.1), keeps the open error
+  and its port and data-bits hints on screen, and is logged as one warning for
+  the episode, which is what the channel row counts. The status bar counts
+  channels running, starting and retrying apart. Each message's status strip
+  says Waiting to open. A change made to the interface or an interval before the
+  open is not sent to the channel; it stays pending, and Apply & Restart applies
+  it. Stop ends the waiting. Once the interface opens, the error clears and
+  sending starts without a click.
 - **Last completed run** — one collapsed process-local summary retained for the
   channel's newest completed runner. Its heading shows elapsed, sent, and unsent;
   expansion shows wall-clock start/finish, exact final outcomes, cumulative timing,
@@ -504,9 +523,13 @@ Each channel has exactly one interface port. The supported interface types are:
 | Type | Notes |
 |------|-------|
 | RS-232 Serial | Full parameter configuration (see 4.2) |
-| UDP Unicast | Host and port configurable |
-| UDP Broadcast | Broadcast address and port configurable |
-| UDP Multicast | Group address, port, outgoing interface, and TTL configurable |
+| UDP Unicast | Host (IPv4 or IPv6) and port configurable |
+| UDP Broadcast | Broadcast address (IPv4) and port configurable |
+| UDP Multicast | Group address (IPv4, 224.0.0.0–239.255.255.255), port, outgoing interface, and TTL (0–255) configurable |
+
+A UDP destination port runs from 1 to 65535. A serial channel needs a port
+chosen and a baud rate above 0. A channel that breaks one of these rules, or
+has no messages, cannot be saved or started, and the CLI refuses it (§3.1).
 
 The channel abstraction in `core::channel` is designed for easy addition of future interface types (e.g., WebSocket, raw socket) without changes to the interface layers or scheduler.
 
@@ -574,7 +597,10 @@ port must be changed. A failed write may have transferred a prefix before the
 operating system reported the error, so serial recovery cannot promise
 exactly-once delivery. When the write reported part of the message transferred
 before failing, the send counts as **possibly partial** (§4.4) rather than
-failed; the message is never resent. Disconnecting only the far-end RS-232 cable or device may
+failed; the message is never resent. A message longer than about 100 ms on the
+wire is written in parts, and a stop that comes during it ends it between parts
+(ADR-081): the message counts as possibly partial, and the log says how much of
+it was sent. Disconnecting only the far-end RS-232 cable or device may
 produce no operating-system write error at all; automatic recovery starts only
 when the owned port handle reports a failure.
 
@@ -618,6 +644,9 @@ Each channel maintains and displays:
   shown this session** is present, those three tallies may be lower than what
   occurred
 - **Status indicator** — the channel's current lifecycle state
+- **Message status** — each message's strip says Active (it fires on its
+  interval), Dormant (its interval is 0), Waiting to open, Not in this run (added
+  since the start; Apply & Restart sends it), or Idle (the channel is stopped)
 - **Current fault** — the unresolved command or interface problem shown inline;
   a command failure takes precedence, retry attempts refresh the current
   interface explanation, and a successful send clears the interface fault;
@@ -725,7 +754,12 @@ Checksum configuration is saved as part of a profile.
 
 Each message has a send interval in milliseconds. An interval of zero means the message is dormant and is excluded from the send queue. There is no upper bound on the interval.
 
-When an interval is changed while the channel is running:
+When an interval is changed while the channel is running and its interface is
+open, the change takes effect at once if it changes that message's interval in
+the run and the messages otherwise match the run (ADR-082). Leaving the box with
+the value unchanged changes nothing. After a message was added or removed, or
+before the interface opens, the change waits for Apply & Restart. A change that
+takes effect at once:
 
 - **Changed to zero** — the message is removed from the send queue immediately; other messages are unaffected; the channel continues running
 - **Changed to a non-zero value** — the message is removed from the queue and re-inserted with its next fire time set to `now + new_interval`; other messages are unaffected
@@ -1336,8 +1370,9 @@ Opening, writing, flushing, and closing GUI log files belong to a dedicated file
 worker; neither the UI nor a channel's send thread waits for disk I/O. New file
 entries cross a bounded queue. If that queue fills, Talker keeps sending and
 shows a persistent, session-cumulative **log entries not saved** count. After
-entries accepted before a known queue loss have drained, the worker attempts to
-write a plain gap line for that loss directly in the saved output. A marker is
+the entries queued ahead of a loss are written, the worker attempts to write a
+plain gap line for that loss directly in the saved output, saying when the first
+loss it covers happened (ADR-083). A marker is
 best-effort: the same destination failure that loses entries can also prevent it
 from being written. Disabling or shutting down first drains accepted entries,
 then attempts a final gap line and flush.

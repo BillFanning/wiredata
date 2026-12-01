@@ -15,6 +15,14 @@ the specification, the specification is right and this is history.
 
 ## Specification
 
+Revision note (2026-11-27) — choosing the profile folder:
+
+- **§8.2 (ADR-077)** — `--profile-dir <DIR>` sets the folder the CLI looks
+  `--profile` names up in and `--list-profiles` lists, in place of the OS
+  config folder.
+- **§3.2** — the GUI's Load and Save As dialogs open beside the open profile,
+  or in the profile folder when none is open.
+
 Revision note (2026-11-27) — closing the window:
 
 - **§3.2 (ADR-076)** — closing the window stops waiting for the channels after

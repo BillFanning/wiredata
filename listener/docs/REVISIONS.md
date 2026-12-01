@@ -12,6 +12,18 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-11-30) — one check for every channel:
+
+- **§71 (ADR-088).** Every way a Channel's configuration enters the runtime goes
+  through one check, and a live edit is checked whole before it is stored. A
+  Channel that cannot be read, or fails the check, is kept with its settings
+  and shown as "could not load"; Save writes it back until it is removed. An
+  unknown key inside a Channel keeps only that Channel from loading. New limits:
+  a match rule name, the Idle timeout and the font size; one address parser;
+  names compare in Unicode lower case.
+- **§3.1 (ADR-088).** A profile Channel that fails its check counts in the run,
+  and flags that would be ignored are refused.
+
 Revision note (2026-11-28) — the marker line:
 
 - **§50.2 (ADR-086).** A bare Mark's line names its rule,
