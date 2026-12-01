@@ -3301,8 +3301,9 @@ whenever eframe saves the GUI state, and applies it to the window before it
 exists. On Windows a saved place no longer on any monitor is dropped, keeping
 the size.
 
-**Boundary:** The main window only. Linemon is a separate program and still
-opens at its default; pop-out windows are not restored either.
+**Boundary:** Listener's and Linemon's main windows, each in its own storage
+folder, so the two remember separate places (Linemon added the same day, at his
+request). Pop-out windows are not restored.
 
 **Alternatives considered:**
 

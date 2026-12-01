@@ -3374,7 +3374,7 @@ opens the default window.
 **Boundary:** Window placement only. The profile, theme and zoom were already
 restored. The record and the watching live in `wiredata-ui`'s `placement`
 module, shared with listener (listener ADR-091); where the file lives and the
-monitor check stay in each app. Linemon still opens at its default.
+monitor check stay in each app. Linemon has it too.
 
 **Alternatives considered:**
 

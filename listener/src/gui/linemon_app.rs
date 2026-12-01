@@ -18,20 +18,24 @@ use super::linemon_window::{Linemon, DEFAULT_SIZE, LINEMON_KEY, MIN_SIZE};
 /// the runtime runs on its own thread, as Listener's does.
 pub fn run() -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(format!("Linemon v{}", env!("CARGO_PKG_VERSION")))
-            .with_icon(super::icon::linemon())
-            .with_inner_size(DEFAULT_SIZE)
-            .with_min_inner_size(MIN_SIZE),
-        // As Listener: a restored geometry is applied after the window shows,
-        // which makes it jump.
+        // Opens where it was when it closed, as Listener does (ADR-091).
+        viewport: super::placement::restore(
+            APP_ID,
+            egui::ViewportBuilder::default()
+                .with_title(format!("Linemon v{}", env!("CARGO_PKG_VERSION")))
+                .with_icon(super::icon::linemon())
+                .with_inner_size(DEFAULT_SIZE)
+                .with_min_inner_size(MIN_SIZE),
+        ),
+        // As Listener: eframe's own restore comes after the window shows,
+        // which makes it jump; `placement` restores it before.
         persist_window: false,
         ..Default::default()
     };
     let result = eframe::run_native(
         // eframe keys the storage location on this name, so Linemon's settings
         // are kept apart from Listener's.
-        "Linemon",
+        APP_ID,
         options,
         Box::new(|cc| {
             super::apply_style(&cc.egui_ctx);
@@ -53,8 +57,13 @@ pub fn run() -> anyhow::Result<()> {
 }
 
 /// The program's state: the runtime handle and the window.
+/// The name eframe keys Linemon's storage on.
+const APP_ID: &str = "Linemon";
+
 struct LinemonApp {
     bridge: BridgeHandle,
+    /// Where the window is, saved with Linemon's settings (ADR-091).
+    placement: wiredata_ui::placement::PlacementWatch,
     repaint: Arc<RepaintCoalescer>,
     linemon: Linemon,
     /// This computer's addresses, for the UDP binding choice.
@@ -78,6 +87,7 @@ impl LinemonApp {
             repaint,
             linemon,
             local_addresses: LocalAddresses::default(),
+            placement: wiredata_ui::placement::PlacementWatch::default(),
         };
         app.send(UiCommand::ListLocalAddresses);
         app
@@ -114,6 +124,7 @@ impl LinemonApp {
 impl eframe::App for LinemonApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(LINEMON_KEY, self.linemon.to_stored());
+        super::placement::save(APP_ID, &self.placement);
     }
 
     /// Closing Linemon closes its port: the driver stops its hidden Channel on
@@ -129,6 +140,7 @@ impl eframe::App for LinemonApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.placement.observe(ui.ctx());
         let mut commands = Vec::new();
         self.linemon.show(ui, &self.local_addresses, &mut commands);
         for command in commands {

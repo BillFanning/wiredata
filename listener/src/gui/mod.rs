@@ -89,6 +89,7 @@ pub fn run() -> anyhow::Result<()> {
         // Opens where it was when it closed (ADR-091), from listener's own
         // record, applied before the window exists, so it does not jump.
         viewport: placement::restore(
+            APP_ID,
             egui::ViewportBuilder::default()
                 // Title carries the version, like talker's. The `run_native`
                 // app name stays the bare "Listener" — eframe keys its storage
@@ -827,7 +828,7 @@ impl eframe::App for ListenerApp {
             .and_then(std::path::Path::to_str)
             .unwrap_or_default();
         storage.set_string(RESUME_PROFILE_KEY, resume.to_owned());
-        placement::save(&self.placement);
+        placement::save(APP_ID, &self.placement);
     }
 
     /// On window close (the X button) or any app exit, shut the driver down and wait

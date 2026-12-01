@@ -1,4 +1,5 @@
-//! Listener's side of opening the window where it was (ADR-091): where the
+//! Listener's and Linemon's side of opening the window where it was
+//! (ADR-091): where the
 //! placement file lives, and whether a saved place is still on a monitor.
 //! The record and the watching are shared (`wiredata_ui::placement`).
 
@@ -9,14 +10,16 @@ use wiredata_ui::placement::{Placement, PlacementWatch};
 /// The file beside eframe's storage that holds the placement.
 const FILE_NAME: &str = "window-placement.txt";
 
-fn file_path() -> Option<PathBuf> {
-    eframe::storage_dir(super::APP_ID).map(|dir| dir.join(FILE_NAME))
+/// The placement file of the program whose eframe storage is keyed on
+/// `app_id`, so each program keeps its own.
+fn file_path(app_id: &str) -> Option<PathBuf> {
+    eframe::storage_dir(app_id).map(|dir| dir.join(FILE_NAME))
 }
 
 /// Write the placement for the next launch. Best effort: a launch with no
 /// saved placement opens at the default.
-pub(super) fn save(watch: &PlacementWatch) {
-    let (Some(placement), Some(path)) = (watch.placement(), file_path()) else {
+pub(super) fn save(app_id: &str, watch: &PlacementWatch) {
+    let (Some(placement), Some(path)) = (watch.placement(), file_path(app_id)) else {
         return;
     };
     if let Err(error) = std::fs::write(&path, placement.to_line()) {
@@ -25,8 +28,8 @@ pub(super) fn save(watch: &PlacementWatch) {
 }
 
 /// `builder` opened where the window last closed, if that was recorded.
-pub(super) fn restore(builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
-    let saved = file_path()
+pub(super) fn restore(app_id: &str, builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
+    let saved = file_path(app_id)
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|text| Placement::parse(text.trim()));
     match saved {
