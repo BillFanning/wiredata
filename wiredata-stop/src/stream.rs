@@ -107,43 +107,70 @@ pub fn listen() -> StopRequests {
 mod tests {
     use super::*;
 
+    /// A signal goes to the whole test process, so every stream listening
+    /// in a test running at the same time receives it too. The tests that
+    /// send one take turns.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn sigterm_is_a_stop_request() {
-        // `systemctl stop` sends SIGTERM, which must reach the application as
-        // a request, not end the process where it stands.
-        let mut requests = listen();
-        assert!(requests.problems().is_empty(), "{:?}", requests.problems());
+    static SIGNALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Run `test` on a runtime of its own while no other signal test runs.
+    /// The lock is held around the runtime, never across an await.
+    #[cfg(unix)]
+    fn in_turn(test: impl std::future::Future<Output = ()>) {
+        let _turn = SIGNALS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a test runtime")
+            .block_on(test);
+    }
+
+    /// Send `signal` to this process, and return the request it became.
+    #[cfg(unix)]
+    async fn request_for(requests: &mut StopRequests, signal: &str) -> Option<StopRequest> {
         let status = std::process::Command::new("kill")
-            .args(["-TERM", &std::process::id().to_string()])
+            .args([signal, &std::process::id().to_string()])
             .status()
             .expect("kill runs");
         assert!(status.success());
-        let request = tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
+        tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
             .await
-            .expect("the request arrives");
-        assert_eq!(request, Some(StopRequest::Terminate));
+            .expect("the request arrives")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigterm_is_a_stop_request() {
+        in_turn(async {
+            // `systemctl stop` sends SIGTERM, which must reach the application
+            // as a request, not end the process where it stands.
+            let mut requests = listen();
+            assert!(requests.problems().is_empty(), "{:?}", requests.problems());
+            assert_eq!(
+                request_for(&mut requests, "-TERM").await,
+                Some(StopRequest::Terminate)
+            );
+        });
     }
 
     /// SH-1: every request reaches the stream, not only the first of its
     /// kind, so a second Ctrl-C during a slow stop is a request and not the
     /// end of the process.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn every_interrupt_is_a_stop_request() {
-        let mut requests = listen();
-        assert!(requests.problems().is_empty(), "{:?}", requests.problems());
-        for _ in 0..2 {
-            let status = std::process::Command::new("kill")
-                .args(["-INT", &std::process::id().to_string()])
-                .status()
-                .expect("kill runs");
-            assert!(status.success());
-            let request = tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
-                .await
-                .expect("the request arrives");
-            assert_eq!(request, Some(StopRequest::Interrupt));
-        }
+    #[test]
+    fn every_interrupt_is_a_stop_request() {
+        in_turn(async {
+            let mut requests = listen();
+            assert!(requests.problems().is_empty(), "{:?}", requests.problems());
+            for _ in 0..2 {
+                assert_eq!(
+                    request_for(&mut requests, "-INT").await,
+                    Some(StopRequest::Interrupt)
+                );
+            }
+        });
     }
 
     #[tokio::test]
