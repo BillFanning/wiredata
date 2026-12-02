@@ -1,0 +1,1195 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="description" content="Draft Step 3 recorder redesign, execution contract, acceptance cases, and review analysis for wiredata."><title>Wiredata recorder redesign review package</title><style>
+:root {color-scheme:light; font-family:Segoe UI,Arial,sans-serif; color:#172634; background:#edf2f6;}
+* {box-sizing:border-box} body {margin:0} header,main,nav {max-width:1120px;margin:auto}
+header {padding:52px 48px 30px;background:#153246;color:white} header h1 {font-size:34px;line-height:1.18;margin:8px 0 18px}
+header p {max-width:850px;line-height:1.6;color:#e1ebf2} .status {letter-spacing:.12em;text-transform:uppercase;font-size:12px;font-weight:700;color:#91d4d2}
+nav {display:flex;flex-wrap:wrap;gap:10px 22px;padding:24px 48px;background:#dce8ef;border-bottom:1px solid #c4d3de}
+nav a {font-size:14px;color:#173f55;text-decoration:none} nav a:hover {text-decoration:underline}
+main {background:white;padding:12px 48px 60px;box-shadow:0 8px 32px #19334410}
+section {padding:26px 0 34px;border-bottom:1px solid #d7e1e8;scroll-margin-top:16px} section:last-child {border:0}
+h2 {font-size:27px;line-height:1.25;color:#153246;margin:12px 0 22px} h3 {font-size:21px;margin:32px 0 14px;color:#173f55}
+h4 {font-size:18px;margin:24px 0 10px} p,li {font-size:16px;line-height:1.65} li {margin:6px 0}
+a {color:#08657d;text-underline-offset:3px} strong {color:#132d3c}
+table {border-collapse:collapse;width:100%;font-size:14px;margin:22px 0;table-layout:auto}
+th {background:#e5eff4;color:#16374a;text-align:left;font-weight:650} th,td {padding:12px 13px;border:1px solid #cddae3;vertical-align:top;line-height:1.5;overflow-wrap:anywhere}
+th:first-child,td:first-child {min-width:128px;overflow-wrap:normal} #acceptance th:first-child,#acceptance td:first-child {min-width:64px;width:64px;white-space:nowrap}
+tr:nth-child(even) td {background:#f7fafc} code {font-family:Consolas,monospace;font-size:.88em;background:#edf3f6;padding:2px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre {padding:18px 20px;background:#edf3f6;border-left:3px solid #398994;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5}
+pre code {padding:0;background:none} blockquote {margin:20px 0;padding:2px 22px;border-left:3px solid #398994;color:#365263}
+@media(max-width:720px){header{padding:32px 22px}main{padding:10px 22px 40px}nav{padding:20px 22px}header h1{font-size:28px}table{font-size:12px}th,td{padding:8px}}
+@media print {@page{size:A4;margin:16mm} :root,body{background:white}header{padding:0 0 16px;background:white;color:#153246}header p{color:#365263}.status{color:#397c81}nav{background:white;padding:14px 0}main{padding:0;box-shadow:none}section{break-before:page;border:0;padding-top:0}h2,h3,h4{break-after:avoid}tr,pre,blockquote{break-inside:avoid}thead{display:table-header-group}p,li{font-size:10pt;line-height:1.5}table{font-size:8.5pt}th,td{padding:7px}a{color:inherit} }
+</style></head><body><header><div class="status">Draft for approval · 1 December 2026</div><h1>Wiredata recorder redesign</h1><p>Step 3 design, execution contract, acceptance cases, and review analysis. Explicit ownership and confirmation rules for recorder admission, gaps, partial writes, rotation, and Stop.</p></header><nav aria-label="Contents"><a href="#overview">Wiredata recorder redesign review package</a><a href="#design">Listener recorder redesign proposal</a><a href="#contract">Recorder execution contract</a><a href="#acceptance">Recorder acceptance cases</a><a href="#analysis">Review analysis of the original Step 3 draft</a><a href="#evidence">Recorder redesign supporting evidence</a><a href="#original-draft">Original draft for comparison</a></nav><main><section id="overview"><h2>Wiredata recorder redesign review package</h2><p>Prepared 2026-12-01 for design approval. Scope: core redesign Step 3, the Listener recorder and its rule-triggered Begin boundary.</p>
+<p>The proposed design preserves non-blocking acquisition and existing recording formats while making byte ownership, recovery confirmation, and asynchronous completion explicit. It replaces the reviewed draft as a proposed implementation contract; it does not change the authoritative specification or authorize implementation.</p>
+<h3>Reading order</h3>
+<ol>
+<li><a href="#design">Design</a>: the short proposal, compatibility decisions, and defect mapping.</li>
+<li><a href="#contract">Execution contract</a>: state ownership, accounting, transitions, and difficult traces.</li>
+<li><a href="#acceptance">Acceptance cases</a>: cases both implementations must pass before comparison.</li>
+<li><a href="#analysis">Review analysis</a>: what the original draft got right, its defects, and the tradeoffs in this proposal.</li>
+<li><a href="#evidence">Evidence</a>: repository baseline and supporting source excerpts.</li>
+</ol>
+<p><a href="#original-draft">Original draft</a> is preserved verbatim for comparison. <code>review.html</code> presents the design, contract, tests, analysis, and evidence in one offline, printable document. The Markdown files remain the editable sources. <code>SHA256SUMS.txt</code> covers every other file in the package.</p>
+<h3>Approval boundary</h3>
+<p>Approval would adopt the behavior decisions in the design and the shared acceptance contract. Implementation would then proceed in small reviewed changes, with authoritative spec and ADR updates in their owning crate. Document version changes still require explicit approval. Neither implementing the recorder nor publishing or sending this package is part of its preparation.</p>
+<p>The report-counting guarantees distinguish events committed by the recorder from delivery through a bounded report channel. Flush confirmation means successful handoff to the operating system, not power-loss durability.</p>
+<h3>Provenance</h3>
+<p>Repository baseline: <code>b6a46dc551009804466d4996b0a9e4c496b6456b</code>.</p>
+<p>Input: <code>evidence/core_redesign_step3.md</code>, supplied as a draft dated 2026-12-01. Its LT and LR identifiers are retained as traceability labels, not claims that fixes have already shipped. Analysis and replacement proposal prepared by Codex for the workspace owner.</p>
+</section><section id="design"><h2>Listener recorder redesign proposal</h2><p>Draft for approval, 2026-12-01. Scope: core redesign Step 3.</p>
+<h3>Decision</h3>
+<p>Use one transition authority for admission, recorder progress, continuity, and accounting, with a separate driver that exclusively owns the actual file writer. Represent asynchronous operations as explicit outstanding effects. Retain gap history across writer transitions, and confirm recovery through the same operation used to confirm ordinary buffered output.</p>
+<p>This targets LT-1, LT-2, LT-3, LT-7, and LR-3. A finding is closed only when its regression cases pass through the production path. The detailed <a href="#contract">execution contract</a> and <a href="#acceptance">acceptance cases</a> are part of this proposal.</p>
+<h3>Diagnosis</h3>
+<p>The existing controller distributes its decisions across producer flags, controller fields, writer state, and completion paths. The original draft improves the vocabulary but still assumes that asynchronous close/open sequences are atomic, loses gap history in some transitions, and leaves failed write attempts incompletely accounted for.</p>
+<p>The recurring weakness is that the same fact has several partial representations. Whether a recording is accepting bytes, recovering, draining an overflow, or stopping must be determined from one committed state. File operations still have unavoidable partial and uncertain outcomes; the design must represent those outcomes without inventing certainty.</p>
+<h3>Chosen mechanisms</h3>
+<h4>One transition authority and one writer owner</h4>
+<p>The existing short gate lock protects a pure transition function. The producer uses it to admit an item or record its omission. The worker uses it to reserve an effect and later commit its completion. No file operation or await runs under this lock. Expensive formatting happens outside it; report payloads and work per transition are bounded.</p>
+<p>The driver owns the writer. At most one file effect is outstanding per recorder. Each effect carries a private operation token, its expected writer generation, and the item or confirmation boundary it affects. A late or duplicate completion cannot reopen admission or settle bytes twice. The state contains writer identities and ownership obligations, not a second independently mutable copy of the writer's lifecycle.</p>
+<h4>Typed lifecycle with persistent continuity</h4>
+<p>The lifecycle distinguishes Off, Faulted, and a live session. Within a live session, the first-open lifecycle can only wait or open. Once an open succeeds, the established lifecycle can wait, open, write, or close. A successful first open transfers the session into the established lifecycle exactly once.</p>
+<p>Each live session also carries typed admission and stop intent, continuity, the outstanding effect, and byte accounts. These are bounded components of one state, updated together. Constructors and the transition function enforce their allowed combinations. There are no independent mutable booleans for accepting, overflow, closing a gap, or having opened before.</p>
+<p>Continuity is Healthy, Missing, or Recovering. Missing owns a gap episode. Recovering additionally owns the first eligible recovery item's position and, if overflow happens before confirmation, one provisional later loss. That later loss becomes a separate gap only if a confirmed recorded interval separates it from the earlier gap; otherwise the two merge. This preserves useful backlog without prematurely claiming recovery.</p>
+<h4>Explicit byte ownership</h4>
+<p>For a recording session, offered payload bytes partition into queued, in flight, buffered but unconfirmed, confirmed, discarded, and uncertain. Offers while Off or Faulted, and after the Stop admission cutoff, are outside that session's offered total.</p>
+<p>A payload that may have been partly written belongs to uncertain if the write fails without a trustworthy accepted-prefix receipt. It never becomes definitely discarded. Unattempted queued payload is discarded on failure. Raw-plus-index failure is conservatively uncertain even if raw bytes may already exist. A successful best-effort cleanup after a failed operation does not retroactively upgrade uncertain bytes.</p>
+<p>Raw counts use received payload bytes. Display counts use rendered UTF-8 payload bytes. Queue overhead, sidecar bytes, and generated gap annotations are separate resource/file-size quantities. Stream positions remain in received-stream coordinates and must not be calculated by adding rendered lengths.</p>
+<h4>One confirmation rule</h4>
+<p>Successful flush and successful finalization both confirm the operation's buffered payload boundary. If that boundary includes the recovery candidate, the same transition closes the old gap at the candidate's position. A finalize during rotation or Stop has the same confirmation effect as a periodic flush.</p>
+<p>After the first successful recovery payload write, request a flush before writing another payload, unless an already-required finalization will provide that confirmation. This adds one deliberate flush per successful recovery attempt and shortens the provisional interval. It does not impose a wall-clock bound on slow storage.</p>
+<p>A display gap annotation is issued once before that candidate's write in the segment. It is provisional until confirmation; partial file output cannot be rolled back. Event-log recovery is committed only after confirmation.</p>
+<h4>Uniform failures and stop</h4>
+<p>A gap episode has an identity, original reason, optional earliest affected position, and bounded detail. Its creation increments the episode count exactly once. Retries and added details do not increment it. Retry backoff resets on confirmed recovery, not on an open that immediately fails to restore recording.</p>
+<p>Stop closes admission at the same gate as Offer. Accepted backlog is drained through the ordinary write, rotation, and confirmation rules. Stop suppresses recovery retries. Finalization returns a typed internal outcome distinguishing clean completion, failed completion, and abandonment, projected into existing public results.</p>
+<p>Existing outer stop deadlines remain authoritative. A deadline does not assert that a blocked write has ended. The owner retains outstanding resource obligations until work exits; shutdown ownership and global worker limits remain with the surrounding lifecycle work.</p>
+<h4>One Begin decision</h4>
+<p>User Begin and automated Begin use one decision function with an explicit origin. Automated Begin starts an Off recording, is idempotent for a live recording, and does not retry Faulted. Missing settings create a remembered Faulted condition even when no recorder was created. User Begin may retry after settings are corrected. Rule firings remain counted; repeated failures do not spam diagnostics.</p>
+<h3>Compatibility decisions</h3>
+<table>
+<thead>
+<tr>
+<th>Surface</th>
+<th>Decision</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Raw bytes, index syntax, display annotation syntax, filenames</td>
+<td>Preserve existing formats and segment policies. No frame wrapper or schema migration.</td>
+</tr>
+<tr>
+<td>Exported recording APIs and report variants</td>
+<td>Preserve signatures and variants. Use a private ordered update envelope for extra details, with a legacy projection for existing public consumers. Both projections use the same transition outcomes.</td>
+</tr>
+<tr>
+<td>Acquisition</td>
+<td>Preserve non-blocking admission and short gate locking. No file I/O on the producer.</td>
+</tr>
+<tr>
+<td>First-open failures</td>
+<td>Retry with First semantics until an open actually succeeds. Existing overwrite policy remains in force.</td>
+</tr>
+<tr>
+<td>Recovery reporting</td>
+<td>Change from successful write to successful flush/finalize. No hard one-second recovery promise.</td>
+</tr>
+<tr>
+<td>Fault count and instability</td>
+<td>Count distinct gap episodes; separately identify terminal begin and stop failures. Slow retry remains latched until Stop once unstable.</td>
+</tr>
+<tr>
+<td>Rule and Idle Begin</td>
+<td>Suppress automatic retries of Faulted until an explicit Stop/rearm or user retry. Preserve user retry.</td>
+</tr>
+<tr>
+<td>Overflow while recovering</td>
+<td>Preserve one unresolved episode until confirmation determines whether a distinct later gap exists. Count a later gap only on that determination.</td>
+</tr>
+<tr>
+<td>Close failure detail</td>
+<td>Deliver a diagnostic and event-log detail through the private update stream without opening a duplicate gap.</td>
+</tr>
+<tr>
+<td>Bounded report overflow</td>
+<td>Count missing notices and expose incomplete continuity evidence. A run with incomplete evidence cannot pass the continuity soak check.</td>
+</tr>
+</tbody>
+</table>
+<p>These behavior changes require corresponding Listener spec and ADR amendments when implemented. They do not authorize a public API break. The extra recovery flush needs a throughput check, especially under repeated faults.</p>
+<h3>Defect mapping</h3>
+<table>
+<thead>
+<tr>
+<th>Past class or finding</th>
+<th>Design feature</th>
+<th>Mechanical check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>LT-1 repeated retries counted as faults</td>
+<td>Episode creation owns counting; retry only changes deadline</td>
+<td>Long-outage and repeated failed-probe traces</td>
+</tr>
+<tr>
+<td>LT-2 first retry incorrectly uses Recovery</td>
+<td>First-open lifecycle has no Recovery constructor</td>
+<td>Fail First repeatedly, then succeed without a marker</td>
+</tr>
+<tr>
+<td>LT-3 loss starts too late</td>
+<td>One minimum-position rule over discarded and uncertain intervals</td>
+<td>Overflow followed by earlier write/flush failure</td>
+</tr>
+<tr>
+<td>LT-7 overflow close detail disappears</td>
+<td>Failure outcome contains detail; private report adapter consumes it</td>
+<td>Close failure reaches both diagnostic and event log</td>
+</tr>
+<tr>
+<td>LR-3 repeated rule Begin retries a refusal</td>
+<td>Begin origin and remembered Faulted condition</td>
+<td>Raw and Display, match and Idle, user retry</td>
+</tr>
+<tr>
+<td>Prior admission race</td>
+<td>Offer and admission change commit under one gate</td>
+<td>Concurrency model and real threaded adapter tests</td>
+</tr>
+<tr>
+<td>Prior lost finalize errors and flush starvation</td>
+<td>Common confirmation/failure path; due flush precedes next payload</td>
+<td>Rotation, Stop, persistent-backlog cases</td>
+</tr>
+<tr>
+<td>Partial I/O and double counting</td>
+<td>In-flight ownership and terminal uncertain classification</td>
+<td>Partial write, index failure, duplicate completion</td>
+</tr>
+</tbody>
+</table>
+<h3>Scope and remaining risks</h3>
+<p>This step preserves sidecar-first acquisition and existing file preparation. It does not promise atomic file-plus-index creation; acquisition repair remains a separately approved step. It does not add wire decoding or generated schemas: Listener's received bytes remain opaque, and no duplicated wire schema is being redesigned here.</p>
+<p>Filesystem and device failures can leave uncertain bytes and provisional display annotations on disk. Flush is an OS handoff, not power-loss durability. Stuck I/O can outlive logical Stop. Bounded report delivery can lose evidence, but must no longer lose it silently. The reducer cannot prove that a driver executed an effect correctly; scripted I/O, concurrency tests, and file-backed integration tests cover that boundary.</p>
+<p>Approval adopts these decisions and the attached acceptance contract. Implementation follows only after that approval.</p>
+<h3>Implementation sequence after approval</h3>
+<ol>
+<li>Land the deterministic regression fixtures and independent reference model, including the disputed recovery-overflow traces. Establish the existing file/format compatibility cases before changing the controller.</li>
+<li>Introduce private state, accounting, and effect types with their transition tests. Keep the production driver unchanged until the adapter can switch ownership coherently.</li>
+<li>Connect the driver and gate to the transition authority. Land admission/open behavior, common write/confirmation handling, then rotation/Stop handling in small tested commits. During migration, only one authority may decide a given recorder's state.</li>
+<li>Connect Begin origin and report adapters, then run concurrency, fault-injection, file-backed, and soak checks. Record approved behavioral decisions in the Listener spec and ADR, and close findings only with their regression evidence.</li>
+</ol>
+<p>Both candidate implementations use the same contract and fixtures. Any discovered ambiguity is resolved in that shared contract before comparing results.</p>
+</section><section id="contract"><h2>Recorder execution contract</h2><p>Draft for approval, 2026-12-01. This is the detailed contract for the <a href="#design">design</a>. Names below describe proposed private types, not existing public APIs.</p>
+<h3>Ownership and legal state</h3>
+<p>The producer and worker commit state transitions under the existing short gate lock. The worker alone executes file effects. The transition function emits bounded effect descriptions and structured notices; it does not await, touch files, format arbitrary strings, or call user code.</p>
+<p>The top-level state is Off, Faulted with a completed-session summary, or a live session. A live session has the following components. They are changed only through the transition function.</p>
+<table>
+<thead>
+<tr>
+<th>Component</th>
+<th>Cases and ownership</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Lifecycle</td>
+<td>BeforeFirst contains Waiting or Opening. Established contains Waiting, Opening, Active, or Closing. Only a successful First completion constructs Established.</td>
+</tr>
+<tr>
+<td>Admission</td>
+<td>Accepting; Omitting with the cause and cutoff; or Stopped with the admission cutoff. Stop overrides either other case.</td>
+</tr>
+<tr>
+<td>Intent</td>
+<td>Run or StopRequested. StopRequested cannot schedule another recovery retry.</td>
+</tr>
+<tr>
+<td>Continuity</td>
+<td>Healthy; Missing with one gap episode; or Recovering with that episode, a candidate, and an optional provisional later loss.</td>
+</tr>
+<tr>
+<td>Effect</td>
+<td>Idle, Opening, Writing, Flushing, or Closing. Each outstanding effect owns a unique operation token and its affected item or confirmation boundary.</td>
+</tr>
+<tr>
+<td>Accounting</td>
+<td>Payload totals, queue reservations, current item ownership, earliest unconfirmed position, and bounded per-episode metadata.</td>
+</tr>
+</tbody>
+</table>
+<p>These are not independently assignable fields. BeforeFirst cannot hold an active writer or a Recovery request. Active requires an established writer identity. Closing owns that writer's disposal obligation. Omitting requires an unresolved loss episode or a provisional loss associated with recovery. A recovery candidate must have been accepted after a successful reopen reopened admission. Outstanding effect kind and lifecycle must agree. A StopRequested session never accepts another item.</p>
+<p>Use nested enums and constructors for these constraints wherever practical; assert remaining cross-component invariants after every transition in debug/model runs. Do not expose a generic state setter. The finite state/event dispatch must enumerate variants without a wildcard that silently ignores newly added events.</p>
+<p>The driver holds the actual writer while an effect executes. The state retains its identity and the obligation to handle the result. The worker never reacquires the gate while retaining another lock the producer needs. Publication and wakeup use the existing bounded/non-blocking mechanism; notification is a hint to inspect committed state, not the authority for whether overflow occurred.</p>
+<h3>Positions and bounded ownership</h3>
+<p>Each Offer receives a monotonic session sequence, a received-stream position, and a payload length in that recorder's units. Sequence orders offers, including zero-length display items. Stream offset orders loss boundaries; the associated arrival time travels with that boundary. A backward wall-clock adjustment cannot move the chosen start forward.</p>
+<p>Raw payload length is the received byte length. Display payload length is the rendered UTF-8 byte length. Display stream positions are provenance, not file offsets. Generated annotations and index entries are file output, not additional offered payload. Budget cost includes payload and per-item overhead; zero-length items therefore still consume bounded capacity.</p>
+<p>The admission reservation travels with the queued or in-flight item until its payload allocation is released or transferred to another explicitly bounded owner. Removing an item from the queue does not make its retained allocation free. File buffers are bounded separately; buffered-payload accounting stores aggregate counts and boundaries rather than retaining a second payload copy.</p>
+<p>Length/cost additions are checked before admission. Counter arithmetic must not wrap. An unrepresentable accounting update produces an explicit accounting failure and closes admission; it cannot silently classify the item as recorded. Size-cap comparisons use checked arithmetic and preserve the existing soft-cap treatment of a single oversized item.</p>
+<h3>Byte accounts</h3>
+<p>Let O be payload offered while this recording session is enabled and before its Stop cutoff. At every committed transition:</p>
+<pre><code>O = Q + I + B + C + D + U
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>Account</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Q</td>
+<td>Accepted items not yet submitted to a payload write.</td>
+</tr>
+<tr>
+<td>I</td>
+<td>The current payload write attempt; its outcome has not been committed.</td>
+</tr>
+<tr>
+<td>B</td>
+<td>Successfully written payload not yet confirmed by a successful flush/finalize covering it.</td>
+</tr>
+<tr>
+<td>C</td>
+<td>Confirmed payload handed to the OS. This is not a stable-storage guarantee.</td>
+</tr>
+<tr>
+<td>D</td>
+<td>Payload known not to have been attempted, including rejected offers and discarded backlog.</td>
+</tr>
+<tr>
+<td>U</td>
+<td>Payload that may exist partially or wholly but cannot be confirmed after failure or abandonment.</td>
+</tr>
+</tbody>
+</table>
+<p>An Offer increments O and either Q or D atomically. Off/Faulted offers and offers after the Stop cutoff do not change O. A failed enqueue after reservation rolls it back and moves that offered payload to D with an explicit failure notice.</p>
+<p>Dispatching a payload transfers Q to I. Successful completion transfers I to B. A failed payload attempt transfers I to U when the writer cannot prove a narrower outcome. If a preceding gap-marker operation fails before payload dispatch, the still-unattempted item goes to D. Remaining Q goes to D on segment failure. Existing B goes to U when its confirmation fails. C never moves backwards.</p>
+<p>Raw write success followed by index-write failure is an attempted failure, not evidence that raw bytes are absent. Conservatively classifying the whole item U preserves current writer interfaces. A future trustworthy partial receipt could refine this partition, but is not required or assumed here.</p>
+<p>A confirmation effect owns a boundary covering exactly the B that preceded it; no other writer operation runs concurrently. Success transfers that B to C. Failure transfers that B to U and starts or extends loss. Cleanup after a failed write is not a normal confirmation: it releases the resource and reports additional failure detail without upgrading U.</p>
+<p>Uncertain and discarded totals are disjoint classifications of offered payload. A gap's range is a conservative continuity envelope, not an assertion that every byte in it is physically absent. Actual on-disk data can overlap an uncertain range. Never sum an envelope's width with D or U to obtain loss totals.</p>
+<h3>Gap episodes and recovery candidates</h3>
+<p>A gap episode owns an identity, original reason, fault time, optional earliest affected position, and bounded detail. Empty-source faults may have no affected byte. Adding evidence takes the minimum stream offset and retains its associated time. Additional failures preserve the original reason and append/coalesce bounded detail.</p>
+<p>Creating an episode commits its GapOpened event and increments the episode counter together. The ten-minute instability window uses episode fault times. Once instability is reached, slow retry remains latched until the session ends. Terminal Begin failures and failures while stopping are recorded separately; they do not falsify the episode-count invariant.</p>
+<p>Opening a file never closes a gap. A successful reopen establishes an admission fence. The first accepted item after that fence becomes a recovery candidate, with its position retained even while queued. Pre-overflow backlog accepted before the fence can be written and confirmed but cannot close the gap.</p>
+<p>Before the candidate payload is dispatched, emit its display gap annotation once if required. The candidate tracks whether that annotation was attempted, whether the payload was attempted, and whether the payload succeeded. Repeated successful writes cannot cause duplicate annotations: after candidate success, the scheduler confirms it before dispatching another payload. Raw has no annotation effect.</p>
+<p>If overflow occurs before candidate confirmation, close admission immediately and retain one provisional later loss, starting at the first omitted offer. Emit a detail notice immediately because the worker may be stuck. Do not create a second episode yet. Further omitted offers extend that later loss; they allocate no additional records.</p>
+<p>On confirmation covering the candidate, close the original episode at the candidate's position. If a provisional later loss exists, atomically promote it to a new episode, using its original omission time and position, and increment the episode count once. Admission remains closed while the pre-loss backlog drains. This can produce GapClosed followed by GapOpened in one committed transition.</p>
+<p>If the candidate fails before confirmation, merge its uncertain/discarded range and any provisional later loss into the original episode. Emit no second GapOpened and do not increment the episode count. Reset the candidate; keep admission closed until a later successful reopen. Metadata is bounded to one episode, one candidate, and one provisional later loss.</p>
+<p>If overflow occurs before any eligible recovery candidate was accepted, it simply extends the current episode. If overflow occurs while Healthy, it immediately creates an episode and counts it; accepted pre-overflow backlog still drains. A no-byte episode can close when a recovery candidate is confirmed without producing a display gap line.</p>
+<h3>Event handling and scheduling</h3>
+<p>Completions and scheduling are separate events. A RetryDue event may dispatch an open; its completion is a later event. Rotation may dispatch a close, then an open after close completion. Neither sequence is an atomic transition across I/O.</p>
+<table>
+<thead>
+<tr>
+<th>Event and applicable context</th>
+<th>Committed action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>User or automatic Begin while Off</td>
+<td>Validate settings, create BeforeFirst, and enable admission. Missing settings produce Faulted and one refusal notice.</td>
+</tr>
+<tr>
+<td>User Begin while Faulted</td>
+<td>Revalidate current settings and create a new session if valid. A new user attempt may report a new refusal.</td>
+</tr>
+<tr>
+<td>Automatic Begin while Faulted</td>
+<td>Remain Faulted; count the firing/suppression without repeating the refusal.</td>
+</tr>
+<tr>
+<td>Begin while live</td>
+<td>Idempotent; no wait on file work or retirement.</td>
+</tr>
+<tr>
+<td>Offer while Accepting, within budget</td>
+<td>Enqueue and account atomically; establish a candidate if this is the first eligible recovery item.</td>
+</tr>
+<tr>
+<td>Offer over budget in any accepting phase, including Opening</td>
+<td>Close admission; record the omission using the episode/candidate rules above; retain accepted backlog.</td>
+</tr>
+<tr>
+<td>Offer while Omitting</td>
+<td>Add D and update the applicable loss boundary.</td>
+</tr>
+<tr>
+<td>Offer while Off, Faulted, or Stopped admission</td>
+<td>Ignore for the session's offered total.</td>
+</tr>
+<tr>
+<td>RetryDue in Waiting, with Run intent and no effect</td>
+<td>Dispatch First for BeforeFirst, Recovery for Established. Admission stays closed during a retry open. Initial opening may accept backlog.</td>
+</tr>
+<tr>
+<td>Open success</td>
+<td>Install the matching writer, establish the lifecycle if this was First, and report segment opening. Reopen admission only if Run intent still permits it and no overflow cutoff requires draining.</td>
+</tr>
+<tr>
+<td>First open retryable failure</td>
+<td>Discard Q, create or extend one episode, remain BeforeFirst Waiting, and schedule backoff if Run intent remains.</td>
+</tr>
+<tr>
+<td>First open terminal failure</td>
+<td>Discard Q, finish an existing episode with a terminal-begin cause, report refusal, and settle Faulted. No open episode survives the completed session.</td>
+</tr>
+<tr>
+<td>Established open failure of either error class</td>
+<td>Discard Q, create/extend loss, and wait with backoff; under Stop intent, settle the failed drain without retrying.</td>
+</tr>
+<tr>
+<td>Dispatch payload with an active idle writer</td>
+<td>Check rotation/cap first. If no boundary is needed, transfer the head Q item to I and dispatch the annotation/payload sequence.</td>
+</tr>
+<tr>
+<td>Write success</td>
+<td>Transfer I to B. If it was the candidate, require confirmation before another payload. Otherwise continue draining or ordinary scheduling.</td>
+</tr>
+<tr>
+<td>Write failure</td>
+<td>Classify I or the unattempted candidate as specified above; classify B and Q; retain/merge episode context; perform best-effort disposal once.</td>
+</tr>
+<tr>
+<td>Flush due with an idle active writer</td>
+<td>Dispatch confirmation before the next payload, including while draining overflow or Stop backlog.</td>
+</tr>
+<tr>
+<td>Flush success</td>
+<td>Confirm its B boundary; settle candidate and provisional loss if covered. No candidate or no payload means no recovery claim.</td>
+</tr>
+<tr>
+<td>Flush failure</td>
+<td>Classify B as U, discard Q, create/extend loss, and dispose the segment once.</td>
+</tr>
+<tr>
+<td>Period/cap boundary before the next queued item</td>
+<td>Retain that item in Q; dispatch Close. Success confirms B, then dispatch the ordinary Rotation/SizeCap open needed for backlog. Failure follows segment failure.</td>
+</tr>
+<tr>
+<td>Overflow cutoff and no Q/I remains</td>
+<td>Finalize the segment if present. Confirmation may resolve recovery. Wait before Recovery if Run intent remains; otherwise finish Stop.</td>
+</tr>
+<tr>
+<td>Stop in any live phase</td>
+<td>Set StopRequested and Stopped admission at the gate. Cancel pending retry scheduling; retain outstanding effects and accepted backlog.</td>
+</tr>
+<tr>
+<td>Stop while Off or Faulted</td>
+<td>Idempotently settle Off. Faulted clears its automatic-Begin suppression only on this explicit rearm boundary.</td>
+</tr>
+<tr>
+<td>Normal Close success</td>
+<td>Confirm its boundary, dispose the writer, then follow its continuation: rotation, overflow wait, or terminal settlement.</td>
+</tr>
+<tr>
+<td>Close failure</td>
+<td>Classify its B as U, add close detail, discard Q if continuation cannot proceed, and settle or retry according to intent. Never silently clean up the failure.</td>
+</tr>
+</tbody>
+</table>
+<p>Stop can finish an already-started open and drain accepted backlog. If initial backlog exists but First has not yet been dispatched, one First attempt may be made solely to drain it. Stop can also open a rotation/size-cap successor needed for accepted backlog. It never starts a recovery retry after failure. With no accepted backlog and no outstanding effect, it does not open an empty file just to stop it.</p>
+<p>The worker's dispatch priority is: apply Stop intent; settle a matching completion; perform required candidate confirmation or overdue flush; finish a required boundary; then dispatch the next payload or due retry. A permanently nonempty queue cannot starve flush. A timer alone does not force empty period files; preserve the existing item-driven rotation policy and forward-only period selection.</p>
+<p>A flush deadline that passes during a busy effect remains due until a flush/finalize services it or the segment is disposed. A timer wakeup while busy must not erase that obligation. Due state is derived from the retained monotonic deadline, not from a lossy wakeup message.</p>
+<p>Timer/wakeup events that are no longer applicable are explicit no-ops. Repeated Stop and Begin have the behavior above. Duplicate/stale completions are rejected by token without state or byte mutation; the driver still owns safe disposal of any orphan result. A wrong completion kind for the live token is an internal fault: close admission, preserve ownership, and settle through failure handling. Do not panic or pretend it succeeded. Internal dispatch requests with unmet preconditions are rejected and exposed in debug/model checks.</p>
+<p>This dispatch policy covers all event classes in all lifecycle phases. Implementation must enumerate them and test those rejection/no-op cases as well as successful transitions; generators must not filter out an inconvenient but reachable interleaving.</p>
+<h3>Retry and termination outcomes</h3>
+<p>Backoff delays are 1, 2, 4, 8, 16, 30 seconds, then 30 seconds, measured from a completed failed attempt/disposal to the next scheduled attempt. Once unstable, use the existing five-minute interval. Reset ordinary backoff on confirmed recovery. A candidate that repeatedly writes successfully but fails confirmation stays in the same episode and continues backoff.</p>
+<p>Stop uses the same confirmation path: a successful finalization covering the candidate emits recovery before terminal settlement. Any remaining episode then ends with a cause of Stop, terminal Begin refusal, or abandonment. Exactly one terminal event follows each episode in a settled session; unresolved live sessions may still have an open episode. Terminal cause is retained internally rather than calling every ending a successful Stop.</p>
+<p>Internal finalization carries distinct data and resource outcomes. Clean means all accepted work is settled and the writer was disposed successfully. Failed includes discarded accepted backlog, uncertain payload, operation panic, or finalize error; previously completed historical gaps alone do not make a later clean Stop fail. Abandoned means the outer deadline expired while a resource obligation remained. It is never reported as clean.</p>
+<p>On abandonment, terminal accounting conservatively classifies outstanding I/B as U and Q as D, then freezes the session summary. Physical ownership remains with the retiring worker until it releases its retained data and resource. Late completions only release those obligations; they do not rewrite the frozen public outcome. Do not implement abandonment by releasing a worker permit while the underlying task still runs. Integration uses the existing lifecycle owner and deadlines, with any missing global ownership work tracked in its own approved step.</p>
+<h3>Reporting and public adapters</h3>
+<p>The reducer commits numbered internal updates containing existing public reports plus private detail and terminal-episode notices. The pipeline consumes that one stream and produces diagnostics/event-log lines. Existing public report methods remain a projection of the same stream, preserving exported signatures and variants. A recorder has one selected consumer; the private and legacy projections must not race to drain it.</p>
+<p>Episode counters and final totals belong to the state, not to successful notice delivery. A bounded notice ring may coalesce repeated detail for one episode. If critical evidence cannot be retained, increment a monotonic missing-notice count and latch incomplete-continuity-evidence. The next snapshot/drain and final summary expose this condition; the event log records it when delivery resumes. This does not reconstruct dropped reports or guarantee delivery after process death.</p>
+<p>Thus the model proves exact event creation. Adapter tests prove delivery while capacity suffices and explicit evidence-loss reporting when it does not. The soak verifier must fail or mark the run inconclusive on incomplete evidence, never certify continuity merely because surviving gaps can excuse missing data.</p>
+<h3>Worked traces</h3>
+<table>
+<thead>
+<tr>
+<th>Trace</th>
+<th>Required result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Initial open pending; queue fills; open succeeds</td>
+<td>One overflow episode; admission stays closed; accepted prefix drains into the first segment; no Recovery before First succeeds.</td>
+</tr>
+<tr>
+<td>Initial open fails twice; folder then becomes usable</td>
+<td>One episode; all attempts remain First; first confirmed candidate closes it.</td>
+</tr>
+<tr>
+<td>Gap starts at 0; recovery accepts bytes at 100; overflow at 300; candidate confirms</td>
+<td>Close old gap at 100; create later gap at 300; keep draining accepted bytes before 300; count two episodes only after separation is established.</td>
+</tr>
+<tr>
+<td>Same trace, but candidate/confirmation fails</td>
+<td>One original episode spanning the uncertainty; no duplicate GapOpened; later loss merges.</td>
+</tr>
+<tr>
+<td>Healthy overflow at 300; older unconfirmed data at 200 fails</td>
+<td>One episode widened to 200, preserving the original overflow reason and adding write/flush detail.</td>
+</tr>
+<tr>
+<td>Candidate succeeds; rotation finalization succeeds before periodic flush</td>
+<td>Confirmation closes the gap at the candidate, then rotation proceeds.</td>
+</tr>
+<tr>
+<td>Candidate succeeds; Stop finalization succeeds</td>
+<td>Recovery closes at the candidate, then Stop settles; it is not falsely reported as stopping in that old gap.</td>
+</tr>
+<tr>
+<td>First retry later becomes terminal</td>
+<td>The episode ends with terminal-begin cause, Faulted retains the refusal, automated Begin remains suppressed.</td>
+</tr>
+<tr>
+<td>Stop deadline expires during an attempted write</td>
+<td>Frozen result is Abandoned with uncertainty; the late worker retains resource obligations until actual exit.</td>
+</tr>
+</tbody>
+</table>
+</section><section id="acceptance"><h2>Recorder acceptance cases</h2><p>Draft for approval, 2026-12-01. Both Step 3 implementations use these cases and the same external fixtures. IDs here identify requirements, not Rust test functions.</p>
+<h3>Required deterministic cases</h3>
+<table>
+<thead>
+<tr>
+<th>ID</th>
+<th>Scenario</th>
+<th>Required observation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A01</td>
+<td>First open remains pending while offers fill the budget</td>
+<td>One overflow episode; no post-cutoff admission; accepted prefix survives a successful open and drain.</td>
+</tr>
+<tr>
+<td>A02</td>
+<td>Overflow before, during, and just after open completion</td>
+<td>Same committed admission/loss outcome for equivalent ordering; completion never clears a later overflow.</td>
+</tr>
+<tr>
+<td>A03</td>
+<td>First open fails repeatedly for a simulated 120 seconds</td>
+<td>One episode, no false instability, scheduled delays 1/2/4/8/16/30/30; every attempt is First.</td>
+</tr>
+<tr>
+<td>A04</td>
+<td>First open eventually succeeds with no destination marker, including rotation mode</td>
+<td>Existing First preparation applies; candidate confirmation closes the episode.</td>
+</tr>
+<tr>
+<td>A05</td>
+<td>First retry changes from retryable failure to terminal refusal</td>
+<td>One refusal, terminal gap ending with correct cause, no leaked open episode.</td>
+</tr>
+<tr>
+<td>A06</td>
+<td>Healthy overflow followed by failure of older unconfirmed bytes</td>
+<td>Earliest affected position moves backward; original reason and one episode are preserved.</td>
+</tr>
+<tr>
+<td>A07</td>
+<td>Overflow drain closes with an error</td>
+<td>Unconfirmed payload becomes uncertain; close detail reaches diagnostic and event log once.</td>
+</tr>
+<tr>
+<td>A08</td>
+<td>Recovery candidate queued; overflow before its write starts; candidate confirms</td>
+<td>Old gap closes at the candidate and later omission becomes a distinct gap.</td>
+</tr>
+<tr>
+<td>A09</td>
+<td>Recovery candidate in flight; overflow; write or confirmation fails</td>
+<td>Later omission merges into the original episode; no duplicate opening/count.</td>
+</tr>
+<tr>
+<td>A10</td>
+<td>Recovery candidate succeeds; several accepted items await dispatch</td>
+<td>Candidate is confirmed before another payload; display gap annotation is issued once for that attempt.</td>
+</tr>
+<tr>
+<td>A11</td>
+<td>Candidate confirmation comes from size-cap or period finalization</td>
+<td>Exactly the same recovery endpoint as a periodic flush; no stale recovery state.</td>
+</tr>
+<tr>
+<td>A12</td>
+<td>Stop arrives before candidate confirmation</td>
+<td>Successful finalization closes recovery; failed finalization keeps its uncertainty and reports failed Stop.</td>
+</tr>
+<tr>
+<td>A13</td>
+<td>Flush succeeds during overflow drain with no eligible recovery candidate</td>
+<td>Older backlog is confirmed without closing a gap that starts after it.</td>
+</tr>
+<tr>
+<td>A14</td>
+<td>Simulated 40-byte prefix accepted from a 100-byte attempt, then error</td>
+<td>The attempted item is conservatively uncertain under the current writer interface; it is never wholly classified as definitely unwritten.</td>
+</tr>
+<tr>
+<td>A15</td>
+<td>Raw write succeeds but sidecar write or flush fails</td>
+<td>Raw bytes may exist; item remains conservatively uncertain; no fabricated exact loss count.</td>
+</tr>
+<tr>
+<td>A16</td>
+<td>Display gap-marker write fails before payload dispatch</td>
+<td>Candidate payload and untouched queue are discarded, not classified as attempted; partial annotation remains possible.</td>
+</tr>
+<tr>
+<td>A17</td>
+<td>A nonempty queue spans several flush deadlines</td>
+<td>Due flush is dispatched before the next payload; no starvation.</td>
+</tr>
+<tr>
+<td>A18</td>
+<td>Stop in initial waiting/opening, recovery waiting/opening, writing, draining, and closing</td>
+<td>Admission closes at one cutoff; accepted work settles; no recovery retry after failure.</td>
+</tr>
+<tr>
+<td>A19</td>
+<td>Write/rotation/open failure occurs while draining Stop backlog</td>
+<td>Failed final outcome, accounted backlog, no silent clean Stop, no retry loop.</td>
+</tr>
+<tr>
+<td>A20</td>
+<td>Outer deadline expires; completion arrives later</td>
+<td>Abandoned summary remains frozen; retained resource/item obligations release only on actual completion/disposal.</td>
+</tr>
+<tr>
+<td>A21</td>
+<td>Duplicate, stale-generation, and wrong-kind completions</td>
+<td>No double settlement or renewed admission; wrong live kind becomes an explicit internal failure.</td>
+</tr>
+<tr>
+<td>A22</td>
+<td>Raw/Display Begin via byte rule and Idle after refusal or missing settings</td>
+<td>First attempt reports once, subsequent firings remain counted but do not retry; user Begin can retry.</td>
+</tr>
+<tr>
+<td>A23</td>
+<td>Explicit Stop/rearm after Faulted, then automatic Begin</td>
+<td>Suppression resets at the documented rearm boundary; a new attempt is allowed.</td>
+</tr>
+<tr>
+<td>A24</td>
+<td>Zero-length display items, oversized item, exact-budget boundary, checked-arithmetic failure</td>
+<td>Item overhead bounds memory; no wrap; existing soft size-cap semantics retained.</td>
+</tr>
+<tr>
+<td>A25</td>
+<td>Wall clock moves backward; queued items cross period/cap boundaries</td>
+<td>Rotation only advances; stream offsets choose loss start; empty timer ticks do not create files.</td>
+</tr>
+<tr>
+<td>A26</td>
+<td>Reopen succeeds repeatedly but candidate confirmation fails</td>
+<td>One gap episode; backoff does not reset on open; no false recovery.</td>
+</tr>
+<tr>
+<td>A27</td>
+<td>Three genuinely separate gaps within ten minutes</td>
+<td>Exactly three episodes trigger lasting instability; later retries remain slow until Stop.</td>
+</tr>
+<tr>
+<td>A28</td>
+<td>Report consumer stalls past capacity</td>
+<td>Missing notices are counted and incomplete continuity evidence reaches snapshot/final summary; verifier does not pass the run.</td>
+</tr>
+<tr>
+<td>A29</td>
+<td>Terminal first-open failure with no offers; gap with no lost payload</td>
+<td>Optional loss position remains absent; no fabricated byte offset or unnecessary gap annotation.</td>
+</tr>
+<tr>
+<td>A30</td>
+<td>Existing public adapters and private pipeline updates consume equivalent runs</td>
+<td>Same legacy reports/results; extra detail reaches the pipeline; there is no second independently computed state.</td>
+</tr>
+</tbody>
+</table>
+<h3>Property and model verification</h3>
+<p>Build the independent reference model from an ordered list of offered item identities, attempted writes, confirmed boundaries, and omissions. The production implementation may use aggregate counts; the model retains small explicit sets. Do not copy the production transition helper into the oracle.</p>
+<p>After each committed event, compare account totals and state observations. Check that every offered payload byte has one account; each physical item has one owner; no post-cutoff item is admitted; no confirmation includes a later write; and every committed episode opening has one count. A settled session has one terminal event per episode. A live unresolved episode has none yet.</p>
+<p>Generate real interleavings by separating dispatch from completion. Offers, overflow, Stop, and timer events may occur while an effect is pending. Include no-op, rejected, duplicate, and stale events. Generate zero payloads, empty queues, equal offsets, backward wall times, cap boundaries, and failure on each operation stage. Persist minimized counterexamples as ordinary deterministic regression inputs.</p>
+<p>The small model checks semantic event emission, not guaranteed delivery through an overflowing queue. Report adapter properties separately cover delivery, coalescing, and evidence-loss disclosure.</p>
+<h3>Concurrency and driver verification</h3>
+<p>Use Loom around the actual admission/state primitives behind an interchangeable synchronization layer. If the Tokio queue cannot be modeled directly, use a bounded modeled handoff with the same reservation/commit protocol and retain real-thread integration tests against the production queue. A parallel toy algorithm is not sufficient evidence about the production gate.</p>
+<p>Exercise Offer against completion, Stop, overflow, and failure. Check reservation rollback on failed enqueue and that an in-flight allocation remains counted against its owner. Verify lock ordering and absence of await/I/O under the gate by code inspection plus focused driver tests.</p>
+<p>Script the writer at a lower level than a simple success/failure return: allow a prefix to be accepted, then fail; fail index output after raw output; block until an explicit test release; and fail finalization independently. File-backed tests preserve raw byte order, sidecar-first acquisition, rotation, append/refuse policy, and annotation syntax. No test should require a busy disk or an arbitrary real-time sleep to reach its failure case.</p>
+<h3>Integration and comparison gate</h3>
+<p>Retain all current recorder, pipeline, rotation, and shutdown regression cases. The production-path suite and the cases above must pass before comparing implementations. Run Listener tests, workspace clippy and formatting, and the existing documentation check when authoritative docs change. Add rustdoc or dependency-policy checks only when those surfaces change.</p>
+<p>Measure recovery-flush overhead with a fixed workload and fault schedule. Preserve the existing byte budget and observe peak retained item memory, not just queue depth. Continuous healthy recording should not acquire a flush-per-item policy.</p>
+<p>Run the existing external soak verifier, strengthened to reject an incomplete-evidence marker. Its sequence checks detect missing/reordered/duplicate data; they do not prove that every network-sent byte reached the recorder. Separate upstream transport loss from recorder-offered accounting, and retain the event log alongside files.</p>
+<p>Choose between implementations first by these correctness results, explicit ownership, bounds, and compatibility. Compare code size and branch count only after those conditions are met. A failure of the shared contract is a design issue to resolve before declaring either implementation the winner.</p>
+</section><section id="analysis"><h2>Review analysis of the original Step 3 draft</h2><p>Prepared 2026-12-01. This analysis assesses the preserved <a href="#original-draft">original draft</a> against repository baseline <code>b6a46dc551009804466d4996b0a9e4c496b6456b</code>. The replacement proposal is in <a href="#design">design</a>; source support is in <a href="#evidence">evidence</a>.</p>
+<h3>Verdict</h3>
+<p>The original draft selects the right problems and several useful mechanisms. It is not yet a sufficiently complete shared implementation contract. Its transition table excludes events that current behavior allows, and several claimed invariants contradict its own rows. These are design defects in the proposal, not claims that a new implementation has already failed.</p>
+<p>The replacement retains its scope and compatibility goals. It adds explicit asynchronous effects, owned byte accounts, and recovery context. Its main cost is a small amount of additional state to distinguish genuine recovery from a provisional write.</p>
+<h3>What the original gets right</h3>
+<p>First-open retries need a distinct lifecycle so a failed initial attempt cannot accidentally become a Recovery open. The proposed StartWaiting state identifies that problem accurately.</p>
+<p>Recovery should require evidence that output was successfully flushed. The distinction between opening a file and restoring useful recording is essential, especially during repeated disk failures.</p>
+<p>The producer must remain independent of disk latency. Preserving the gate and reporting overflow before the worker catches up protects acquisition and retains a prior concurrency fix.</p>
+<p>Separating uncertain payload from definitely discarded payload is a sound accounting direction. The original also correctly requires historical regression cases, a state-machine oracle, failure injection, and concurrency verification before implementation.</p>
+<h3>Findings and their resolution</h3>
+<table>
+<thead>
+<tr>
+<th>Finding</th>
+<th>Concrete counterexample</th>
+<th>Replacement decision</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Reachable events are declared impossible</td>
+<td>Starting accepts offers; its pending open can outlast a full queue, but Starting plus Overflow has no row</td>
+<td>Admission applies during all eligible phases; pending open and completion are distinct events</td>
+</tr>
+<tr>
+<td>Recovery overflow duplicates a gap</td>
+<td>Resuming plus Overflow emits a new GapOpened and replaces the original boundary before confirmation</td>
+<td>Retain a provisional later loss; split only after a confirmed interval, otherwise merge</td>
+</tr>
+<tr>
+<td>State payloads do not retain required facts</td>
+<td>StartWaiting later needs a loss start; Resuming needs its candidate endpoint; Stopping needs prior continuity</td>
+<td>Typed session context carries these facts across phase changes</td>
+</tr>
+<tr>
+<td>Partial failure has no precise account</td>
+<td>A write accepts a prefix, or raw succeeds before index failure</td>
+<td>Explicit in-flight account; unknown attempted outcome becomes uncertain</td>
+</tr>
+<tr>
+<td>Confirmation differs by exit path</td>
+<td>A recovery candidate is confirmed by rotation finalize, but the table stays Resuming</td>
+<td>One confirmation transition shared by flush, rotation, and Stop</td>
+</tr>
+<tr>
+<td>Fault-count invariant is false mid-trace</td>
+<td>GapOpened occurs at overflow; count changes only when draining finishes</td>
+<td>Episode creation and counting commit atomically</td>
+</tr>
+<tr>
+<td>First retry becomes terminal without ending its episode</td>
+<td>StartWaiting opens a gap, then terminal failure enters Faulted</td>
+<td>Typed terminal episode cause and settled-session invariant</td>
+</tr>
+<tr>
+<td>Retry reset point is unspecified</td>
+<td>Open repeatedly succeeds, but each first flush fails</td>
+<td>Reset backoff only on confirmed recovery</td>
+</tr>
+<tr>
+<td>Bounded delivery is confused with exact reporting</td>
+<td>Existing unread-report queue drops oldest entries at its fixed cap</td>
+<td>State owns counts; missing notices make evidence explicitly incomplete</td>
+</tr>
+</tbody>
+</table>
+<p>The partial-write example does not require a new accepted-byte API to be correct. Conservative uncertainty is sufficient. Calling uncertain data definitely absent would not be sufficient, even if the accounting equation still balanced numerically.</p>
+<h3>Important qualifications to the initial review</h3>
+<p>Merely retaining the original gap during a recovery overflow is not the complete fix. A later successful flush can establish real recorded data between two losses. Always merging them would hide that separation. The replacement therefore delays the split decision until confirmation, with bounded provisional metadata.</p>
+<p>Similarly, fault counting cannot always happen at the first observation of a provisional later loss: its status as a separate episode is still unknown. The exact invariant is that every committed GapOpened has one episode count. A later promotion retains the original loss time for the instability window.</p>
+<p>The existing soak verifier is useful external evidence, but it is not a full byte-accounting oracle. It checks generator sequence continuity across recorded segments and logged recovery boundaries. It must also reject missing report evidence, and its network-sent sequence space must not be confused with bytes actually offered to the recorder.</p>
+<h3>Tradeoffs in the replacement</h3>
+<table>
+<thead>
+<tr>
+<th>Choice</th>
+<th>Benefit</th>
+<th>Cost or limitation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Separate lifecycle and continuity within one transition authority</td>
+<td>Preserves history across open, drain, and Stop without one enormous flat enum</td>
+<td>Cross-component invariants still need constructors, assertions, and model checks</td>
+</tr>
+<tr>
+<td>One provisional later loss</td>
+<td>Correctly distinguishes recovery from repeated failure without dropping useful backlog</td>
+<td>Adds merge/promotion logic that must be covered by explicit traces</td>
+</tr>
+<tr>
+<td>Immediate confirmation after the first recovery payload</td>
+<td>Shortens uncertainty and prevents repeated marker emission</td>
+<td>Adds flush overhead during recovery; no guarantee against blocked storage</td>
+</tr>
+<tr>
+<td>Conservative whole-item uncertainty</td>
+<td>Works with current writer interfaces and raw/index failure semantics</td>
+<td>Can overstate the possibly missing range; cannot give exact durable byte counts</td>
+</tr>
+<tr>
+<td>Private ordered update envelope</td>
+<td>Preserves public signatures and enum variants while delivering added detail</td>
+<td>Requires one carefully tested adapter and one selected consumer</td>
+</tr>
+<tr>
+<td>Explicit report-loss signal</td>
+<td>Prevents a successful-looking continuity claim after notice loss</td>
+<td>Does not reconstruct lost events or guarantee delivery after process death</td>
+</tr>
+</tbody>
+</table>
+<p>No claim is made that changing flags to enums alone removes the bugs. The useful change is concentrating ownership and mutation, making in-flight work explicit, and verifying transitions that cross producer/worker boundaries.</p>
+<h3>Approval recommendation</h3>
+<p>Approve the replacement only with its execution and acceptance contracts attached. The choices requiring an explicit behavior decision are confirmation timing, episode-based instability, provisional-loss promotion, rule Begin suppression/rearm, and reporting incomplete continuity evidence.</p>
+<p>After approval, implement in small changes and run the shared cases through production adapters. Preserve existing tests and file behavior. Do not mark LT-1, LT-2, LT-3, LT-7, or LR-3 closed merely because their labels appear in a step or because a reference model agrees with a copy of itself.</p>
+</section><section id="evidence"><h2>Recorder redesign supporting evidence</h2><p>Prepared 2026-12-01. Repository baseline: <code>b6a46dc551009804466d4996b0a9e4c496b6456b</code>. Paths below are relative to the wiredata workspace; line numbers refer to that baseline. Excerpts are included so the review remains understandable without repository access. They support the stated observations, not proof of the proposed replacement.</p>
+<h3>Admission while the first open is pending</h3>
+<p>Source: <code>listener/src/record/controller.rs</code>, lines 278 onward and 1642 onward.</p>
+<p>The initial gate enables acceptance. Existing concurrency fixtures fill the queue while the first segment is still opening and then race overflow with open completion. The intended outcome retains the accepted prefix and leaves admission closed after overflow. Therefore Starting plus Overflow is reachable and must be specified.</p>
+<pre><code class="language-rust">// Items queue while the first segment opens (§56.1).
+state: RecordingState::Enabled,
+accepting: true,
+overflowed: false,
+gap_start: None,
+</code></pre>
+<h3>Raw output can precede a failed index operation</h3>
+<p>Source: <code>listener/src/record/file.rs</code>, lines 344 through 361.</p>
+<pre><code class="language-rust">self.file.write_all(bytes).await?;
+self.stream_offset += bytes.len() as u64;
+if let Some(sidecar) = &amp;mut self.sidecar {
+    // The index line is constructed from the chunk's start offset and time.
+    // ...
+    sidecar.write_all(line.as_bytes()).await?;
+}
+</code></pre>
+<p>The excerpt omits index formatting but preserves operation order. A returned error does not establish that no raw payload was written. The current recorder writer methods return success/error rather than an accepted-prefix receipt. Conservative uncertainty therefore fits the existing interface.</p>
+<h3>Flush and finalize share the same underlying confirmation</h3>
+<p>Source: <code>listener/src/record/file.rs</code>, lines 364 through 376.</p>
+<p>Raw flush flushes the data file and then its sidecar. Finalize delegates to that flush. Both can therefore establish the same successful confirmation boundary for the controller; neither should have a different recovery rule merely because it is reached through rotation or Stop.</p>
+<h3>Confirmation is not storage durability</h3>
+<p>Source: <code>listener/docs/listener_specification.md</code>, section 56.1, around line 1289.</p>
+<blockquote>
+<p>A flush that is due is not put off by a backlog of queued data; it runs before the next queued item is written. A flush hands the data to the operating system. It is not guaranteed to be on the storage medium.</p>
+</blockquote>
+<p>The replacement uses OS confirmation, preserves flush priority, and avoids a hard recovery-time claim when I/O may block.</p>
+<h3>Existing state is distributed</h3>
+<p>Source: <code>listener/src/record/controller.rs</code>, Gate near line 245 and Controller near line 491.</p>
+<p>The gate owns public state, accepting, overflowed, and gap start. The controller separately owns segment presence, gap reason, closing-gap status, ever-opened status, retry state, first unflushed position, and last fault. A change that merely moves the same independently mutable facts into differently named fields would preserve the structural weakness.</p>
+<h3>Report retention is bounded and can lose history</h3>
+<p>Source: <code>listener/src/record/controller.rs</code>, report capacity near line 209 and report insertion near line 340.</p>
+<pre><code class="language-rust">if reports.len() == MAX_PENDING_REPORTS {
+    reports.pop_front();
+}
+reports.push_back(report);
+</code></pre>
+<p>The current fixed limit is 256 unread reports. Exact semantic event creation and guaranteed external delivery are different claims. The replacement requires an explicit incomplete-evidence signal when delivery cannot retain all notices.</p>
+<h3>Automated and user Begin share a retrying path</h3>
+<p>Source: <code>listener/src/runtime/pipeline.rs</code>, Begin implementation near line 1482, match and Idle call sites near lines 1273 and 1321.</p>
+<p>The Begin path returns early for a non-faulted recorder, but retires and recreates a Faulted recorder. A missing destination sets remembered begin-fault state and emits an error. Passing an explicit origin through one decision function permits user retry while suppressing repeated automated attempts.</p>
+<h3>Stop and file ownership extend beyond the controller table</h3>
+<p>Source: <code>listener/src/runtime/pipeline.rs</code>, retirement near line 1530 and bounded finish near line 1985; <code>evidence/core_redesign.md</code>, atomic recorder admission and finalization section.</p>
+<p>Recorder retirement is detached from reception, and outer finalization uses a deadline. The broader design requires outstanding resource ownership to survive abandonment. Step 3 must preserve that integration boundary and distinguish logical finalization from actual resource release.</p>
+<h3>Historical finding labels</h3>
+<p>The original supplied draft maps LT-1 to repeated fault counting, LT-2 to First/Recovery confusion, LT-3 to an incorrect earliest loss boundary, LT-7 to lost overflow-finalize detail, and LR-3 to automated Begin retries. This package retains those mappings. It does not independently recreate the original November review or treat its severity labels as newly measured findings.</p>
+<p>The broader historical ledger remains <code>evidence/core_redesign_evidence.txt</code> in the workspace. Its review history supports the need to preserve earlier admission, flush, finalization, and shutdown fixes; this package's concrete source observations are pinned to the baseline above.</p>
+</section><section id="original-draft"><h2>Original draft for comparison</h2><p>Draft for approval, 2026-12-01. Nothing here is built yet. Once approved, this
+is the contract both implementations of step 3 are judged against (the
+bake-off): the states, every transition, the byte accounting, and the tests a
+version must pass. It replaces the controller's flags (<code>gap</code>, <code>closing_gap</code>,
+<code>ever_opened</code>, <code>overflowed</code>, <code>accepting</code>, <code>last_fault</code>, <code>unflushed_since</code>) with
+one state, in <code>listener/src/record/controller.rs</code>.</p>
+<p>It closes LT-1, LT-2, LT-3, LT-7 and LR-3 (the 2026-11-29 review), and must
+keep every recorder behaviour the ledger (<code>core_redesign_evidence.txt</code>) says
+was fixed before.</p>
+<h3>What stays</h3>
+<ul>
+<li>The producer never blocks and never waits on a file (§100). A full budget
+starts a gap; it does not stall reception.</li>
+<li>During a gap bytes are omitted, never buffered.</li>
+<li>One gap stays open until recording has resumed; a fault inside a gap does not
+open a second one.</li>
+<li>The sidecar-first open order in <code>record/file.rs</code> is not touched: it prevents
+data loss.</li>
+<li>Rotation only moves forward (§59). The size cap and the rotation period end a
+segment the same way they do now.</li>
+<li>The gate lock (aab5720) stays the one place the producer and the controller
+meet. It is held for field updates, the non-blocking enqueue and a report
+push, never across an await or I/O.</li>
+</ul>
+<h3>States</h3>
+<p>One recording is always in exactly one of these:</p>
+<table>
+<thead>
+<tr>
+<th>State</th>
+<th>Meaning</th>
+<th>Producer</th>
+<th>What the window shows</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Off</code></td>
+<td>Not recording.</td>
+<td>Drops; nothing is lost because nothing was asked for.</td>
+<td>Disabled</td>
+</tr>
+<tr>
+<td><code>Starting</code></td>
+<td>Enabled; no segment has ever opened. The first open is due or being made.</td>
+<td>Queues.</td>
+<td>Enabled</td>
+</tr>
+<tr>
+<td><code>StartWaiting { reason, attempt }</code></td>
+<td>The first open failed in a way that may clear (folder missing, file busy). No segment has ever opened.</td>
+<td>Drops; the drop is counted as the gap.</td>
+<td>Gap(reason)</td>
+</tr>
+<tr>
+<td><code>Writing</code></td>
+<td>A segment is open and accepting.</td>
+<td>Queues.</td>
+<td>Enabled</td>
+</tr>
+<tr>
+<td><code>Draining { lost_from }</code></td>
+<td>The budget overflowed at <code>lost_from</code>. The queued items, which precede the loss, are being written; then the segment ends.</td>
+<td>Drops, widening the loss.</td>
+<td>Gap(QueueOverflow)</td>
+</tr>
+<tr>
+<td><code>Gap { reason, lost_from, attempt }</code></td>
+<td>No segment. Bytes are omitted. A reopen is scheduled.</td>
+<td>Drops, widening the loss.</td>
+<td>Gap(reason)</td>
+</tr>
+<tr>
+<td><code>Resuming { reason, lost_from }</code></td>
+<td>A segment reopened after a gap. Items are written, but the gap stays open until a write after the reopen is confirmed on disk.</td>
+<td>Queues.</td>
+<td>Gap(reason)</td>
+</tr>
+<tr>
+<td><code>Faulted { detail }</code></td>
+<td>The first open failed in a way retrying cannot fix (refused overwrite, destination is a file, in use by another recording). Waits for the user.</td>
+<td>Drops.</td>
+<td>Faulted</td>
+</tr>
+<tr>
+<td><code>Stopping</code></td>
+<td>Writing the accepted backlog and finalizing.</td>
+<td>Drops.</td>
+<td>(unchanged until done)</td>
+</tr>
+</tbody>
+</table>
+<p><code>StartWaiting</code> is new. Today a retryable first failure enters a gap, and every
+retry is then a Recovery open, which demands a marker only a first open writes
+(LT-2). Splitting it out makes &quot;First until a segment has ever opened&quot; a
+property of the state, not of a flag.</p>
+<h3>Byte accounting</h3>
+<p>Every offered byte is in exactly one of these, and moves only forward:</p>
+<table>
+<thead>
+<tr>
+<th>Account</th>
+<th>Bytes that are</th>
+<th>Enters from</th>
+<th>Leaves to</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>queued</td>
+<td>accepted by the producer, not yet written</td>
+<td>offered</td>
+<td>written, discarded</td>
+</tr>
+<tr>
+<td>written</td>
+<td>handed to the file, not yet confirmed</td>
+<td>queued</td>
+<td>confirmed, uncertain</td>
+</tr>
+<tr>
+<td>confirmed</td>
+<td>on disk: a flush or finalize after them succeeded</td>
+<td>written</td>
+<td>(final)</td>
+</tr>
+<tr>
+<td>discarded</td>
+<td>never written: dropped by the producer in a gap, or drained from the queue when a gap began</td>
+<td>offered, queued</td>
+<td>(final)</td>
+</tr>
+<tr>
+<td>uncertain</td>
+<td>written, but the flush or finalize after them failed</td>
+<td>written</td>
+<td>(final)</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Lost range.</strong> A gap's lost range is every discarded or uncertain byte from
+the moment it opens. <code>lost_from</code> is the earliest of them, whichever side saw
+it first: the producer's overflow, the controller's drained backlog, or the
+first unconfirmed byte when a write, flush or close fails. It only ever moves
+earlier (LT-3; <code>note_gap_start</code> and <code>widen_gap_start</code> become one rule).</li>
+<li><strong>Closing a gap.</strong> <code>GapClosed { start: lost_from, end }</code> is reported when the
+first item written after the reopen is confirmed. <code>end</code> is that item's
+position. Opening a file is not recovery.</li>
+<li><strong>The invariant.</strong> offered = queued + written + confirmed + discarded +
+uncertain, at every step. Debug builds assert it after each transition; the
+model test checks it on every generated trace.</li>
+</ul>
+<h3>Faults and the retry pace</h3>
+<ul>
+<li><strong>A fault opens a gap or starts the wait for a first open.</strong> A failed retry
+inside a gap, or inside <code>StartWaiting</code>, is not another fault. It only advances
+the backoff: 1 s, doubling to 30 s (ADR-043, <code>crate::retry</code>). (LT-1: every
+failed retry counted, so a 3 s outage marked the recording unstable.)</li>
+<li><strong>Instability counts gaps.</strong> Three gaps within ten minutes mark the recording
+unstable, and retries slow to five minutes until it is stopped, as now.</li>
+<li><strong>The first open's kind.</strong> <code>First</code> (overwrite policy, folder and marker
+created) until a segment has ever opened, in <code>Starting</code> and <code>StartWaiting</code>
+alike. <code>Recovery</code> only after that.</li>
+</ul>
+<h3>Transitions</h3>
+<p>Events: <code>Offer</code>, <code>Overflow</code> (from the producer, under the gate), <code>OpenOk</code>,
+<code>OpenRetryable(reason)</code>, <code>OpenTerminal</code>, <code>WriteOk</code>, <code>WriteFail</code>, <code>FlushOk</code>,
+<code>FlushFail</code>, <code>CloseOk</code>, <code>CloseFail</code>, <code>RetryDue</code>, <code>PeriodDue</code> (rotation),
+<code>CapDue</code> (size cap), <code>QueueEmpty</code>, <code>Stop</code>.</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>From</th>
+<th>Event</th>
+<th>To</th>
+<th>Effects</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td><code>Off</code></td>
+<td>enable</td>
+<td><code>Starting</code></td>
+<td>First open due now.</td>
+</tr>
+<tr>
+<td>2</td>
+<td><code>Starting</code></td>
+<td><code>OpenOk</code></td>
+<td><code>Writing</code></td>
+<td><code>SegmentOpened(First)</code>.</td>
+</tr>
+<tr>
+<td>3</td>
+<td><code>Starting</code></td>
+<td><code>OpenRetryable(r)</code></td>
+<td><code>StartWaiting { r, 1 }</code></td>
+<td>Fault counted. Queue discarded, <code>lost_from</code> = first queued byte. <code>GapOpened(r)</code>. Retry after 1 s.</td>
+</tr>
+<tr>
+<td>4</td>
+<td><code>Starting</code>, <code>StartWaiting</code></td>
+<td><code>OpenTerminal</code></td>
+<td><code>Faulted</code></td>
+<td>Queue discarded. <code>CouldNotBegin(detail)</code>.</td>
+</tr>
+<tr>
+<td>5</td>
+<td><code>StartWaiting</code></td>
+<td><code>RetryDue</code>, then <code>OpenOk</code></td>
+<td><code>Resuming { r, lost_from }</code></td>
+<td><code>SegmentOpened(First)</code>: the folder and marker are made and the overwrite policy applies.</td>
+</tr>
+<tr>
+<td>6</td>
+<td><code>StartWaiting</code></td>
+<td><code>RetryDue</code>, then <code>OpenRetryable</code></td>
+<td><code>StartWaiting { r, n+1 }</code></td>
+<td>Backoff only; not a fault.</td>
+</tr>
+<tr>
+<td>7</td>
+<td><code>Writing</code></td>
+<td><code>Offer</code> within budget</td>
+<td><code>Writing</code></td>
+<td>Item queued.</td>
+</tr>
+<tr>
+<td>8</td>
+<td><code>Writing</code>, <code>Resuming</code></td>
+<td><code>Overflow</code> at X</td>
+<td><code>Draining { X }</code></td>
+<td>Under the gate: producer stops; <code>GapOpened(QueueOverflow)</code> reported now, since the controller may be stuck in a write.</td>
+</tr>
+<tr>
+<td>9</td>
+<td><code>Writing</code></td>
+<td><code>WriteOk</code></td>
+<td><code>Writing</code></td>
+<td>Bytes written.</td>
+</tr>
+<tr>
+<td>10</td>
+<td><code>Writing</code>, <code>Resuming</code>, <code>Draining</code></td>
+<td><code>WriteFail</code>, <code>FlushFail</code></td>
+<td><code>Gap { WriteFailed, lost_from, 1 }</code></td>
+<td>Fault counted unless already in a gap's accounting (from <code>Draining</code> it is the same gap: reason stays QueueOverflow, the failure is added to its detail). Segment finalized best-effort; written bytes become uncertain; queue discarded. <code>lost_from</code> = earliest of all. One <code>GapOpened</code> per gap.</td>
+</tr>
+<tr>
+<td>11</td>
+<td><code>Writing</code></td>
+<td><code>FlushOk</code></td>
+<td><code>Writing</code></td>
+<td>Written bytes confirmed.</td>
+</tr>
+<tr>
+<td>12</td>
+<td><code>Writing</code>, <code>Resuming</code></td>
+<td><code>PeriodDue</code>, <code>CapDue</code></td>
+<td>(same)</td>
+<td>Segment closed and the next opened (<code>Rotation</code>, <code>SizeCap</code>). On <code>CloseFail</code> or an open failure: row 10 with reason <code>WriteFailed</code> or <code>OpenFailed</code>.</td>
+</tr>
+<tr>
+<td>13</td>
+<td><code>Draining { X }</code></td>
+<td><code>QueueEmpty</code>, then <code>CloseOk</code></td>
+<td><code>Gap { QueueOverflow, X, 1 }</code></td>
+<td>Fault counted. The backlog is confirmed. Retry after 1 s.</td>
+</tr>
+<tr>
+<td>14</td>
+<td><code>Draining { X }</code></td>
+<td><code>QueueEmpty</code>, then <code>CloseFail</code></td>
+<td><code>Gap { QueueOverflow, min(X, first unconfirmed), 1 }</code></td>
+<td>As row 13, and the close failure is reported as part of this gap: <code>GapDetail { detail }</code> (LT-7: the detail was built and thrown away).</td>
+</tr>
+<tr>
+<td>15</td>
+<td><code>Gap</code></td>
+<td><code>RetryDue</code>, then <code>OpenOk</code></td>
+<td><code>Resuming { reason, lost_from }</code></td>
+<td><code>SegmentOpened(Recovery)</code>. Producer let in.</td>
+</tr>
+<tr>
+<td>16</td>
+<td><code>Gap</code></td>
+<td><code>RetryDue</code>, then <code>OpenRetryable</code></td>
+<td><code>Gap { …, n+1 }</code></td>
+<td>Backoff only; not a fault.</td>
+</tr>
+<tr>
+<td>17</td>
+<td><code>Gap</code></td>
+<td><code>RetryDue</code>, then <code>OpenTerminal</code></td>
+<td><code>Gap { OpenFailed, …, n+1 }</code></td>
+<td>After a segment has opened, nothing is terminal: it keeps retrying, as now.</td>
+</tr>
+<tr>
+<td>18</td>
+<td><code>Resuming</code></td>
+<td>first <code>WriteOk</code></td>
+<td><code>Resuming</code></td>
+<td>The gap mark (<code>.disp</code>) is written before the item, as now.</td>
+</tr>
+<tr>
+<td>19</td>
+<td><code>Resuming</code></td>
+<td><code>FlushOk</code> after a write</td>
+<td><code>Writing</code></td>
+<td><code>GapClosed { reason, lost_from, end }</code>.</td>
+</tr>
+<tr>
+<td>20</td>
+<td><code>Gap</code>, <code>StartWaiting</code>, <code>Draining</code></td>
+<td><code>Offer</code></td>
+<td>(same)</td>
+<td>Dropped and discarded; <code>lost_from</code> kept earliest.</td>
+</tr>
+<tr>
+<td>21</td>
+<td>any but <code>Off</code>, <code>Faulted</code></td>
+<td><code>Stop</code></td>
+<td><code>Stopping</code></td>
+<td>Backlog written under the rotation and size-cap rules, then finalized.</td>
+</tr>
+<tr>
+<td>22</td>
+<td><code>Stopping</code></td>
+<td>done</td>
+<td><code>Off</code></td>
+<td>A gap still open, or a <code>Resuming</code> whose write was never confirmed: <code>GapEndedByStop { reason, lost_from }</code>. A failed finalize is the stop's fault.</td>
+</tr>
+<tr>
+<td>23</td>
+<td><code>Faulted</code></td>
+<td>user's Record</td>
+<td><code>Starting</code></td>
+<td>Only the user's toggle retries a faulted recording.</td>
+</tr>
+</tbody>
+</table>
+<p>Rows not listed are impossible, and the model test asserts it: for example,
+<code>Recovery</code> before any segment has opened, a second <code>GapOpened</code> inside one gap,
+or the producer queuing in <code>Gap</code>, <code>Draining</code>, <code>StartWaiting</code> or <code>Faulted</code>.</p>
+<h3>Begins from rules and Idle (LR-3)</h3>
+<p>A match rule's or Idle's Record Begin acts only on a recording that is <code>Off</code>.
+It does not retry a <code>Faulted</code> one, or one that could not begin because no
+destination is set: the first such Begin of a run says so once, and later
+ones are counted, as the firing limit's are. Only the user's Record retries
+(row 23). Today every matching read retried a refused overwrite, logging ten
+errors a second.</p>
+<h3>Tests a version must pass</h3>
+<p>Written before the code, in <code>listener/src/record/controller.rs</code> unless named:</p>
+<ol>
+<li><strong>Model test</strong> (proptest-state-machine): random traces of the events above
+against a small reference model of this table, with a scripted
+<code>SegmentSource</code> that can fail any open, write, flush or close. After every
+step: the accounting invariant holds; the state matches the model;
+<code>lost_from</code> is the earliest lost byte; each gap has exactly one <code>GapOpened</code>
+and at most one <code>GapClosed</code> or <code>GapEndedByStop</code>; faults counted equal gaps
+opened; no <code>Recovery</code> open precedes the first successful open.</li>
+<li><strong>Loom</strong> on the gate: the producer's <code>Offer</code> and <code>Overflow</code> racing the
+controller's gap entry and reopen. No item is queued after the gate closes;
+an item is either queued or counted lost, never both or neither.</li>
+<li><strong>LT-1:</strong> the destination missing for 120 s: one fault, retries at 1, 2, 4,
+8, 16, 30, 30 … s, not unstable, recording resumes within 30 s of the folder
+returning.</li>
+<li><strong>LT-2:</strong> the folder missing at the first open, then created without a
+marker: the next retry is a <code>First</code> open, writes the marker and the recording
+begins. Also with rotation on.</li>
+<li><strong>LT-3:</strong> an overflow at X, then the pending write fails, discarding the
+backlog from U &lt; X: one <code>GapOpened</code>, and the gap's start is U.</li>
+<li><strong>LT-7:</strong> an overflow, then the segment's close fails: the failure reaches a
+report and a diagnostic.</li>
+<li><strong>Resume confirmation:</strong> a reopen whose first flush fails keeps the gap open
+and does not report <code>GapClosed</code>.</li>
+<li><strong>LR-3</strong> (in <code>runtime/pipeline.rs</code>): a Record Begin rule on a recording whose
+overwrite was refused produces one error for the run; later firings add
+none and are counted; the user's Record still retries.</li>
+<li><strong>Soak</strong> (<code>wiredata-soak</code>, unchanged): every byte sent is either in the
+<code>.raw</code> or inside a logged gap.</li>
+</ol>
+<h3>Behaviour changes to approve</h3>
+<ul>
+<li><code>GapClosed</code> is reported when the first write after a reopen is confirmed, up
+to one flush interval (1 s) later than now, instead of when it is written.</li>
+<li>A recording that could not make its first open, and is waiting to retry,
+shows Gap with its reason, as today, but retries as a first open.</li>
+<li>Instability counts gaps, not retries, so an outage of any length is one
+fault.</li>
+<li>A rule or Idle Begin no longer retries a faulted recording.</li>
+<li>A close failure at the end of an overflow is reported (new <code>GapDetail</code>
+report, which the pipeline turns into a diagnostic and an event-log line).</li>
+</ul>
+</section></main></body></html>
