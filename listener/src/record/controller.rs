@@ -141,7 +141,8 @@ pub trait SegmentSource<I: RecordItem>: Send + 'static {
 #[derive(Clone, Debug, PartialEq)]
 pub enum RecorderReport {
     /// More evidence for the current gap; does not count another episode.
-    GapDetail { detail: String },
+    /// `reason` is this trouble's own cause.
+    GapDetail { reason: GapReason, detail: String },
     /// A first-open refusal ended an existing episode.
     GapEndedByRefusal {
         reason: GapReason,
@@ -567,12 +568,13 @@ impl<I: RecordItem, S: SegmentSource<I>> Controller<I, S> {
                 Flow::Stop(None)
             }
             Err(OpenError::Terminal(error)) => {
-                self.failed(GapReason::OpenFailed, error.to_string(), None, items)
+                self.settle_failure(GapReason::OpenFailed, error.to_string(), None, items, true)
                     .await;
                 Flow::Continue
             }
             Err(OpenError::Retry { reason, error }) => {
-                self.failed(reason, error.to_string(), None, items).await;
+                self.settle_failure(reason, error.to_string(), None, items, true)
+                    .await;
                 Flow::Continue
             }
         }
@@ -738,7 +740,28 @@ impl<I: RecordItem, S: SegmentSource<I>> Controller<I, S> {
         start: Option<StreamPos>,
         items: &mut mpsc::UnboundedReceiver<Queued<I>>,
     ) {
-        gate_lock(&self.shared.gate).fail(reason, &detail, start, Instant::now());
+        self.settle_failure(reason, detail, start, items, false)
+            .await;
+    }
+
+    /// Settle a failed operation; `open` when it was an open, which inside a
+    /// gap already open is a retry and adds no detail notice.
+    async fn settle_failure(
+        &mut self,
+        reason: GapReason,
+        detail: String,
+        start: Option<StreamPos>,
+        items: &mut mpsc::UnboundedReceiver<Queued<I>>,
+        open: bool,
+    ) {
+        {
+            let mut gate = gate_lock(&self.shared.gate);
+            if open {
+                gate.open_failed(reason, &detail, Instant::now());
+            } else {
+                gate.fail(reason, &detail, start, Instant::now());
+            }
+        }
         self.last_fault = Some(detail);
         self.discard_queue(items);
         // Failure classification precedes disposal. Cleanup success never
@@ -746,6 +769,7 @@ impl<I: RecordItem, S: SegmentSource<I>> Controller<I, S> {
         if let Some(mut segment) = self.segment.take() {
             if let Err(error) = segment.finalize().await {
                 self.shared.report(RecorderReport::GapDetail {
+                    reason,
                     detail: format!("cleanup failed: {error}"),
                 });
             }

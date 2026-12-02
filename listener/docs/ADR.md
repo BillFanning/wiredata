@@ -3353,6 +3353,11 @@ it. A recovery candidate separates two gaps only after confirmation. The state
 counts episode creation independently of report delivery. Notice loss is itself
 retained evidence, exposed through snapshots, summary and the soak verifier.
 
+Further trouble inside an open gap is a detail notice carrying its own cause,
+never a second gap. An open that fails again while its gap is already open is a
+retry, not news, and adds no notice, so a long outage does not fill the event
+log one retry at a time; the gap's own opening and ending still report it.
+
 Recorder reports gain variants directly. Listener is unpublished and the
 pipeline is its production consumer, so preserving an additional legacy
 projection would create unnecessary duplicate state. Raw and index file formats,

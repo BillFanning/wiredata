@@ -206,7 +206,7 @@ impl State {
         // unusually long error string. Preserve UTF-8 at the cutoff.
         match &mut report {
             RecorderReport::GapOpened { detail, .. }
-            | RecorderReport::GapDetail { detail }
+            | RecorderReport::GapDetail { detail, .. }
             | RecorderReport::CouldNotBegin { detail }
             | RecorderReport::IndexRepaired { detail, .. } => {
                 let mut end = detail.len().min(1024);
@@ -303,6 +303,7 @@ impl State {
                         at: now,
                     });
                     self.report(RecorderReport::GapDetail {
+                        reason: GapReason::QueueOverflow,
                         detail: super::OVERFLOW_DETAIL.to_owned(),
                     });
                 }
@@ -553,8 +554,26 @@ impl State {
         &mut self,
         reason: GapReason,
         detail: &str,
+        start: Option<StreamPos>,
+        now: Instant,
+    ) {
+        self.fail_with(reason, detail, start, now, true);
+    }
+
+    /// An open failed. Inside a gap that is already open this is a retry
+    /// failing again, which is not news: it adds no detail notice, so a long
+    /// outage does not fill the event log one retry at a time.
+    pub fn open_failed(&mut self, reason: GapReason, detail: &str, now: Instant) {
+        self.fail_with(reason, detail, None, now, false);
+    }
+
+    fn fail_with(
+        &mut self,
+        reason: GapReason,
+        detail: &str,
         mut start: Option<StreamPos>,
         now: Instant,
+        notice_in_gap: bool,
     ) {
         if self.stopping() {
             self.stop_failed = true;
@@ -577,9 +596,12 @@ impl State {
                 if let Some(pos) = start {
                     earliest(&mut gap.start, pos);
                 }
-                self.report(RecorderReport::GapDetail {
-                    detail: detail.to_owned(),
-                });
+                if notice_in_gap {
+                    self.report(RecorderReport::GapDetail {
+                        reason,
+                        detail: detail.to_owned(),
+                    });
+                }
                 gap
             }
             Continuity::Recovering {
@@ -596,6 +618,7 @@ impl State {
                     earliest(&mut gap.start, tail.start);
                 }
                 self.report(RecorderReport::GapDetail {
+                    reason,
                     detail: detail.to_owned(),
                 });
                 gap
@@ -777,6 +800,34 @@ mod tests {
     }
 
     #[test]
+    fn an_open_retried_inside_a_gap_adds_no_detail_but_other_trouble_does() {
+        let mut state = State::new(Timings::default());
+        for _ in 0..30 {
+            state.opening();
+            state.open_failed(GapReason::DestinationMissing, "missing", Instant::now());
+        }
+        let reports = state.take_reports();
+        let opened = |r: &&RecorderReport| matches!(r, RecorderReport::GapOpened { .. });
+        assert_eq!(reports.iter().filter(opened).count(), 1);
+        assert!(
+            !reports
+                .iter()
+                .any(|r| matches!(r, RecorderReport::GapDetail { .. })),
+            "a retry failing again is not news: {reports:?}"
+        );
+        // A different failure inside the same gap is reported, with its cause.
+        state.fail(GapReason::WriteFailed, "flush failed", None, Instant::now());
+        assert!(matches!(
+            state.take_reports()[..],
+            [RecorderReport::GapDetail {
+                reason: GapReason::WriteFailed,
+                ..
+            }]
+        ));
+        assert_eq!(state.episodes(), 1);
+    }
+
+    #[test]
     fn checked_budget_empty_items_stop_cutoff_and_notice_loss() {
         let mut state = State::new(Timings::default());
         let ticket = state.offer(0, 0, pos(0), 64, Instant::now()).unwrap();
@@ -808,9 +859,12 @@ mod tests {
         let mut state = State::new(Timings::default());
         let mut detail = String::with_capacity(65536);
         detail.push_str(&"€".repeat(1000));
-        state.report(RecorderReport::GapDetail { detail });
+        state.report(RecorderReport::GapDetail {
+            reason: GapReason::WriteFailed,
+            detail,
+        });
         let report = state.take_reports().pop().unwrap();
-        let RecorderReport::GapDetail { detail } = report else {
+        let RecorderReport::GapDetail { detail, .. } = report else {
             panic!("wrong report")
         };
         assert_eq!(detail.len(), 1023);

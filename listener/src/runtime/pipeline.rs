@@ -908,8 +908,11 @@ impl ChannelPipeline {
         let what = format!("{} recording", tap.label());
         let channel = self.channel_name.clone();
         let (diagnostic, event) = match report {
-            RecorderReport::GapDetail { detail } => (
-                Some(Diagnostic::error(format!("{what} gap detail on channel {channel}: {detail}"))),
+            RecorderReport::GapDetail { reason, detail } => (
+                Some(Diagnostic::error(format!(
+                    "{what} gap detail on channel {channel}: {detail} ({})",
+                    reason.describe()
+                ))),
                 None,
             ),
             RecorderReport::GapEndedByRefusal { reason, start } => (
@@ -2749,6 +2752,7 @@ mod tests {
         let log = crate::diagnostics::test_support::capture(|| {
             for report in [
                 RecorderReport::GapDetail {
+                    reason: crate::core::GapReason::WriteFailed,
                     detail: "overflow close failed".to_owned(),
                 },
                 RecorderReport::GapEndedByRefusal {

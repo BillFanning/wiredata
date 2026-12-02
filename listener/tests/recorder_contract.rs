@@ -427,7 +427,7 @@ async fn a06_a07_overflow_close_failure_widens_to_older_unconfirmed_bytes() {
     assert_eq!(end.accounts.uncertain, 1);
     assert_eq!(end.accounts.discarded, 1);
     assert_eq!(end.gap_episodes, 1);
-    assert_eq!(end.reports.iter().filter(|r| matches!(r, RecorderReport::GapDetail { detail } if detail.contains("finalize failed"))).count(), 1);
+    assert_eq!(end.reports.iter().filter(|r| matches!(r, RecorderReport::GapDetail { detail, .. } if detail.contains("finalize failed"))).count(), 1);
     assert!(end.reports.iter().any(|r| matches!(r,
         RecorderReport::GapEndedByStop { reason: GapReason::QueueOverflow, start: Some(start) } if start.offset == 200)));
 }
