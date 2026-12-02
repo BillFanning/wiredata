@@ -3335,6 +3335,55 @@ the rows already coloured only the glyph.
 **Consequences:** Listener, Linemon and talker draw an attention line the same
 way.
 
+## ADR-093 — One recorder transition authority, confirmed continuity
+
+**Status:** Accepted design 2026-12-01; implemented on the Step 3 candidate branch.
+The listener specification header bump remains subject to separate approval.
+
+**Context:** Admission, overflow, file lifecycle and recovery were updated in
+separate places. That allowed first retries to use recovery preparation, retries
+to count as separate faults, writes to claim recovery before confirmation, and
+late retirement reports to affect a replacement recording.
+
+**Decision:** One gate owns admission, explicit continuity cases and payload
+accounts. The serial worker owns the writer and commits operation results back
+to that gate. A queued item carries its reservation until its allocation is
+released; a successful write becomes buffered, and only flush/finalize confirms
+it. A recovery candidate separates two gaps only after confirmation. The state
+counts episode creation independently of report delivery. Notice loss is itself
+retained evidence, exposed through snapshots, summary and the soak verifier.
+
+Recorder reports gain variants directly. Listener is unpublished and the
+pipeline is its production consumer, so preserving an additional legacy
+projection would create unnecessary duplicate state. Raw and index file formats,
+file policies and acquisition order are unchanged.
+
+An immutable generation identity accompanies a detached retirement. Its reports
+remain diagnostic history, but an old identity cannot publish runtime events for
+the current tap. Automatic Begin and user Begin share one policy decision;
+automatic attempts cannot retry a refusal until explicit Stop rearms the tap.
+
+Loom substitutes the gate mutex at compile time. The modeled channel uses the
+same reserve/commit order, with real-thread production-channel checks alongside
+it. The property oracle retains individual item classifications independently
+of production aggregates; fuzzing drives the same event harness.
+
+**Boundary:** This does not promise stable-storage durability, exact partial-write
+receipts, lossless event delivery or a fix for OS I/O that never returns. Global
+shutdown permits, abandoned-worker retention and deadline ownership stay in
+Step 4. The controller awaits one operation at a time and needs no general
+operation-token framework. Retiring sessions do need generation identity.
+
+**Alternatives:** A private update envelope plus compatibility projection was
+rejected in the approved amendment. A runtime synchronization abstraction adds
+no value to the compile-time Loom substitution. Per-item healthy flushes would
+change throughput policy; only recovery introduces immediate confirmation.
+
+**Consequences:** Uncertain output is accounted conservatively, successful cleanup
+cannot erase it, and persistent outages retain one episode. Recovery can require
+an extra flush; the fixed file-I/O measurement separates healthy and repeated
+recovery workloads and reports retained item memory.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_

@@ -1020,7 +1020,7 @@ enum MarkTimestampStyle { Plain, NmeaZda { talker: String } }
 struct TimestampConfig { include_date: bool, include_millis: bool, include_timezone: bool }
 ```
 
-- **Record** takes effect at its match, not at the end of the read (ADR-064). A Begin starts the recording at its match's first byte, and a Stop ends it just after its match's last byte, so both triggers are in the recording. The same stream records the same bytes however the transport split it into reads, including a trigger split across two reads, whose first bytes come from the few bytes the matcher keeps for cross-read matching. Actions inside one read apply in stream order, not rule order. A Begin while recording, and a Stop while not recording, do nothing. This holds for the Raw and the Display recording alike, and the Display recording keeps the inline Mark timestamps inside the recorded span. No bytes before a Begin trigger are recorded; there is **no pre-match backfill** (§158), and pre-trigger capture is deferred. An `Idle` rule's Record action has no place in the stream and acts between reads.
+- **Record** takes effect at its match, not at the end of the read (ADR-064). A Begin starts the recording at its match's first byte, and a Stop ends it just after its match's last byte, so both triggers are in the recording. The same stream records the same bytes however the transport split it into reads, including a trigger split across two reads, whose first bytes come from the few bytes the matcher keeps for cross-read matching. Actions inside one read apply in stream order, not rule order. A Begin while recording does nothing. A Stop with no active recording rearms a Faulted tap for automatic Begin (§56.1); otherwise it does nothing. This holds for the Raw and the Display recording alike, and the Display recording keeps the inline Mark timestamps inside the recorded span. No bytes before a Begin trigger are recorded; there is **no pre-match backfill** (§158), and pre-trigger capture is deferred. An `Idle` rule's Record action has no place in the stream and acts between reads.
 - **Order and limit** (ADR-065). Matches fire in stream order of their first byte, and matches starting on the same byte fire in rule order. One read fires at most 4,096 matches (`MAX_FIRINGS_PER_READ`); later matches in that read do not fire and are not acted on. The first time this happens in a run a warning is recorded, and later ones are only counted, as `match_limit_hits` in the Channel's stats, snapshot and run summary (ADR-089). A read cut off this way is the one case where what a rule set does depends on read boundaries.
 - **Mark** correlates the match into the display and the Display Recording (`.disp`), plus a tagged event (§137). It is **never** written into the raw `.raw` byte stream, which stays byte-exact (§49, §53). A bare `Mark` (`timestamp = None`) writes a marker line, `‹MARK rule='<name>' offset=<n>›` on a line of its own, into the view and the view's `.disp`, placed just before its match, so it goes into whatever recording span the match's bytes go into (ADR-064). A rule with no name leaves out `rule='…'`, and an `Idle` firing, which has no match, leaves out `offset=…` (ADR-086). For a match that began in an earlier read, the line is placed at the start of the read where it completed. A bare `Mark` from an `Idle` rule is written to the `.disp` between reads, and the view shows it after the last byte it holds; a paused view does not show it. When `timestamp` is `Some`, `Plain` splices the matched chunk's local arrival time, formatted per `TimestampConfig` (time-of-day always shown; date, milliseconds, and local UTC offset independently toggleable). `NmeaZda` instead splices `$<talker>ZDA,<hhmmss[.sss]>,<dd>,<mm>,<yyyy>,<zone-hours>,<zone-minutes>*XX`: time/date are UTC, and the zone fields are NMEA 0183's local zone: the hours and minutes added to local time to get UTC, which is the opposite sign to an ISO 8601 offset, so a zone east of Greenwich is negative and the minutes take the hours' sign (UTC−5 is `+05,00`; UTC+5:30 is `-05,-30`). An offset outside minute precision or the supported ±13:59 range leaves both zone fields empty. Standard two-character talker IDs and custom 1–32-character printable ASCII IDs are accepted; whitespace/control characters and NMEA framing characters `$ ! , *` are invalid. IDs longer than two produce explicitly custom ZDA-shaped output.
 - `Before` attaches immediately before the match's first byte; `After` attaches immediately after its final byte. A Mark anchored on any byte of a multi-byte character (UTF-8, or UTF-16 including a surrogate pair) is placed against the whole character: Before goes before it and After goes after it. Hex view places it at the byte. `separator` is appended after either style and may contain CR/LF. Rendering honors those controls and resets Raw wrap state, Rendered tab columns, and Hex continuation before subsequent data. The style-generated ZDA has no trailing CR/LF of its own. All styles are text insertions in every view mode, not on-screen byte-range styling (contrast removed `Highlight`, ADR-015).
@@ -1229,7 +1229,7 @@ Recording captures only data received while recording is Enabled. On enable:
   display history.
 - The destination file is validated against the configured `OverwritePolicy`
   (§79). If the file exists and the policy forbids overwrite, enabling **fails**:
-  recording remains Disabled and an error is surfaced. No existing file is
+  recording remains Faulted and an error is surfaced. No existing file is
   clobbered (§121). The policy governs the first file of an enable only; every
   later file in that run is a new segment (§59).
 - The first successful start writes a `.wiredata-destination` marker file in the
@@ -1237,7 +1237,7 @@ Recording captures only data received while recording is Enabled. On enable:
 - The destination must not already be in use by another recording (§121, ADR-014).
   The recorder takes an OS advisory exclusive lock on the destination; if it cannot
   (another Channel here, or a second `listener` process, holds it), enabling **fails**
-  as a recording fault and recording remains Disabled. This is a *recording* fault, not
+  as a recording fault and recording remains Faulted. This is a *recording* fault, not
   a Channel fault: reception continues and the Channel stays Running.
 
 ## 56. Recording Stop and Fault Behavior
@@ -1249,54 +1249,82 @@ finalized (flushed and closed) with whatever was written.
 
 ### 56.1 Faults, Gaps and Segments (acquisition-priority tiebreak)
 
-Raw and Display recording each run the same controller, independently
-(ADR-043):
+Raw and Display recording each run the same controller independently (ADR-093).
+One short gate commits admission, byte accounts, gap episodes and operation
+completion together. File work runs in the recorder task; the receive task
+only offers items through a bounded, non-blocking handoff.
 
-```text
-Off → Opening → Recording → Gap → Opening → …
-any state → Stopping → Off
-```
+- **First opening.** Items may queue while the first file opens. Overflow closes
+  admission immediately and preserves the accepted prefix. Every retry remains
+  a First attempt until a file has successfully opened, including preparation
+  of a destination with no marker (§55). A refusal settles Faulted.
+- **Admission and memory.** The payload's backing allocation (including spare
+  capacity) plus per-item overhead remains charged to
+  the byte budget until the item allocation is released, including while an
+  I/O operation holds it. Empty Display items still cost overhead. Arithmetic
+  at admission is checked. After the Stop cutoff, no offer belongs to the session.
+- **Payload accounts.** Every offered payload byte belongs to exactly one of:
+  queued, in flight, successfully written but unconfirmed, confirmed, discarded
+  without a payload attempt, or uncertain after an attempted operation failed.
+  Raw uses received payload length; Display uses rendered UTF-8 length. Index
+  entries and annotations are excluded. A partial write or a successful raw
+  write followed by an index failure makes the attempted item uncertain. A
+  failed annotation before payload dispatch leaves that payload discarded.
+- **A gap is an episode of unresolved continuity.** Overflow, write/open failure,
+  missing destination or low disk space starts one episode. Repeated failures
+  add detail and can move its start to an earlier stream offset; they keep its
+  original reason and do not count as new episodes. The arrival time associated
+  with the earliest affected offset stays with that offset, even if wall time
+  moves backward. A fault before any bytes arrive has no invented byte position.
+- **Recovery needs confirmation.** A successful reopen allows new admission
+  unless an overflow cutoff or Stop still closes it. The first nonempty payload
+  accepted after that reopen is the recovery candidate. Older accepted backlog
+  cannot close a later gap. The candidate's display annotation is attempted once
+  before its payload. A successful flush confirms it before any later payload
+  is attempted; an already required rotation or terminal close can provide that
+  confirmation instead. Opening or a successful write alone is not recovery.
+- **Overflow during recovery.** Admission closes immediately. A later omitted
+  span is provisional until the candidate is confirmed. Confirmation closes the
+  old episode at the candidate and opens a new episode at that later omission.
+  If the candidate fails, both spans remain one episode. This retains at most
+  one episode, one candidate and one provisional later span.
+- **Retry and instability.** Retries wait 1, 2, 4, 8, 16 and then 30 seconds,
+  measured from the failed operation and disposal. Reopening alone does not
+  reset the backoff; confirmed recovery does. Three distinct episodes within
+  ten minutes latch the existing five-minute retry pace until Stop. A prolonged
+  single outage cannot manufacture instability through repeated retries.
+- **Flush and close.** A due flush runs before another payload, even under a
+  permanent backlog. Successful flush/finalize confirms earlier buffered payload
+  as handed to the OS; this is not a stable-storage guarantee. Failed
+  confirmation makes that buffered payload uncertain. Successful cleanup after
+  an earlier failure cannot upgrade uncertain bytes to confirmed. Close failures
+  add visible detail even when an overflow episode already exists.
+- **Stop.** The gate closes once, then the worker settles the outstanding effect
+  and drains accepted backlog using normal rotation rules. It may complete an
+  already dispatched open, or make one First attempt if accepted backlog needs
+  it. It never starts another recovery retry after failure. Accepted backlog
+  discarded during Stop, uncertainty incurred during Stop or a failed finalize
+  makes the Stop fail. Previously settled historical gaps alone do not. An outer
+  shutdown timeout is never a clean finalize (§113).
+- **Begin origin.** User Begin can retry Faulted using current settings. Byte
+  rules, Idle and startup use automatic Begin: while Faulted they remain counted
+  as firings but neither retry nor repeat the refusal diagnostic. Missing
+  settings retain Faulted even without a recorder handle. Explicit Record Stop
+  rearms automatic Begin. Begin while live is idempotent.
+- **Evidence and delivery.** Episode counts come from the controller, independent
+  of bounded report/event delivery. Losing an unread recorder notice increments
+  a retained missing-notice count and latches incomplete recording evidence.
+  The next report drain diagnoses it, snapshots and the final summary expose
+  it, and the soak verifier refuses certification. This cannot reconstruct lost
+  notices or guarantee delivery after process death. Reports from a retired
+  recorder remain historical evidence; their generation cannot emit lifecycle
+  events for a replacement recorder on that tap.
 
-- **File work never runs on the receive task.** Opening, rotating and finalizing
-  happen in the recorder's own task. Each recorder drains its own bounded queue,
-  fed by the chunk tap (raw) or the fan-out (display), with non-blocking enqueue.
-  Only the Transport→Pipeline queue may exert backpressure on the reader
-  (ADR-001, §97.1; §99).
-- **While Opening,** bytes wait in the recording queue. If it fills before the
-  file opens, a gap starts there.
-- **A fault starts a gap:** the queue overflowed, a write failed, an open failed,
-  the destination went missing, or disk ran low (§56.2). Reception, display,
-  retention and the other recorder continue unaffected (§96).
-- **During a gap,** bytes are deliberately omitted, never buffered. One gap stays
-  open until a segment actually starts.
-- **Retry.** After a gap starts, the recorder tries to open the next segment
-  (§59) at the retry pace (§9.1). A third fault within 10 minutes stretches the
-  retry to 5 minutes and raises a lasting "recording unstable" fault, which stays
-  until recording is stopped.
-- **The gap record** holds the stream offsets (§25) and wall-clock times at both
-  ends, and the reason. The times are written as in a gap line (§54). A recording that ends records manual stop or shutdown
-  timeout the same way. Gap records go to the event log (§118) and to
-  diagnostics (§93); `RecordingFaulted(ChannelId, RecordingTap)` (§137) is emitted
-  when a gap starts. A Display Recording also marks a gap that lost bytes with a
-  line in the segment it resumes in (§54).
-- **A failed close is a fault.** When a file is closed at a size or period
-  rotation and its final write fails, that is a recording fault like a failed
-  flush: a gap is opened from the first byte not known to be on disk, it is
-  reported and counted like any other gap, and recording resumes in a new file
-  through the usual retry. When the close fails as recording stops for a full
-  queue, the gap already being opened is widened back to that byte and the
-  failure is named in its detail.
-- **Flush.** A flush that is due is not put off by a backlog of queued data; it
-  runs before the next queued item is written. A flush hands the data to the
-  operating system. It is not guaranteed to be on the storage medium.
-
-This is the explicit resolution of §5.6 (raw recording authoritative) versus
-§100 (reception highest priority): under sustained overload Listener preserves
-reception and gaps the recording, rather than stalling the reader or writing
-bytes it cannot account for. Each segment is guaranteed **contiguous and
-byte-exact for the data it contains, with a known end**; the recording as a whole
-is the segments in name order plus the gap records between them — not
-guaranteed complete.
+Gap offsets and times describe a conservative continuity envelope, not an exact
+count of physically absent bytes: uncertain output can exist in the file.
+The Display gap-line syntax (§54), raw payload bytes, sidecar format, destination
+locking and file-naming rules remain unchanged. Under sustained overload,
+reception takes priority and the recording explicitly loses continuity (§100).
 
 ### 56.2 Recording Size and Free Space
 
