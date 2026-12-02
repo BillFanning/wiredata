@@ -115,6 +115,7 @@ if (-not $listener.WaitForExit(30000)) {
 # ── Check ─────────────────────────────────────────────────────────────────────
 $checks = [ordered]@{}
 $checks["listener exit code 0"] = ($listenerCode -eq 0)
+$checks["complete recording continuity evidence"] = -not (Select-String -LiteralPath "$Out/listener.out" -SimpleMatch "incomplete_recording_evidence=true" -Quiet)
 
 $memory = Import-Csv "$Out\memory.csv" | ForEach-Object {
     [pscustomobject]@{ Seconds = [int]$_.seconds; Private = [double]$_.private_bytes }
