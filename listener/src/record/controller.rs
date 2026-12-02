@@ -76,7 +76,7 @@ impl RecordItem for RenderedOutput {
 
 /// Bookkeeping each queued item costs beyond its bytes, so a stream of tiny
 /// chunks is bounded as honestly as a stream of large ones.
-pub(crate) const PER_ITEM_OVERHEAD: usize = 64;
+pub const PER_ITEM_OVERHEAD: usize = 64;
 
 /// The default queue budget per recording, in bytes (ADR-043, §79).
 pub const DEFAULT_QUEUE_BUDGET: usize = 8 * 1024 * 1024;
