@@ -602,6 +602,35 @@ async fn a28_notice_overflow_keeps_authoritative_counts_and_a_permanent_latch() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn a25_recovery_never_reopens_an_older_rotation_period() {
+    let (source, mut rx) = fixture();
+    let period = source.period.clone();
+    *period.lock().unwrap() = Some("2026-12-01_20".to_owned());
+    let mut recording = start_recording(source, 65, timings());
+    let Operation::Open(request, reply) = next(&mut rx).await else {
+        panic!("expected first open")
+    };
+    assert_eq!(request.period.as_deref(), Some("2026-12-01_20"));
+    reply.send(Ok(())).unwrap();
+    recording.try_record(Item(vec![1]), pos(0));
+    write(&mut rx, &[1], WriteResult::Partial(0)).await;
+    let Operation::Close(reply) = next(&mut rx).await else {
+        panic!("expected cleanup")
+    };
+    *period.lock().unwrap() = Some("2026-12-01_10".to_owned());
+    reply.send(Ok(())).unwrap();
+    let Operation::Open(request, reply) = next(&mut rx).await else {
+        panic!("expected recovery open")
+    };
+    assert_eq!(request.kind, OpenKind::Recovery);
+    assert_eq!(request.period.as_deref(), Some("2026-12-01_20"));
+    reply.send(Ok(())).unwrap();
+    let ending = tokio::spawn(recording.finalize());
+    close(&mut rx, true).await;
+    assert!(ending.await.unwrap().fault.is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a28_episode_count_survives_lost_gap_notices() {
     let (source, mut rx) = fixture();
     let mut recording = start_recording(

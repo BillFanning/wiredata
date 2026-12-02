@@ -509,7 +509,12 @@ impl<I: RecordItem, S: SegmentSource<I>> Controller<I, S> {
         } else {
             OpenKind::Recovery
         };
-        let period = self.source.period_of(SystemTime::now());
+        // A clock adjustment during an outage cannot move recording back to
+        // a period this session has already left.
+        let period = self
+            .source
+            .period_of(SystemTime::now())
+            .max(self.period.clone());
         self.open(kind, period, items).await
     }
 

@@ -34,6 +34,7 @@ pub struct Source {
     tx: mpsc::UnboundedSender<Operation>,
     pub disk: Arc<Mutex<Vec<u8>>>,
     pub cap: Option<u64>,
+    pub period: Arc<Mutex<Option<String>>>,
 }
 
 pub fn fixture() -> (Source, mpsc::UnboundedReceiver<Operation>) {
@@ -43,6 +44,7 @@ pub fn fixture() -> (Source, mpsc::UnboundedReceiver<Operation>) {
             tx,
             disk: Arc::default(),
             cap: None,
+            period: Arc::default(),
         },
         rx,
     )
@@ -54,6 +56,9 @@ pub fn fault() -> RecordError {
 
 #[async_trait::async_trait]
 impl SegmentSource<Item> for Source {
+    fn period_of(&self, _: std::time::SystemTime) -> Option<String> {
+        self.period.lock().unwrap().clone()
+    }
     fn size_cap(&self) -> Option<u64> {
         self.cap
     }
