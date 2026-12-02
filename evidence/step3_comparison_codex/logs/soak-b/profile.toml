@@ -1,0 +1,87 @@
+schema_version = 3
+name = "soak"
+
+[[channels]]
+name = "step3auditfinalB00"
+kind = "Udp"
+[channels.interface]
+type = "Udp"
+bind_address = "127.0.0.1"
+port = 29490
+mode = "Unicast"
+[channels.raw_recording]
+enabled = true
+destination = "<repo>/target/step3-comparison-codex-20261201/soak-b-final/rec"
+overwrite_policy = "AppendIfExists"
+file_rotation = "Hourly"
+[channels.display_recording]
+enabled = true
+destination = "<repo>/target/step3-comparison-codex-20261201/soak-b-final/rec"
+overwrite_policy = "AppendIfExists"
+file_rotation = "Hourly"
+[channels.retention]
+byte_limit = 65536
+
+[[channels]]
+name = "step3auditfinalB01"
+kind = "Udp"
+[channels.interface]
+type = "Udp"
+bind_address = "127.0.0.1"
+port = 29491
+mode = "Unicast"
+[channels.raw_recording]
+enabled = true
+destination = "<repo>/target/step3-comparison-codex-20261201/soak-b-final/rec"
+overwrite_policy = "AppendIfExists"
+file_rotation = "Hourly"
+[channels.display_recording]
+enabled = true
+destination = "<repo>/target/step3-comparison-codex-20261201/soak-b-final/rec"
+overwrite_policy = "AppendIfExists"
+file_rotation = "Hourly"
+[channels.retention]
+byte_limit = 65536
+
+[[channels]]
+name = "step3auditfinalB02"
+kind = "Udp"
+[channels.interface]
+type = "Udp"
+bind_address = "127.0.0.1"
+port = 29492
+mode = "Unicast"
+[channels.raw_recording]
+enabled = true
+destination = "<repo>/target/step3-comparison-codex-20261201/soak-b-final/rec"
+overwrite_policy = "AppendIfExists"
+file_rotation = "Hourly"
+[channels.display_recording]
+enabled = true
+destination = "<repo>/target/step3-comparison-codex-20261201/soak-b-final/rec"
+overwrite_policy = "AppendIfExists"
+file_rotation = "Hourly"
+[channels.retention]
+byte_limit = 65536
+
+[[channels]]
+name = "step3auditfinalB03"
+kind = "Udp"
+[channels.interface]
+type = "Udp"
+bind_address = "127.0.0.1"
+port = 29493
+mode = "Unicast"
+[channels.raw_recording]
+enabled = true
+destination = "<repo>/target/step3-comparison-codex-20261201/soak-b-final/rec"
+overwrite_policy = "AppendIfExists"
+file_rotation = "Hourly"
+[channels.display_recording]
+enabled = true
+destination = "<repo>/target/step3-comparison-codex-20261201/soak-b-final/rec"
+overwrite_policy = "AppendIfExists"
+file_rotation = "Hourly"
+[channels.retention]
+byte_limit = 65536
+

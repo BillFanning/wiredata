@@ -239,7 +239,9 @@ Ten crates in a Cargo workspace:
   core redesign tests against, beside the parallel design `core_redesign.md`
   and `core_redesign_dispositions.md`, which says how each record is tested.
   `core_redesign_step3/` holds the approved contract for step 3, the
-  recorder; start with its README.
+  recorder; start with its README. `step3_comparison_codex/` is the
+  bake-off comparison that chose step 3's implementation; start with its
+  report.
 
 ```
 talker/src/

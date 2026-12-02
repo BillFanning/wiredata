@@ -1,0 +1,54 @@
+   Compiling listener v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-a\listener)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 47.61s
+     Running tests\profile.rs (<repo>/target/worktrees/step3-codex/target\debug\deps\profile-3001c39d7bd8fce5.exe)
+
+running 7 tests
+test a_profile_that_names_a_tcp_listener_loads_without_it ... ok
+test a_profile_without_hex_grouping_loads_with_the_default ... ok
+test hex_grouping_round_trips_through_a_profile ... ok
+test profile_round_trips_through_a_toml_file ... ok
+test an_old_profile_with_a_view_list_loads_warns_and_resaves_in_the_new_form ... ok
+test loading_a_profile_does_not_start_channels ... ok
+test unbounded_retention_is_rejected ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests\runtime_loopback.rs (<repo>/target/worktrees/step3-codex/target\debug\deps\runtime_loopback-c04b35480fe22fd0.exe)
+
+running 11 tests
+test rotation_writes_a_named_period_file_through_the_orchestrator ... ok
+test pausing_the_display_freezes_only_the_stream_display ... ok
+test raw_and_display_recording_run_to_independent_destinations ... ok
+test snapshot_exposes_the_verbatim_stream_of_a_running_channel ... ok
+test set_display_recording_toggles_display_recording_live_through_the_orchestrator ... ok
+test snapshot_surfaces_channel_liveness ... ok
+test talker_live_nmea_advances_over_udp_into_listener ... ok
+test udp_channel_match_rule_fires_an_action_and_is_observable ... ok
+test udp_channel_receives_datagrams_and_stops_cleanly ... ok
+test set_recording_toggles_raw_recording_live_through_the_orchestrator ... ok
+test talker_input_gets_zda_in_live_mark_and_disp_but_never_raw ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests\soak.rs (<repo>/target/worktrees/step3-codex/target\debug\deps\soak-7ec51e262d8786f6.exe)
+
+running 1 test
+test sustained_recording_records_every_byte ... ignored, soak: run manually / nightly (see module docs)
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\spec_limits.rs (<repo>/target/worktrees/step3-codex/target\debug\deps\spec_limits-6ab20f2af2bcb0b3.exe)
+
+running 1 test
+test the_spec_limits_table_states_the_enforced_limits ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\version_resource.rs (<repo>/target/worktrees/step3-codex/target\debug\deps\version_resource-f4cd1913fa84bbb9.exe)
+
+running 2 tests
+test each_program_carries_its_name_and_version ... ok
+test each_program_carries_its_own_icon ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+

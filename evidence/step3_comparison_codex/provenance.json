@@ -1,0 +1,38 @@
+{
+  "candidates": {
+    "a": {
+      "commit": "07d5fa2d9a424554c850198447a7ea528d805064",
+      "tracked_diff": "diff --git a/listener/src/runtime/pipeline.rs b/listener/src/runtime/pipeline.rs\nindex 709934e..3421bac 100644\n--- a/listener/src/runtime/pipeline.rs\n+++ b/listener/src/runtime/pipeline.rs\n@@ -5576,4 +5576,7 @@ mod tests {\n         assert!(tx.try_send(bytes_chunk(cid, b\"2\")).is_ok());\n         assert!(tx.try_send(bytes_chunk(cid, b\"3\")).is_err());\n     }\n+    mod comparison_pipeline {\n+        include!(\"comparison_pipeline.rs\");\n+    }\n }\n"
+    },
+    "b": {
+      "commit": "f70df17767c29cbdf7c9a5c29d554c8ec31f49ea",
+      "tracked_diff": "diff --git a/listener/src/runtime/pipeline.rs b/listener/src/runtime/pipeline.rs\nindex e5d6d2e..e0994a7 100644\n--- a/listener/src/runtime/pipeline.rs\n+++ b/listener/src/runtime/pipeline.rs\n@@ -5577,4 +5577,7 @@ mod tests {\n             assert_eq!(text.matches(line).count(), 1, \"{line}\\n{text}\");\n         }\n     }\n+    mod comparison_pipeline {\n+        include!(\"comparison_pipeline.rs\");\n+    }\n }\n"
+    }
+  },
+  "shared_installed_sha256": {
+    "listener/tests/semantic_codex.rs": "e618247668da662ff720a2ff53650c54f716eaa0bd32ae19852b858d9fe980c3",
+    "listener/tests/semantic_parallel.rs": "ee0fe6eeb4add4392391d5bf834e0f417ee97f4773f0c14ae7219c3ee2a551e5",
+    "listener/tests/comparison_support/recording_script.rs": "ad9e781b01ad3239f7bd043ef580becf7e64d6e32a7620c1a2b14430ccdf073e",
+    "listener/examples/comparison_measure.rs": "09949f67bf1117bf1aa6ed4e2c4a7c429c0cd9b5cbeed5403a831cfd32d51336",
+    "wiredata-soak/tests/comparison_evidence.rs": "5c5f81d39d8fd6533056fd6407a54eeaa3cf8971f15cc11031359057e91529ba"
+  },
+  "toolchain": {
+    "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)\nbinary: rustc\ncommit-hash: b940084d7eb6a299eb4bfeb8e34901bc051e7ac4\ncommit-date: 2026-09-28\nhost: x86_64-pc-windows-msvc\nrelease: 1.99.0\nLLVM version: 23.1.1",
+    "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)"
+  },
+  "platform": "Windows x86_64, local filesystem and loopback UDP; not cross-platform CI",
+  "binary_sha256": {
+    "a/listener.exe": "5ec9d7c6e2c71acf4200140fad999588af76111bb7de852a4b5f9d11c283f68e",
+    "a/measure.exe": "357a43da3f4887fe0ffa372583209af1b89520230af34f5bddaa3f24c4c816f9",
+    "a/soak-gen.exe": "7c58b7bccb9def9620a222e250511d447ac3d41465290a4c55af26b2d1dd38ce",
+    "a/soak-verify.exe": "8b61d91c5583221e6e411fb08d9234fe7e306a86a1d536512532a5bcfe27f5c2",
+    "b/listener.exe": "3e810f3a5ab8850ab09dcb9c9e7b3455bbfa762a0eca09fb28e69a9cefd2d3f3",
+    "b/measure.exe": "d48e7427a75fd6f93b68cbb5e9129fdb6499a00e759b60a36c69bfc33b9fa1a8",
+    "b/soak-gen.exe": "7c58b7bccb9def9620a222e250511d447ac3d41465290a4c55af26b2d1dd38ce",
+    "b/soak-verify.exe": "8b61d91c5583221e6e411fb08d9234fe7e306a86a1d536512532a5bcfe27f5c2"
+  },
+  "common_tools": {
+    "generator_source": "f70df17",
+    "verifier_source": "07d5fa2"
+  }
+}

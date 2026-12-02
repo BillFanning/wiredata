@@ -1,0 +1,24 @@
+2026-12-01T23:14:06.943-05:00  INFO listener::diagnostics: Channel started channel=step3auditfinalA00 channel_id=06a2b926-9595-49a5-a4a3-80d693886052
+2026-12-01T23:14:06.944-05:00  INFO listener::diagnostics: UDP arrival times on channel step3auditfinalA00 are taken by Listener just after each read channel=step3auditfinalA00 channel_id=06a2b926-9595-49a5-a4a3-80d693886052
+2026-12-01T23:14:06.944-05:00  INFO listener::diagnostics: Channel started channel=step3auditfinalA02 channel_id=badaeef8-625b-4f29-95fd-d32ebbdb802c
+2026-12-01T23:14:06.944-05:00  INFO listener::diagnostics: Channel started channel=step3auditfinalA01 channel_id=605b3aca-d391-4805-b6d2-a7cdd1ebea27
+2026-12-01T23:14:06.944-05:00  INFO listener::diagnostics: UDP arrival times on channel step3auditfinalA02 are taken by Listener just after each read channel=step3auditfinalA02 channel_id=badaeef8-625b-4f29-95fd-d32ebbdb802c
+2026-12-01T23:14:06.944-05:00  INFO listener::diagnostics: UDP arrival times on channel step3auditfinalA01 are taken by Listener just after each read channel=step3auditfinalA01 channel_id=605b3aca-d391-4805-b6d2-a7cdd1ebea27
+2026-12-01T23:14:06.944-05:00  INFO listener::diagnostics: Channel started channel=step3auditfinalA03 channel_id=32dfbdbf-538c-4c7c-ba41-3c7417185983
+2026-12-01T23:14:06.944-05:00  INFO listener::diagnostics: UDP arrival times on channel step3auditfinalA03 are taken by Listener just after each read channel=step3auditfinalA03 channel_id=32dfbdbf-538c-4c7c-ba41-3c7417185983
+2026-12-01T23:14:07.197-05:00  INFO listener::diagnostics: Raw recording started → <repo>/target/step3-comparison-codex-20261201/soak-a-final/rec\step3auditfinalA00_2026-12-01_23.raw channel=step3auditfinalA00 channel_id=06a2b926-9595-49a5-a4a3-80d693886052
+2026-12-01T23:14:07.197-05:00  INFO listener::diagnostics: Raw recording started → <repo>/target/step3-comparison-codex-20261201/soak-a-final/rec\step3auditfinalA03_2026-12-01_23.raw channel=step3auditfinalA03 channel_id=32dfbdbf-538c-4c7c-ba41-3c7417185983
+2026-12-01T23:14:07.197-05:00  INFO listener::diagnostics: Raw recording started → <repo>/target/step3-comparison-codex-20261201/soak-a-final/rec\step3auditfinalA01_2026-12-01_23.raw channel=step3auditfinalA01 channel_id=605b3aca-d391-4805-b6d2-a7cdd1ebea27
+2026-12-01T23:14:07.197-05:00  INFO listener::diagnostics: Display recording started → <repo>/target/step3-comparison-codex-20261201/soak-a-final/rec\step3auditfinalA03_2026-12-01_23.disp channel=step3auditfinalA03 channel_id=32dfbdbf-538c-4c7c-ba41-3c7417185983
+2026-12-01T23:14:07.197-05:00  INFO listener::diagnostics: Display recording started → <repo>/target/step3-comparison-codex-20261201/soak-a-final/rec\step3auditfinalA01_2026-12-01_23.disp channel=step3auditfinalA01 channel_id=605b3aca-d391-4805-b6d2-a7cdd1ebea27
+2026-12-01T23:14:07.197-05:00  INFO listener::diagnostics: Display recording started → <repo>/target/step3-comparison-codex-20261201/soak-a-final/rec\step3auditfinalA00_2026-12-01_23.disp channel=step3auditfinalA00 channel_id=06a2b926-9595-49a5-a4a3-80d693886052
+2026-12-01T23:14:07.197-05:00  INFO listener::diagnostics: Raw recording started → <repo>/target/step3-comparison-codex-20261201/soak-a-final/rec\step3auditfinalA02_2026-12-01_23.raw channel=step3auditfinalA02 channel_id=badaeef8-625b-4f29-95fd-d32ebbdb802c
+2026-12-01T23:14:07.197-05:00  INFO listener::diagnostics: Display recording started → <repo>/target/step3-comparison-codex-20261201/soak-a-final/rec\step3auditfinalA02_2026-12-01_23.disp channel=step3auditfinalA02 channel_id=badaeef8-625b-4f29-95fd-d32ebbdb802c
+2026-12-01T23:15:13.104-05:00  INFO listener::diagnostics: Raw recording stopped channel=step3auditfinalA00 channel_id=06a2b926-9595-49a5-a4a3-80d693886052
+2026-12-01T23:15:13.104-05:00  INFO listener::diagnostics: Raw recording stopped channel=step3auditfinalA03 channel_id=32dfbdbf-538c-4c7c-ba41-3c7417185983
+2026-12-01T23:15:13.104-05:00  INFO listener::diagnostics: Raw recording stopped channel=step3auditfinalA02 channel_id=badaeef8-625b-4f29-95fd-d32ebbdb802c
+2026-12-01T23:15:13.104-05:00  INFO listener::diagnostics: Raw recording stopped channel=step3auditfinalA01 channel_id=605b3aca-d391-4805-b6d2-a7cdd1ebea27
+2026-12-01T23:15:13.104-05:00  INFO listener::diagnostics: Channel stopped channel=step3auditfinalA00 channel_id=06a2b926-9595-49a5-a4a3-80d693886052
+2026-12-01T23:15:13.104-05:00  INFO listener::diagnostics: Channel stopped channel=step3auditfinalA03 channel_id=32dfbdbf-538c-4c7c-ba41-3c7417185983
+2026-12-01T23:15:13.104-05:00  INFO listener::diagnostics: Channel stopped channel=step3auditfinalA01 channel_id=605b3aca-d391-4805-b6d2-a7cdd1ebea27
+2026-12-01T23:15:13.105-05:00  INFO listener::diagnostics: Channel stopped channel=step3auditfinalA02 channel_id=badaeef8-625b-4f29-95fd-d32ebbdb802c

@@ -1,0 +1,5 @@
+
+step3auditfinalB00: PASS: 60000 records in 1 files, 0 excused by 0 logged gaps
+step3auditfinalB01: PASS: 60000 records in 1 files, 0 excused by 0 logged gaps
+step3auditfinalB02: PASS: 60000 records in 1 files, 0 excused by 0 logged gaps
+step3auditfinalB03: PASS: 60000 records in 1 files, 0 excused by 0 logged gaps

@@ -1,0 +1,1033 @@
+   Compiling listener v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\listener)
+   Compiling wiredata-soak v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-soak)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 05s
+     Running unittests src\lib.rs (<repo>/target\debug\deps\listener-354fa6bd2f7ed161.exe)
+
+running 775 tests
+test cli::tests::a_profile_default_reaches_the_channels_that_leave_it_unset ... ok
+test cli::tests::a_channel_that_will_retry_keeps_the_run_going ... ok
+test cli::tests::a_recording_channel_with_reconnect_off_is_warned_about_at_start ... ok
+test cli::tests::a_quick_start_port_of_zero_is_refused ... ok
+test cli::tests::a_source_flag_selects_headless ... ok
+test cli::tests::a_skipped_channel_is_counted_by_the_run ... ok
+test cli::tests::a_stop_during_a_slow_first_open_ends_the_start ... ok
+test cli::tests::an_error_and_its_root_cause_are_each_stated_once ... ok
+test cli::tests::bare_invocation_defaults_to_the_gui ... ok
+test cli::tests::dropped_console_lines_are_counted_in_the_closing_warning ... ok
+test cli::tests::events_name_the_channel_rather_than_its_uuid ... ok
+test cli::tests::explicit_flags_override_the_default ... ok
+test cli::tests::flags_that_would_be_ignored_are_refused ... ok
+test cli::tests::lifecycle_events_are_left_to_the_health_lines ... ok
+test cli::tests::no_source_is_an_error ... ok
+test cli::tests::nothing_running_and_nothing_retrying_stops_the_run ... ok
+test cli::tests::profile_loads_valid_channels_and_skips_invalid ... ok
+test cli::tests::require_all_stops_the_run_when_any_channel_is_down ... ok
+test cli::tests::serial_quick_start_sets_port_and_baud ... ok
+test cli::tests::stall_events_print_both_lines_with_the_channel_prefix ... ok
+test cli::tests::the_exit_code_says_how_the_run_ended ... ok
+test cli::tests::the_summary_notes_recording_faults_and_gaps ... ok
+test cli::tests::udp_quick_start_sets_the_port ... ok
+test config::limits::tests::a_byte_set_is_held_to_one_entry_per_byte_value ... ok
+test config::limits::tests::a_byte_set_stop_overlaps_a_begin_that_holds_a_set_byte_before_its_last ... ok
+test config::limits::tests::a_queue_capacity_is_non_zero_and_bounded ... ok
+test config::limits::tests::a_rules_actions_and_mark_text_are_measured ... ok
+test config::limits::tests::a_size_cap_under_the_minimum_is_reported ... ok
+test config::limits::tests::a_stop_that_can_end_inside_a_begin_is_refused ... ok
+test config::limits::tests::match_rules_are_counted_and_their_patterns_measured ... ok
+test config::limits::tests::retention_is_held_to_its_limits ... ok
+test config::limits::tests::triggers_that_give_one_result_however_the_data_arrives_are_accepted ... ok
+test config::tests::a_channel_name_is_checked_as_a_filename_whenever_rotation_is_configured ... ok
+test config::tests::a_channel_of_a_tcp_kind_is_left_out_with_a_warning ... ok
+test config::tests::a_channel_that_fails_its_check_keeps_its_settings ... ok
+test config::tests::a_display_recording_saved_without_mark_gaps_loads_with_it_on ... ok
+test config::tests::a_font_size_must_be_a_real_size ... ok
+test config::tests::a_missing_schema_version_is_refused ... ok
+test config::tests::a_misspelled_key_is_refused_wherever_it_is ... ok
+test config::tests::a_quiet_rule_needs_a_timeout_from_a_tenth_of_a_second_to_a_day ... ok
+test config::tests::a_recording_destination_is_kept_trimmed ... ok
+test config::tests::a_rule_name_past_its_limit_is_refused ... ok
+test config::tests::a_setting_past_its_limit_is_rejected_with_the_limit ... ok
+test config::tests::a_shared_port_is_offered_for_broadcast_and_multicast_only ... ok
+test config::tests::addresses_are_checked_by_the_parser_the_transport_uses ... ok
+test config::tests::an_empty_byte_set_is_refused ... ok
+test config::tests::an_old_pause_action_naming_a_later_view_is_removed_with_a_warning ... ok
+test config::tests::an_old_profile_default_display_is_upgraded_too ... ok
+test config::tests::an_old_profile_saves_in_the_new_form_and_that_loads_to_the_same_profile ... ok
+test config::tests::an_old_profile_with_a_misspelled_key_is_still_refused ... ok
+test config::tests::an_old_profile_with_an_empty_view_list_takes_the_default_view ... ok
+test config::tests::an_old_profile_with_one_view_loads_with_the_same_view_and_no_warning ... ok
+test config::tests::an_old_profile_with_several_views_keeps_the_first_and_warns ... ok
+test config::tests::an_unreadable_channel_is_kept_and_saved_back ... ok
+test config::tests::channel_errors_read_as_their_messages ... ok
+test config::tests::channel_validation_accepts_long_zda_talkers_and_rejects_unsafe_ones ... ok
+test config::tests::concurrent_saves_to_one_path_each_land_whole ... ok
+test config::tests::duplicate_channel_names_are_rejected_for_every_carrier ... ok
+test config::tests::effective_channels_carry_the_profile_defaults_they_leave_unset ... ok
+test config::tests::effective_channels_keep_the_values_they_set_themselves ... ok
+test config::tests::effective_channels_keep_their_order_and_everything_else ... ok
+test config::tests::effective_settings_survive_a_save_with_empty_defaults ... ok
+test config::tests::empty_byte_pattern_match_rule_is_rejected ... ok
+test config::tests::generated::a_checked_profile_round_trips ... ok
+test config::tests::kind_interface_mismatch_is_caught ... ok
+test config::tests::mark_timestamp_without_style_defaults_to_plain ... ok
+test config::tests::match_rules_round_trip_through_toml ... ok
+test config::tests::missing_additive_fields_default_in ... ok
+test config::tests::names_differing_only_in_unicode_case_are_duplicates ... ok
+test config::tests::newer_schema_version_is_refused ... ok
+test config::tests::older_schema_version_is_refused ... ok
+test config::tests::profile_default_retention_satisfies_a_channel_without_one ... ok
+test config::tests::reconnect_is_on_unless_turned_off ... ok
+test config::tests::recording_defaults_arm_a_new_channel ... ok
+test config::tests::templates_are_valid ... ok
+test config::tests::the_new_form_round_trips ... ok
+test config::tests::unbounded_retention_is_rejected ... ok
+test config::tests::validation_judges_the_effective_channel ... ok
+test config::tests::zda_mark_style_round_trips_and_defaults_its_talker ... ok
+test core::ids::tests::channel_ids_are_unique ... ok
+test core::ids::tests::channel_name_round_trips ... ok
+test core::state::tests::explicitly_forbidden_transitions_are_rejected ... ok
+test core::state::tests::permitted_transitions_are_allowed ... ok
+test core::state::tests::self_transitions_are_rejected ... ok
+test core::state::tests::stopping_and_stopped_cannot_fault_directly ... ok
+test core::sync::tests::a_poisoned_cell_still_yields_its_last_value ... ok
+test core::timing::tests::date_and_time_no_millis ... ok
+test core::timing::tests::kernel_wall_clock_does_not_replace_the_post_read_monotonic_capture ... ok
+test core::timing::tests::mark_timestamps_in_fixed_zones ... ok
+test core::timing::tests::time_and_millis_only ... ok
+test core::timing::tests::time_only_is_the_default ... ok
+test core::timing::tests::timezone_offset_matches_the_local_offset ... ok
+test core::timing::tests::zda_accepts_long_custom_talker_and_emits_valid_checksum_without_crlf ... ok
+test core::timing::tests::zda_milliseconds_are_truncated ... ok
+test core::timing::tests::zda_talker_validation_rejects_framing_controls_and_oversize_ids ... ok
+test core::timing::tests::zda_uses_utc_calendar_fields_not_local_calendar_date ... ok
+test core::timing::tests::zda_zone_fields_follow_the_nmea_sign ... ok
+test diagnostics::console::tests::a_console_that_takes_no_output_does_not_hold_up_the_writer ... ok
+test diagnostics::console::tests::colour_is_used_only_where_it_will_show_as_colour ... ok
+test diagnostics::console::tests::lines_come_out_whole_and_in_the_order_written ... ok
+test diagnostics::console::tests::log_lines_share_the_queue_with_printed_lines ... ok
+test diagnostics::tests::a_channel_diagnostic_also_reaches_the_event_log ... ok
+test diagnostics::tests::a_failed_event_log_is_reported_once_retried_and_reported_when_saved_again ... ok
+test diagnostics::tests::a_retry_is_not_due_before_the_spacing_has_passed ... ok
+test diagnostics::tests::channel_diagnostics_are_saved_to_the_daily_event_log_file ... ok
+test diagnostics::tests::clear_discards_all ... ok
+test diagnostics::tests::diagnostics_carry_a_timestamp ... ok
+test diagnostics::tests::per_type_limits_evict_oldest ... ok
+test diagnostics::tests::record_routes_by_severity ... ok
+test diagnostics::tests::replaying_a_previous_run_does_not_log_it_again ... ok
+test diagnostics::tests::severity_orders_low_to_high ... ok
+test diagnostics::tests::the_first_retry_is_due_one_spacing_after_the_failure_was_seen ... ok
+test diagnostics::tests::the_next_retry_is_due_one_spacing_after_the_last_attempt ... ok
+test display::encoding::tests::a_trailing_byte_that_can_never_lead_is_not_held_back ... ok
+test display::encoding::tests::ascii_marks_high_bytes_as_replacement ... ok
+test display::encoding::tests::incomplete_tails_hold_back_split_sequences_only ... ok
+test display::encoding::tests::latin1_maps_every_byte ... ok
+test display::encoding::tests::offsets_are_one_per_byte_for_ascii_and_latin1 ... ok
+test display::encoding::tests::offsets_track_multibyte_utf8 ... ok
+test display::encoding::tests::offsets_track_utf16_units_and_pairs ... ok
+test display::encoding::tests::utf16_respects_byte_order_and_odd_tail ... ok
+test display::encoding::tests::utf8_is_lossy_on_invalid_sequences ... ok
+test display::render::tests::a_before_annotation_inside_a_character_precedes_that_character ... ok
+test display::render::tests::an_after_annotation_anywhere_in_a_character_follows_that_character ... ok
+test display::render::tests::an_after_annotation_on_the_held_back_first_half_waits_for_the_whole_character ... ok
+test display::render::tests::an_after_annotation_on_the_second_half_of_a_split_character_is_kept ... ok
+test display::render::tests::an_annotation_row_does_not_consume_the_byte_line_budget ... ok
+test display::render::tests::annotation_at_end_offset_is_a_trailing_mark ... ok
+test display::render::tests::annotation_maps_onto_multibyte_utf8_boundary ... ok
+test display::render::tests::annotations_inside_one_character_keep_their_order ... ok
+test cli::tests::a_stop_is_read_while_a_reconnect_is_still_opening ... ok
+test display::render::tests::generated::any_split_renders_the_same_text ... ok
+test display::render::tests::hex_gives_an_annotation_its_own_row ... ok
+test display::render::tests::hex_grouping_is_chunking_invariant ... ok
+test display::render::tests::hex_groups_bytes_between_separators ... ok
+test display::render::tests::hex_is_uppercase_two_digit_space_separated ... ok
+test display::render::tests::hex_shows_a_trailing_lead_byte_at_once ... ok
+test display::render::tests::hex_wraps_at_bytes_per_line ... ok
+test display::render::tests::multiline_annotation_resets_hex_continuation_across_chunks ... ok
+test display::render::tests::multiline_annotation_resets_raw_wrap_state ... ok
+test display::render::tests::multiline_annotation_resets_rendered_tab_column ... ok
+test display::render::tests::raw_annotation_cell_is_kept_intact_when_wrapping ... ok
+test display::render::tests::raw_glyph_uses_control_pictures ... ok
+test display::render::tests::raw_hex_escape_escapes_controls_and_space ... ok
+test display::render::tests::raw_native_passes_control_bytes_through_unchanged ... ok
+test display::render::tests::raw_splices_annotation_as_its_own_cell ... ok
+test display::render::tests::raw_token_names_controls_and_space ... ok
+test display::render::tests::raw_wraps_by_cells_keeping_tokens_intact ... ok
+test display::render::tests::rendered_interprets_crlf_and_tabs ... ok
+test display::render::tests::rendered_preserves_literal_spaces ... ok
+test display::render::tests::rendered_splices_timestamp_after_the_match ... ok
+test display::render::tests::rendered_splices_timestamp_before_the_match ... ok
+test display::render::tests::stream_renderer_defers_an_annotation_for_a_carried_byte ... ok
+test display::render::tests::stream_renderer_finish_renders_a_truncated_tail_lossily ... ok
+test display::render::tests::stream_renderer_hex_separates_across_chunks_and_tabs_keep_columns ... ok
+test display::render::tests::stream_renderer_is_chunking_invariant ... ok
+test display::render::tests::stream_renderer_rejoins_a_split_utf8_character ... ok
+test display::render::tests::unsorted_annotations_all_splice ... ok
+test gui::bind_scope::tests::a_configured_address_is_kept_and_says_when_it_is_not_here ... ok
+test gui::bind_scope::tests::local_addresses_are_ordered_with_loopback_last_and_each_once ... ok
+test gui::bind_scope::tests::the_choices_name_every_interface_and_each_address_interface ... ok
+test display::render::tests::generated::hex_renders_every_byte_of_each_read ... ok
+test gui::bind_scope::tests::this_computer_lists_its_loopback_address ... ok
+test gui::bridge::tests::a_commit_that_fails_the_check_queues_nothing ... ok
+test gui::bridge::tests::a_failed_linemon_open_is_a_linemon_error ... ok
+test gui::bridge::tests::a_full_periodic_queue_drops_events_and_telemetry_but_not_structural_results ... ok
+test gui::bridge::tests::a_linemon_close_wins_over_an_older_waiting_open ... ok
+test gui::bridge::tests::a_poll_round_always_makes_progress ... ok
+test gui::bridge::tests::a_poll_round_ends_at_its_limit_and_the_next_starts_where_it_stopped ... ok
+test gui::bridge::tests::a_poll_round_over_prompt_channels_visits_them_all ... ok
+test gui::bridge::tests::a_channel_that_could_not_load_is_kept_until_removed ... ok
+test gui::bridge::tests::a_profile_resumes_only_where_its_recordings_went_before ... ok
+test gui::bridge::tests::a_profile_save_that_never_completes_does_not_stop_status_or_shutdown ... ok
+test gui::bridge::tests::a_profile_that_cannot_resume_says_why_in_words ... ok
+test gui::bridge::tests::a_second_linemon_open_restarts_on_the_new_config ... ok
+test gui::bridge::tests::a_second_load_during_a_slow_start_replaces_the_first ... ok
+test gui::bridge::tests::a_second_profile_command_waits_behind_the_first ... ok
+test gui::bridge::tests::a_popped_out_unselected_channel_streams_until_removed_from_the_set ... ok
+test gui::bridge::tests::a_stop_during_a_slow_start_runs_once_the_start_lands ... ok
+test gui::bridge::tests::a_udp_header_reads_as_talker_s_does ... ok
+test gui::bridge::tests::closing_linemon_stops_the_channel_and_its_updates ... ok
+test gui::bridge::tests::commit_and_start_recovers_a_faulted_channel_through_the_driver ... ok
+test gui::bridge::tests::a_selected_and_popped_out_channel_gets_each_byte_once ... ok
+test gui::bridge::tests::dropping_the_command_sender_stops_the_driver ... ok
+test gui::bridge::tests::file_work_runs_off_the_loop ... ok
+test gui::bridge::tests::linemon_stream_is_periodic_and_its_error_is_not ... ok
+test gui::bridge::tests::driver_adds_starts_reports_and_snapshots_a_channel ... ok
+test gui::bridge::tests::loading_a_missing_profile_errors_without_touching_the_workspace ... ok
+test gui::bridge::tests::loading_a_profile_with_duplicate_names_skips_them_and_loads_the_rest ... ok
+test gui::bridge::tests::one_time_results_survive_a_full_periodic_lane ... ok
+test gui::bridge::tests::rapid_linemon_opens_keep_only_the_newest_waiting ... ok
+test gui::bridge::tests::registering_a_profile_applies_its_defaults_to_the_channels ... ok
+test gui::bridge::tests::resume_loads_the_profile_and_starts_its_channels ... ok
+test gui::bridge::tests::running_stats_queued_before_a_stop_leave_the_model_stopped ... ok
+test gui::bridge::tests::save_then_load_round_trips_the_workspace_through_the_driver ... ok
+test gui::bridge::tests::shutdown_stops_linemons_channel ... ok
+test gui::bridge::tests::slow_starts_on_two_channels_overlap ... ok
+test gui::bridge::tests::stale_telemetry_for_a_removed_channel_is_ignored_and_ids_are_not_reused ... ok
+test gui::bridge::tests::starting_two_channels_on_one_udp_port_reports_the_conflict ... ok
+test gui::bridge::tests::status_keeps_updating_while_a_start_blocks ... ok
+test gui::bridge::tests::the_driver_lists_local_addresses ... ok
+test gui::bridge::tests::the_hidden_channel_is_named_linemon_and_never_records ... ok
+test gui::bridge::tests::the_popout_set_drops_unknown_and_removed_channels ... ok
+test gui::bridge::tests::the_reliable_lane_is_applied_before_the_periodic_lane ... ok
+test gui::bridge::tests::the_reliable_lane_receives_no_runtime_events ... ok
+test gui::bridge::tests::waiting_for_an_update_also_prefers_the_reliable_lane ... ok
+test gui::channels::tests::the_default_profile_folder_is_in_the_config_folder ... ok
+test gui::detail::diagnostics::tests::a_window_from_an_older_answer_is_not_called_the_final_one ... ok
+test gui::detail::diagnostics::tests::active_queue_pressure_preserves_the_existing_half_capacity_reference ... ok
+test gui::detail::diagnostics::tests::chunk_sizes_add_a_median_only_when_reads_actually_varied ... ok
+test gui::detail::diagnostics::tests::compact_timing_names_every_measurement_state ... ok
+test gui::detail::diagnostics::tests::detail_timing_pairs_the_recent_window_with_the_whole_run ... ok
+test gui::detail::diagnostics::tests::every_explanatory_hover_opens_with_a_single_sentence_heading ... ok
+test gui::detail::diagnostics::tests::no_readout_teaches_the_retired_warm_up_state ... ok
+test gui::detail::diagnostics::tests::only_figures_from_an_older_answer_get_a_sentence_saying_so ... ok
+test gui::detail::diagnostics::tests::pressure_help_locates_both_queues_inside_listener ... ok
+test gui::detail::diagnostics::tests::pressure_signal_escalates_current_raw_pressure_but_not_historical_peaks ... ok
+test gui::detail::diagnostics::tests::read_gaps_are_named_longest_rather_than_worst ... ok
+test gui::detail::diagnostics::tests::sample_counts_agree_with_their_noun ... ok
+test gui::detail::diagnostics::tests::serial_stalls_separate_completed_and_active_measurements ... ok
+test gui::detail::diagnostics::tests::technician_help_preserves_measurement_boundaries ... ok
+test gui::detail::diagnostics::tests::technician_help_states_timing_timestamp_and_retention_limits ... ok
+test gui::detail::diagnostics::tests::the_receive_buffer_line_says_when_less_was_granted ... ok
+test gui::detail::diagnostics::tests::the_shared_port_line_says_what_the_os_applied ... ok
+test gui::detail::diagnostics::tests::timing_figures_state_the_worst_value_without_a_warm_up_gate ... ok
+test gui::detail::diagnostics::tests::timing_window_names_the_live_and_completed_windows ... ok
+test gui::detail::diagnostics::tests::transport_signal_names_kernel_counter_scope_without_claiming_no_loss ... ok
+test gui::detail::stream_view::tests::a_mark_in_the_line_never_pushes_a_hex_byte_across_the_wrap ... ok
+test gui::detail::stream_view::tests::a_mark_on_a_delta_boundary_splices_once ... ok
+test gui::detail::stream_view::tests::batch_bookkeeping_stays_bounded ... ok
+test gui::detail::stream_view::tests::cursor_regression_rebuilds ... ok
+test gui::detail::stream_view::tests::eviction_trims_front_rows_and_keeps_the_tail_exact ... ok
+test gui::detail::stream_view::tests::hex_annotations_take_a_row_of_their_own ... ok
+test gui::detail::stream_view::tests::hex_groups_survive_delta_boundaries ... ok
+test gui::detail::stream_view::tests::hex_line_bytes_fills_the_pane_and_clamps_what_cannot_fit ... ok
+test gui::detail::stream_view::tests::hex_lines_wrap_between_groups_not_inside_them ... ok
+test gui::detail::stream_view::tests::hex_separators_continue_across_deltas ... ok
+test gui::detail::stream_view::tests::incremental_rows_equal_one_shot_rows ... ok
+test gui::detail::stream_view::tests::late_mark_for_rendered_bytes_forces_a_rebuild ... ok
+test gui::detail::stream_view::tests::marks_for_new_bytes_ride_the_incremental_path ... ok
+test gui::detail::stream_view::tests::no_pane_width_or_grouping_ever_splits_a_hex_byte ... ok
+test gui::detail::stream_view::tests::split_character_across_deltas_never_shows_a_replacement ... ok
+test gui::detail::stream_view::tests::tiny_deltas_with_a_sliding_window_keep_rows_bounded ... ok
+test gui::detail::stream_view::tests::unchanged_marks_version_skips_the_history_signature_check ... ok
+test gui::detail::stream_view::tests::wrap_change_rebuilds_with_new_columns ... ok
+test gui::detail::tests::a_refused_bind_gets_the_hint_and_other_errors_do_not ... ok
+test gui::detail::tests::a_serial_open_error_names_the_port_once ... ok
+test gui::detail::tests::headline_phrase_cuts_at_natural_boundaries ... ok
+test gui::detail::tests::the_port_list_is_read_again_as_a_port_problem_comes_and_goes ... ok
+test gui::detail::tests::throughput_and_final_snapshot_help_prevent_false_precision ... ok
+test gui::icon::tests::both_window_icons_are_256_pixel_images ... ok
+test gui::linemon::tests::a_malformed_delta_is_ignored ... ok
+test gui::linemon::tests::a_marker_after_a_line_end_does_not_leave_a_blank_row ... ok
+test gui::linemon::tests::a_marker_between_generations_sits_exactly_at_the_join ... ok
+test gui::linemon::tests::a_marker_in_an_empty_display_is_drawn ... ok
+test gui::linemon::tests::a_marker_with_no_data_after_it_is_drawn_at_once_and_stays_put ... ok
+test gui::linemon::tests::a_new_generation_with_a_nonzero_base_is_followed_from_there ... ok
+test gui::linemon::tests::a_row_cache_does_not_mistake_data_after_clear_for_old_data ... ok
+test gui::linemon::tests::a_stale_or_duplicate_delta_adds_nothing ... ok
+test gui::linemon::tests::an_eviction_gap_inside_a_run_continues_from_the_returned_window ... ok
+test gui::linemon::tests::an_overlapping_delta_adds_only_its_unseen_suffix ... ok
+test gui::linemon::tests::clear_empties_and_later_data_starts_fresh_with_larger_offsets ... ok
+test gui::linemon::tests::line_ends_are_shown_in_every_view ... ok
+test gui::linemon::tests::lowering_the_cap_trims_at_once ... ok
+test gui::linemon::tests::rows_after_two_generations_have_the_marker_on_its_own_line ... ok
+test gui::linemon::tests::the_cap_drops_the_oldest_bytes_and_the_markers_that_went_with_them ... ok
+test gui::linemon::tests::the_incremental_cache_matches_a_fresh_one ... ok
+test gui::linemon::tests::the_marker_count_is_capped ... ok
+test gui::linemon::tests::two_generations_are_kept_in_order_with_nothing_cleared ... ok
+test gui::linemon::tests::two_markers_without_data_between_both_survive_in_order ... ok
+test gui::linemon_window::tests::a_change_of_rts_or_dtr_is_marked_when_the_port_reports_it ... ok
+test gui::linemon_window::tests::a_changed_port_clears_only_when_the_checkbox_is_ticked ... ok
+test gui::linemon_window::tests::a_changed_setting_reopens_at_once_and_does_not_clear ... ok
+test gui::linemon_window::tests::a_close_that_did_not_reach_the_runtime_is_sent_again ... ok
+test gui::linemon_window::tests::a_failed_serial_port_refreshes_the_port_list ... ok
+test gui::linemon_window::tests::a_line_click_that_did_not_reach_the_runtime_is_said_as_such ... ok
+test gui::linemon_window::tests::a_paused_display_is_said_after_the_running_sentence ... ok
+test gui::linemon_window::tests::a_port_change_is_another_port_or_another_kind ... ok
+test gui::linemon_window::tests::a_refused_bind_says_what_may_hold_the_port ... ok
+test gui::linemon_window::tests::a_request_that_did_not_reach_the_runtime_is_said_and_start_is_offered ... ok
+test gui::linemon_window::tests::a_setting_linemon_no_longer_has_costs_only_itself ... ok
+test gui::linemon_window::tests::a_stale_error_or_snapshot_after_a_close_is_ignored ... ok
+test gui::linemon_window::tests::a_stopped_linemon_reports_no_problem ... ok
+test gui::linemon_window::tests::a_stopped_port_gives_its_cause_without_the_channel_wording ... ok
+test gui::linemon_window::tests::a_value_still_being_typed_does_not_reopen_the_port ... ok
+test gui::linemon_window::tests::a_wrong_value_resets_only_that_setting ... ok
+test gui::linemon_window::tests::an_open_error_names_the_port_once_and_says_when_it_has_gone ... ok
+test gui::linemon_window::tests::an_open_with_6_data_bits_says_many_adapters_take_only_7_or_8 ... ok
+test gui::linemon_window::tests::an_unreadable_section_resets_only_that_section ... ok
+test gui::linemon_window::tests::bytes_that_arrive_while_paused_are_not_shown ... ok
+test gui::linemon_window::tests::control_lines_are_live_only_while_the_port_runs ... ok
+test gui::linemon_window::tests::control_lines_show_only_while_a_serial_port_is_open ... ok
+test gui::linemon_window::tests::defaults_are_9600_8n1_serial_with_reopen_on_and_clear_off ... ok
+test gui::linemon_window::tests::editing_a_field_does_not_hold_back_the_first_open ... ok
+test gui::linemon_window::tests::every_parity_data_bit_and_stop_bit_has_its_letter ... ok
+test gui::linemon_window::tests::missing_or_unreadable_stored_settings_give_the_defaults ... ok
+test gui::linemon_window::tests::no_port_closes_what_is_open_and_choosing_one_opens_it ... ok
+test gui::linemon_window::tests::no_port_has_no_key_and_no_marker ... ok
+test gui::linemon_window::tests::only_a_change_of_source_fades_in_not_the_source_a_launch_opens_on ... ok
+test gui::linemon_window::tests::opening_a_port_after_no_port_was_chosen_clears_the_display ... ok
+test gui::linemon_window::tests::problems_lead_with_the_warning_glyph_and_say_why ... ok
+test gui::linemon_window::tests::start_is_off_with_no_port_and_while_the_port_is_open ... ok
+test gui::linemon_window::tests::started_with_a_port_opens_it_once_and_marks_the_display ... ok
+test gui::linemon_window::tests::starting_up_opens_only_when_the_checkbox_is_ticked_and_a_port_is_chosen ... ok
+test gui::linemon_window::tests::stepping_a_udp_port_stays_within_1_and_65535 ... ok
+test gui::linemon_window::tests::stopping_adds_no_marker ... ok
+test gui::linemon_window::tests::stopping_closes_and_pressing_start_again_reopens_the_same_port ... ok
+test gui::linemon_window::tests::stored_settings_missing_a_field_keep_the_default_for_it ... ok
+test gui::linemon_window::tests::stored_settings_round_trip_every_remembered_field ... ok
+test gui::linemon_window::tests::switching_to_a_kind_with_no_port_marks_the_display ... ok
+test gui::linemon_window::tests::the_first_open_never_clears ... ok
+test gui::linemon_window::tests::the_hidden_channel_config_follows_the_bar_and_the_prefs ... ok
+test gui::linemon_window::tests::the_serial_lines_never_wrap ... ok
+test gui::linemon_window::tests::the_serial_marker_always_names_flow_control ... ok
+test gui::linemon_window::tests::the_serial_marker_gives_port_baud_and_framing ... ok
+test gui::linemon_window::tests::the_serial_marker_gives_the_levels_the_open_sets ... ok
+test gui::linemon_window::tests::the_status_reports_opening_and_running ... ok
+test gui::linemon_window::tests::the_status_says_what_to_do_when_nothing_is_chosen_or_started ... ok
+test gui::bridge::tests::linemon_updates_stay_apart_from_the_workspace ... ok
+test gui::linemon_window::tests::the_udp_marker_names_the_mode_when_it_is_not_unicast ... ok
+test gui::popout::tests::a_channel_cleared_for_a_new_run_clears_the_window ... ok
+test gui::popout::tests::a_clear_point_the_channel_has_dropped_changes_nothing ... ok
+test gui::popout::tests::a_new_pop_out_shows_everything_the_channel_holds ... ok
+test gui::popout::tests::a_paused_window_keeps_its_picture_through_a_restart ... ok
+test gui::popout::tests::a_removed_channels_pop_out_is_dropped_and_the_driver_is_told ... ok
+test gui::popout::tests::a_restart_clears_the_window_and_forgets_the_old_clear_point ... ok
+test gui::popout::tests::a_restart_redraws_even_when_the_new_run_matches_the_old_offsets ... ok
+test gui::popout::tests::a_view_change_redraws_the_same_bytes ... ok
+test gui::popout::tests::clear_hides_what_was_there_and_shows_what_arrives_after ... ok
+test gui::popout::tests::clearing_a_paused_window_empties_it_and_resume_follows_the_clear_point ... ok
+test gui::popout::tests::closing_the_last_pop_out_tells_the_driver_the_set_is_empty ... ok
+test gui::popout::tests::pause_holds_only_what_was_shown_after_a_clear ... ok
+test gui::popout::tests::pause_holds_the_picture_while_the_channel_moves_on ... ok
+test gui::popout::tests::pausing_twice_keeps_the_first_picture ... ok
+test gui::popout::tests::resume_after_the_channel_dropped_old_bytes_draws_the_live_window ... ok
+test gui::popout::tests::resume_shows_live_data_again_and_jumps_to_the_newest ... ok
+test gui::popout::tests::rows_after_a_clear_have_no_row_from_before_it ... ok
+test gui::popout::tests::the_rows_are_the_received_bytes_and_nothing_else ... ok
+test gui::popout::tests::the_same_run_leaves_the_clear_point_alone ... ok
+test gui::popout::tests::the_viewer_is_given_no_marks_and_nothing_trailing ... ok
+test gui::popout::tests::view_changes_stay_in_the_pop_out_and_start_from_the_channels ... ok
+test gui::port_list::tests::a_read_runs_on_a_helper_thread_and_is_sorted ... ok
+test gui::port_list::tests::a_wedged_read_keeps_the_last_list ... ok
+test gui::port_list::tests::nothing_is_listed_before_the_first_read ... ok
+test gui::port_list::tests::refreshes_during_a_read_become_one_more_read ... ok
+test gui::start_config_tests::a_start_keeps_the_view_chosen_since_the_draft_was_made ... ok
+test gui::state::tests::a_dropped_lifecycle_event_self_corrects_on_the_next_poll ... ok
+test gui::state::tests::a_new_generation_replaces_old_bytes_even_without_a_lifecycle_event ... ok
+test gui::state::tests::a_poll_showing_a_fault_clears_the_control_lines ... ok
+test gui::state::tests::a_poll_showing_stopped_clears_control_lines_a_dropped_stop_event_left ... ok
+test gui::state::tests::a_refused_resume_says_why ... ok
+test gui::state::tests::a_resume_counts_down_before_anything_opens_and_cancel_stops_it ... ok
+test gui::state::tests::channel_error_is_recorded_and_cleared_on_a_successful_start ... ok
+test gui::state::tests::channel_reconfigured_updates_details_and_config ... ok
+test gui::state::tests::channel_removed_drops_it_from_the_model ... ok
+test gui::state::tests::cycle_wraps_in_both_directions ... ok
+test gui::state::tests::events_for_unknown_channels_are_ignored ... ok
+test gui::state::tests::every_mark_of_a_firing_is_pinned_once ... ok
+test gui::state::tests::faulting_keeps_the_diagnostics_log_but_clears_live_indicators ... ok
+test gui::state::tests::folds_registration_and_lifecycle ... ok
+test gui::state::tests::ingest_timing_is_retained_at_stop_and_reset_on_start ... ok
+test gui::state::tests::lasting_recording_faults_name_the_channel_and_stay_until_they_clear ... ok
+test gui::state::tests::malformed_delta_range_is_ignored_without_disturbing_the_window ... ok
+test gui::state::tests::mark_merge_uses_the_annotation_anchor_not_the_match_start ... ok
+test gui::state::tests::marks_outlive_the_snapshot_match_window ... ok
+test gui::state::tests::marks_trim_with_the_window_and_clear_on_restart ... ok
+test gui::state::tests::marks_version_moves_with_the_mark_list_not_the_bytes ... ok
+test gui::state::tests::neighbor_picks_the_channel_above_then_below ... ok
+test gui::state::tests::overlapping_delta_appends_only_its_unseen_suffix ... ok
+test gui::state::tests::overlapping_delta_behind_the_cursor_does_not_underflow ... ok
+test gui::state::tests::polled_fault_with_reconnect_pending_reads_reconnecting ... ok
+test gui::state::tests::polled_recording_state_clears_only_the_faulted_lane ... ok
+test gui::state::tests::reconnect_events_drive_status ... ok
+test gui::state::tests::recording_fault_clearing_is_tap_aware ... ok
+test gui::state::tests::registration_order_is_stable ... ok
+test gui::state::tests::renamed_updates_both_the_label_and_the_editor_seed ... ok
+test gui::state::tests::restart_clears_accumulated_stream ... ok
+test gui::state::tests::snapshot_fold_caches_the_sorted_diagnostics ... ok
+test gui::state::tests::snapshot_updates_liveness_and_is_retained ... ok
+test gui::state::tests::start_all_includes_faulted_channels_so_a_freed_resource_retries ... ok
+test gui::state::tests::stream_delta_reset_on_eviction_replaces_rather_than_appends ... ok
+test gui::state::tests::stream_deltas_accumulate_incrementally ... ok
+test gui::state::tests::the_display_pause_is_folded_from_stats ... ok
+test gui::state::tests::the_reconnect_choice_is_offered_once_for_a_recording_channel ... ok
+test gui::state::tests::totals_survive_stop_and_reset_on_start ... ok
+test gui::state::tests::transitional_polled_states_do_not_flap_the_row ... ok
+test gui::view_prefs::tests::a_checked_scroll_buffer_outside_the_presets_is_kept ... ok
+test gui::view_prefs::tests::a_config_without_view_font_size_seeds_the_default ... ok
+test gui::view_prefs::tests::a_new_channel_shows_control_characters_as_glyphs ... ok
+test gui::view_prefs::tests::the_colour_scheme_reads_its_old_key_and_saves_its_new_one ... ok
+test gui::view_prefs::tests::the_view_uses_the_profiles_encoding ... ok
+test gui::view_prefs::tests::view_prefs_round_trip_through_a_channel_config ... ok
+test gui::widgets::match_rule_editor::tests::a_byte_set_shows_as_hex_bytes_and_ranges ... ok
+test gui::widgets::match_rule_editor::tests::a_new_condition_is_an_empty_pattern_or_five_seconds_of_quiet ... ok
+test gui::widgets::match_rule_editor::tests::a_new_rule_timestamps_a_pattern_still_to_be_typed ... ok
+test gui::widgets::match_rule_editor::tests::every_action_kind_makes_an_action_of_that_kind ... ok
+test gui::widgets::match_rule_editor::tests::format_escapes_controls_and_round_trips ... ok
+test gui::linemon_window::tests::the_udp_lines_never_wrap ... ok
+test gui::widgets::match_rule_editor::tests::hex_escapes_parse_to_bytes_and_incomplete_ones_stay_literal ... ok
+test gui::widgets::match_rule_editor::tests::only_a_timestamp_on_a_quiet_rule_adds_nothing ... ok
+test gui::widgets::match_rule_editor::tests::the_buttons_step_the_quiet_time_by_a_second_within_its_range ... ok
+test gui::widgets::match_rule_editor::tests::the_presets_hold_the_bytes_they_name ... ok
+test gui::widgets::match_rule_editor::tests::the_quiet_time_shows_in_seconds_without_trailing_zeros ... ok
+test gui::widgets::match_rule_editor::tests::typed_hex_bytes_and_ranges_make_the_set ... ok
+test gui::widgets::match_rule_editor::tests::typed_seconds_in_range_set_the_quiet_time ... ok
+test gui::widgets::status::tests::rts_is_the_flow_controls_only_under_rts_cts ... ok
+test gui::widgets::tests::a_multicast_channel_fits_a_narrow_pane ... ok
+test gui::widgets::tests::a_recording_gap_has_its_own_glyph_and_names_what_it_waits_for ... ok
+test gui::widgets::tests::a_rename_is_held_back_when_validation_would_refuse_it ... ok
+test gui::widgets::match_rule_editor::tests::generated::pattern_text_round_trips ... ok
+test gui::widgets::tests::add_menu_defines_the_shared_transport_order ... ok
+test gui::widgets::tests::an_unsupported_value_is_kept_until_another_is_chosen ... ok
+test gui::widgets::tests::config_change_detection_excludes_live_applied_fields ... ok
+test gui::widgets::tests::config_incomplete_flags_missing_port_or_serial_device ... ok
+test gui::widgets::tests::a_serial_channel_fits_a_narrow_pane ... ok
+test gui::widgets::tests::reconnect_status_is_stated_in_words ... ok
+test gui::widgets::tests::recording_facts_name_the_file_its_size_the_disk_and_the_next_rotation ... ok
+test gui::widgets::tests::recording_indicator_maps_state_to_label ... ok
+test gui::widgets::tests::rts_has_words_only_under_rts_cts ... ok
+test gui::widgets::tests::serial_settings_map_to_the_shared_ones_and_back ... ok
+test gui::widgets::tests::start_button_reflects_state_and_pending_edits ... ok
+test gui::widgets::tests::stop_enabled_only_for_stoppable_states ... ok
+test gui::widgets::tests::the_bind_choice_shrinks_to_the_room_it_has ... ok
+test gui::widgets::tests::the_control_lines_map_field_for_field ... ok
+test gui::widgets::tests::the_reconnect_choice_applies_without_a_restart ... ok
+test gui::widgets::tests::the_reconnect_hover_describes_both_states ... ok
+test gui::widgets::tests::two_channels_never_share_typed_text ... ok
+test gui::widgets::tests::what_the_shared_lists_lack_is_shown_as_itself ... ok
+test record::acceptance::a01_offers_fill_the_budget_while_the_first_open_is_pending ... ok
+test record::acceptance::a02_an_overflow_just_after_the_first_open ... ok
+test record::acceptance::a02_an_overflow_while_the_first_open_is_pending ... ok
+test record::acceptance::a03_a_first_open_failing_for_two_minutes_is_one_gap ... ok
+test record::acceptance::a04_a_first_open_that_works_late_is_still_a_first_open ... ok
+test record::acceptance::a05_a_first_open_refused_after_retrying_ends_its_gap ... ok
+test record::acceptance::a06_an_older_failure_moves_an_overflow_gap_back ... ok
+test record::acceptance::a07_a_failed_close_after_an_overflow_is_reported_once ... ok
+test record::acceptance::a08_an_overflow_before_the_candidate_is_written_is_a_later_gap ... ok
+test record::acceptance::a09_a_failed_candidate_confirmation_merges_the_overflow ... ok
+test record::acceptance::a09_a_failed_candidate_write_merges_the_overflow ... ok
+test record::acceptance::a10_the_candidate_is_confirmed_before_the_next_write ... ok
+test record::acceptance::a11_a_period_close_confirms_the_candidate ... ok
+test record::acceptance::a11_a_size_cap_close_confirms_the_candidate ... ok
+test record::acceptance::a12_a_stop_confirms_the_candidate_when_its_finalize_succeeds ... ok
+test record::acceptance::a12_a_stop_whose_finalize_fails_leaves_the_gap_open ... ok
+test record::acceptance::a13_a_flush_while_draining_an_overflow_closes_no_gap ... ok
+test record::acceptance::a14_a_write_that_kept_a_prefix_leaves_its_item_uncertain ... ok
+test record::acceptance::a15_a_raw_write_whose_index_failed_leaves_its_item_uncertain ... ok
+test record::acceptance::a16_a_failed_gap_line_discards_the_candidate ... ok
+test record::acceptance::a17_a_backlog_spanning_several_flushes_still_flushes ... ok
+test record::acceptance::a18_a_stop_while_a_recovery_open_fails ... ok
+test gui::widgets::tests::each_udp_line_is_one_row_when_there_is_room ... ok
+test record::acceptance::a18_a_stop_while_a_recovery_open_succeeds ... ok
+test record::acceptance::a18_a_stop_while_an_overflow_drains ... ok
+test record::acceptance::a18_a_stop_while_closing_at_the_size_cap ... ok
+test record::acceptance::a18_a_stop_while_the_first_open_is_pending ... ok
+test record::acceptance::a18_a_stop_while_recovery_waits ... ok
+test record::acceptance::a18_a_stop_while_writing ... ok
+test record::acceptance::a18_a_stop_while_the_first_open_waits_to_retry ... ok
+test record::acceptance::a19_a_write_failing_during_a_stop_fails_the_stop ... ok
+test record::acceptance::a19_an_open_failing_during_a_stop_fails_the_stop ... ok
+test record::acceptance::a24_an_item_larger_than_the_budget_is_omitted ... ok
+test record::acceptance::a24_a_budget_filled_exactly_admits_every_item ... ok
+test record::acceptance::a24_an_item_larger_than_the_size_cap_is_written_whole ... ok
+test record::acceptance::a24_empty_items_are_bounded_by_their_overhead ... ok
+test record::acceptance::a25_a_clock_stepped_back_does_not_rotate_backward ... ok
+test record::acceptance::a25_a_loss_begins_at_the_earliest_offset_whatever_the_clock ... ok
+test record::acceptance::a26_reopening_without_confirming_is_one_gap ... ok
+test record::acceptance::a25_time_alone_opens_no_file ... ok
+test record::acceptance::a28_missed_reports_are_counted_and_delivered ... ok
+test record::acceptance::a29_a_gap_that_lost_nothing_has_no_start_and_no_line ... ok
+test record::acceptance::a29_a_refused_first_open_with_nothing_offered_reports_only_that ... ok
+test record::acceptance::a27_three_separate_gaps_make_the_recording_unstable ... ok
+test record::controller::model::the_machine_agrees_with_the_model ... ok
+test record::controller::tests::a_failed_finalize_at_a_period_change_is_reported_as_a_gap ... ok
+test record::controller::tests::a_failed_finalize_at_stop_is_still_reported_as_a_fault ... ok
+test record::controller::tests::a_failed_finalize_at_the_size_cap_is_reported_as_a_gap ... ok
+test record::controller::tests::a_gap_that_lost_no_bytes_leaves_no_line ... ok
+test record::controller::tests::a_missing_destination_waits_in_a_gap_until_it_returns ... ok
+test record::controller::tests::a_ready_backlog_does_not_postpone_the_periodic_flush ... ok
+test record::controller::tests::a_terminal_first_open_faults_without_retrying ... ok
+test record::controller::tests::a_write_failure_gaps_then_continues_in_a_new_segment ... ok
+test record::controller::tests::after_an_overflow_nothing_joins_the_segment_it_ends ... ok
+test record::controller::tests::an_overflow_is_reported_while_the_disk_is_still_busy ... ok
+test record::controller::tests::an_overflow_writes_what_was_queued_then_gaps ... ok
+test record::controller::tests::gap_reports_carry_start_end_and_reason ... ok
+test record::controller::tests::items_queue_while_the_first_segment_opens ... ok
+test record::controller::tests::repeated_faults_mark_the_recording_unstable_and_slow_retries ... ok
+test record::controller::tests::the_handle_shows_the_current_file_and_its_length_until_a_gap ... ok
+test record::controller::tests::the_size_cap_starts_a_new_segment_without_splitting_an_item ... ok
+test record::file::tests::a_half_written_line_is_removed_and_its_block_has_no_timestamp ... ok
+test record::file::tests::a_second_recorder_on_the_same_file_is_refused_while_the_first_is_open ... ok
+test record::file::tests::a_sidecar_added_to_an_existing_recording_starts_at_that_file_s_end ... ok
+test record::file::tests::a_whole_index_needs_no_repair ... ok
+test record::file::tests::an_appended_sidecar_indexes_from_the_end_of_the_existing_file ... ok
+test record::file::tests::display_recording_writes_rendered_lines ... ok
+test record::file::tests::index_entries_past_the_end_of_the_raw_are_removed ... ok
+test record::file::tests::index_offsets_that_do_not_increase_are_removed_with_what_follows ... ok
+test record::file::tests::overwrite_policy_truncates_then_appends_policy_keeps ... ok
+test record::acceptance::the_recovery_flush_is_one_per_recovery_and_none_when_healthy ... ok
+test record::file::tests::raw_recording_is_byte_exact_end_to_end ... ok
+test record::file::tests::refuse_policy_does_not_clobber_an_existing_file ... ok
+test record::file::tests::raw_timestamp_sidecar_keeps_the_byte_stream_pure ... ok
+test record::file::tests::the_repair_reads_back_from_the_end_until_it_finds_an_entry_to_keep ... ok
+test record::file_rotation::tests::a_half_hour_zone_keys_and_rotates_on_its_own_hours ... ok
+test record::file::tests::reopening_to_append_repairs_the_index_before_adding_to_it ... ok
+test record::file_rotation::tests::a_rotation_folder_that_is_an_existing_file_gives_a_clear_error ... ok
+test record::file_rotation::tests::filesystem_safety_accepts_plain_names_and_rejects_unsafe_ones ... ok
+test record::file_rotation::tests::period_edges_at_daylight_saving_changes ... ok
+test record::file_rotation::tests::period_keys_use_local_time_at_the_right_resolution ... ok
+test record::file_rotation::tests::the_next_period_starts_at_the_next_local_hour_or_midnight ... ok
+test record::local_time_tests::iso_shape_at_fixed_offsets ... ok
+test record::local_time_tests::milliseconds_are_truncated ... ok
+test record::local_time_tests::local_time_is_the_local_formatter_of_the_same_instant ... ok
+test record::segments::tests::a_clock_stepped_back_keeps_writing_the_current_file ... ok
+test record::segments::tests::a_display_recording_resumes_with_a_gap_line_before_the_first_item ... ok
+test record::segments::tests::a_display_recording_with_marks_off_resumes_with_just_the_item ... ok
+test record::segments::tests::a_first_open_waiting_for_its_folder_needs_no_marker ... ok
+test record::segments::tests::a_recording_s_size_counts_only_its_own_segments_and_indexes ... ok
+test record::segments::tests::a_raw_recording_never_gets_a_gap_line ... ok
+test record::segments::tests::a_restart_appends_to_the_highest_segment_under_the_cap ... ok
+test record::segments::tests::files_size_over_twenty_thousand_files ... ignored, benchmark: prints the cost of one size scan over 20,000 files
+test record::segments::tests::a_source_whose_planner_was_lost_still_opens_the_next_file ... ok
+test record::segments::tests::numbered_segments_add_their_number_before_the_extension ... ok
+test record::segments::tests::recovery_never_recreates_a_vanished_folder_and_needs_its_marker ... ok
+test record::segments::tests::hourly_rotation_writes_one_file_per_period_with_a_marker_and_one_lock ... ok
+test record::segments::tests::refuse_over_an_existing_file_cannot_begin ... ok
+test record::segments::tests::rotated_sidecars_index_their_own_period_file_across_a_restart ... ok
+test record::segments::tests::the_size_cap_numbers_segments_and_derives_each_index_from_its_raw ... ok
+test record::tests::a_clean_stop_reports_no_fault ... ok
+test record::tests::a_flush_failure_gaps_the_recording ... ok
+test record::tests::a_graceful_stop_writes_the_backlog ... ok
+test record::tests::a_running_recorder_flushes_on_a_timer ... ok
+test record::segments::tests::the_size_without_a_segment_plus_that_segment_is_the_whole_size ... ok
+test record::tests::a_stop_that_truncates_the_backlog_reports_a_fault ... ok
+test record::tests::queue_depth_counts_bytes_and_keeps_the_peak ... ok
+test retention::tests::count_bounded_log_evicts_oldest ... ok
+test retention::tests::limit_is_clamped_to_the_backstop ... ok
+test record::tests::a_write_fault_is_visible_on_the_handle_without_further_enqueues ... ok
+test retry::tests::the_wait_doubles_to_the_longest_and_stays_there ... ok
+test runtime::activity::tests::no_data_yet_is_all_zero ... ok
+test runtime::activity::tests::old_data_falls_out_of_the_window ... ok
+test runtime::activity::tests::rates_reflect_a_recent_window_and_decay_to_zero ... ok
+test runtime::build::tests::a_profile_that_sets_a_line_keeps_its_choice ... ok
+test runtime::build::tests::an_output_line_left_unset_is_set_low_at_open ... ok
+test runtime::build::tests::rts_is_left_to_the_driver_under_rts_cts_flow_control ... ok
+test runtime::build::tests::udp_address_is_validated ... ok
+test runtime::build::tests::unsupported_serial_parameters_are_rejected ... ok
+test runtime::channel::tests::a_fault_cause_the_pipeline_cannot_take_reaches_the_event_log ... ok
+test runtime::channel::tests::completed_after_a_stop_is_not_a_fault ... ok
+test runtime::channel::tests::forced_abort_completes_without_hanging ... ok
+test runtime::channel::tests::graceful_stop_drains_the_accepted_backlog ... ok
+test retry::tests::the_spec_states_the_pace_once ... ok
+test runtime::channel::tests::panicked_transport_task_faults_the_channel ... ok
+test runtime::channel::tests::spontaneous_transport_fault_emits_channel_faulted ... ok
+test runtime::channel::tests::terminal_fault_waits_for_space_in_a_full_notice_queue ... ok
+test runtime::channel::tests::transport_thread_that_drops_its_outcome_faults_the_channel ... ok
+test runtime::channel::tests::udp_channel_end_to_end_through_the_pipeline ... ok
+test runtime::listener::tests::a_cached_status_says_so_and_its_age_grows_with_time ... ok
+test runtime::listener::tests::a_channel_past_a_limit_never_reaches_the_runtime ... ok
+test runtime::channel::tests::pipeline_ending_while_the_channel_runs_faults_it ... ok
+test runtime::listener::tests::a_completed_newer_run_serves_its_final_figures_as_fresh ... ok
+test runtime::listener::tests::a_device_that_keeps_dropping_quickly_is_retried_at_a_growing_wait ... ok
+test runtime::listener::tests::a_drain_that_panicked_lands_as_incomplete_and_is_named_and_logged_once ... ok
+test runtime::listener::tests::a_drain_that_timed_out_has_neither_snapshot_nor_finalization ... ok
+test runtime::listener::tests::a_fault_after_a_minute_up_starts_the_sequence_over ... ok
+test runtime::listener::tests::a_fault_soon_after_a_reconnect_continues_the_count_and_backoff ... ok
+test runtime::listener::tests::a_faulted_channel_serves_no_control_lines ... ok
+test runtime::listener::tests::a_channel_that_cannot_start_starts_once_its_resource_appears ... ok
+test runtime::listener::tests::a_faulted_channel_still_says_why_after_its_pipeline_has_finished ... ok
+test runtime::listener::tests::a_first_run_without_a_final_snapshot_serves_default_figures_as_retained ... ok
+test runtime::listener::tests::a_line_command_for_a_serial_reader_with_a_full_inbox_gives_up_within_the_limit ... ok
+test runtime::listener::tests::a_live_edit_that_fails_the_check_changes_nothing ... ok
+test runtime::listener::tests::a_manual_stop_forgets_the_reconnect_sequence ... ok
+test runtime::listener::tests::a_normal_stop_summarizes_a_complete_snapshot_and_finalization ... ok
+test runtime::listener::tests::a_pipeline_that_never_answered_this_run_serves_retained_figures ... ok
+test runtime::listener::tests::a_pipeline_that_panicked_is_not_a_finished_close ... ok
+test runtime::listener::tests::a_recording_command_for_a_full_queue_gives_up_within_the_limit ... ok
+test runtime::listener::tests::a_repeating_start_fault_is_written_to_the_event_log_once_per_interval ... ok
+test runtime::listener::tests::a_running_channels_start_name_is_not_free_until_it_stops ... ok
+test runtime::listener::tests::a_shared_port_is_reported_in_the_channel_stats ... ok
+test runtime::listener::tests::a_slow_reopen_followed_by_a_fault_continues_the_sequence ... ok
+test runtime::listener::tests::a_stalled_pipeline_serves_its_last_good_status_not_the_retained_one ... ok
+test runtime::listener::tests::a_start_fault_is_retained_as_an_error_diagnostic ... ok
+test runtime::listener::tests::an_abandoned_close_keeps_its_snapshot_but_is_not_complete ... ok
+test runtime::listener::tests::an_abandoned_newer_run_does_not_serve_the_earlier_run_as_fresh ... ok
+test runtime::listener::tests::an_incomplete_finalization_is_logged_naming_the_channel ... ok
+test runtime::listener::tests::apply_pending_restarts_with_the_new_config ... ok
+test runtime::listener::tests::auto_reconnect_restarts_a_faulted_channel ... ok
+test runtime::listener::tests::bad_config_faults_then_can_be_reset ... ok
+test runtime::listener::tests::capacities_are_held_to_their_limits ... ok
+test runtime::listener::tests::commit_and_start_recovers_a_faulted_channel_without_an_explicit_stop ... ok
+test runtime::listener::tests::commit_and_start_restarts_a_running_channel_onto_the_new_config ... ok
+test runtime::listener::tests::diagnostics_are_retained_across_a_stop_start_cycle ... ok
+test runtime::listener::tests::display_recording_setup_failure_records_a_diagnostic_not_a_silent_warning ... ok
+test runtime::listener::tests::illegal_transitions_are_rejected ... ok
+test runtime::listener::tests::no_pipeline_lands_complete_and_logs_nothing ... ok
+test runtime::listener::tests::reconnect_progress_is_served_and_the_policy_changes_live ... ok
+test runtime::listener::tests::recording_enable_failure_does_not_fault_the_channel ... ok
+test runtime::listener::tests::remove_channel_drops_it_from_the_registry ... ok
+test runtime::listener::tests::remove_running_channel_stops_then_drops_it ... ok
+test runtime::listener::tests::rename_also_updates_a_queued_pending_config ... ok
+test runtime::listener::tests::rename_takes_effect_immediately_without_restarting ... ok
+test runtime::listener::tests::repeated_identical_start_faults_keep_one_counted_entry ... ok
+test runtime::listener::tests::retained_start_faults_are_capped_per_severity ... ok
+test runtime::listener::tests::rotation_coerces_a_refuse_policy_to_append_in_the_recording_settings ... ok
+test runtime::listener::tests::serial_control_is_unavailable_on_non_serial_channels ... ok
+test runtime::listener::tests::shutdown_drains_every_channel_at_once_and_abandons_a_stuck_one ... ok
+test runtime::listener::tests::shutdown_lands_channels_in_stopped_and_emits_the_stop ... ok
+test runtime::listener::tests::spontaneous_fault_reconciles_state_then_clears_on_stop ... ok
+test runtime::listener::tests::start_then_stop_drives_state_and_emits_events ... ok
+test runtime::listener::tests::a_faulted_channel_whose_own_close_gave_up_makes_shutdown_incomplete ... ok
+test runtime::listener::tests::stop_if_live_is_a_noop_on_a_stopped_channel ... ok
+test runtime::listener::tests::stopped_channel_retains_exact_totals_at_rest ... ok
+test runtime::listener::tests::the_display_can_be_paused_only_while_running ... ok
+test runtime::listener::tests::the_timestamp_sidecar_flag_reaches_the_recording_settings ... ok
+test runtime::listener::tests::turning_reconnect_off_during_a_failing_attempt_ends_the_retry ... ok
+test runtime::listener::tests::turning_reconnect_off_during_a_successful_attempt_keeps_no_sequence ... ok
+test runtime::listener::tests::two_channels_cannot_record_to_one_destination_and_the_channel_stays_running ... ok
+test runtime::listener::tests::unknown_channel_is_an_error ... ok
+test runtime::listener::tests::unset_diagnostic_limits_fall_back_to_the_bounded_default ... ok
+test runtime::matchrule::tests::a_boundary_split_and_a_later_in_chunk_occurrence_both_fire ... ok
+test runtime::matchrule::tests::a_boundary_split_fires_before_the_matches_inside_the_chunk ... ok
+test runtime::matchrule::tests::a_byte_set_fires_in_stream_order_with_patterns_and_obeys_enabled ... ok
+test runtime::matchrule::tests::a_byte_set_fires_once_at_the_start_of_each_run ... ok
+test runtime::matchrule::tests::a_match_is_not_double_counted_across_the_boundary ... ok
+test runtime::matchrule::tests::a_read_that_matches_everywhere_is_cut_off_at_the_limit_and_counted ... ok
+test runtime::matchrule::tests::a_run_across_two_reads_fires_once ... ok
+test runtime::matchrule::tests::an_in_chunk_match_after_the_carry_is_not_a_boundary_split ... ok
+test runtime::matchrule::tests::byte_pattern_matches_a_substring_within_a_chunk ... ok
+test runtime::matchrule::tests::byte_pattern_matches_across_a_chunk_boundary_and_is_counted ... ok
+test runtime::matchrule::tests::disabled_rules_do_not_fire ... ok
+test runtime::matchrule::tests::empty_or_oversized_byte_patterns_never_match ... ok
+test runtime::matchrule::tests::every_occurrence_in_a_chunk_fires ... ok
+test runtime::matchrule::tests::every_split_of_a_stream_fires_what_one_read_fires ... ok
+test runtime::matchrule::tests::fired_rule_carries_its_actions ... ok
+test runtime::matchrule::tests::firings_come_in_stream_order_whatever_the_rule_order ... ok
+test runtime::matchrule::tests::firings_share_their_rules_actions ... ok
+test runtime::matchrule::tests::generated::every_split_fires_the_same_matches ... ok
+test runtime::matchrule::tests::idle_fires_once_per_quiet_episode_and_rearms_on_activity ... ok
+test runtime::matchrule::tests::idle_is_never_matched_on_the_stream_path ... ok
+test runtime::matchrule::tests::matches_starting_on_one_byte_fire_in_rule_order ... ok
+test runtime::matchrule::tests::multiple_rules_each_evaluate_independently ... ok
+test runtime::matchrule::tests::overlapping_occurrences_each_fire ... ok
+test runtime::matchrule::tests::the_limit_keeps_the_earliest_boundary_splits_whatever_the_rule_order ... ok
+test runtime::pipeline::tests::a20_a_stop_that_times_out_is_not_reported_clean ... ok
+test runtime::pipeline::tests::a21_a_late_stop_of_the_previous_recording_does_not_fault_the_new_one ... ok
+test runtime::listener::tests::status_does_not_wait_on_a_faulted_channel_whose_close_is_stuck ... ok
+test runtime::pipeline::tests::a22_a_display_begin_rule_reports_a_missing_destination_once ... ok
+test runtime::pipeline::tests::a22_an_idle_begin_rule_reports_a_missing_destination_once ... ok
+test runtime::pipeline::tests::a22_a_begin_rule_does_not_retry_a_refused_raw_recording ... ok
+test runtime::pipeline::tests::a_bare_mark_lands_at_its_match_in_the_recording_however_the_stream_was_read ... ok
+test runtime::pipeline::tests::a_display_retry_after_a_failed_begin_uses_the_latest_settings ... ok
+test runtime::pipeline::tests::a_failed_disk_check_is_reported_once_naming_the_channel ... ok
+test runtime::pipeline::tests::a_firing_carries_every_mark_its_rule_makes ... ok
+test runtime::pipeline::tests::a_marker_line_names_its_rule_and_its_offset ... ok
+test runtime::pipeline::tests::a_notify_line_names_its_rule ... ok
+test runtime::pipeline::tests::a_raw_retry_after_a_failed_begin_uses_the_latest_settings ... ok
+test runtime::pipeline::tests::a_read_cut_off_at_the_firing_limit_warns_once ... ok
+test runtime::pipeline::tests::a_recording_fault_is_counted_without_its_event ... ok
+test runtime::pipeline::tests::a_recording_overflow_gaps_emits_an_event_and_reception_continues ... ok
+test runtime::pipeline::tests::a_redundant_begin_does_not_wait_on_a_stuck_retirement ... ok
+test runtime::pipeline::tests::a_redundant_display_begin_does_not_wait_on_a_stuck_retirement ... ok
+test runtime::pipeline::tests::a_repaired_index_is_reported_naming_the_channel_and_the_file ... ok
+test runtime::pipeline::tests::a_resumed_notice_records_the_full_stall_length_and_emits_the_event ... ok
+test runtime::pipeline::tests::a_transport_fault_reaches_the_event_log_naming_the_channel_and_cause ... ok
+test runtime::pipeline::tests::a_triggered_recording_does_not_depend_on_how_the_stream_was_read ... ok
+test runtime::pipeline::tests::after_mark_on_a_boundary_split_lands_in_the_completing_chunk ... ok
+test runtime::pipeline::tests::after_mark_splices_after_the_complete_multibyte_match ... ok
+test runtime::pipeline::tests::an_idle_marker_line_follows_the_last_byte_in_the_view ... ok
+test runtime::pipeline::tests::byte_pattern_spanning_two_chunks_fires_and_is_measured ... ok
+test runtime::pipeline::tests::chunk_shape_uses_transport_capture_times_not_pipeline_queue_time ... ok
+test runtime::pipeline::tests::comparison_pipeline::a20_a_stop_that_times_out_is_not_reported_clean ... ok
+test runtime::pipeline::tests::comparison_pipeline::a21_a_late_stop_of_the_previous_recording_does_not_fault_the_new_one ... ok
+test runtime::pipeline::tests::comparison_pipeline::a22_a_begin_rule_does_not_retry_a_refused_raw_recording ... ok
+test runtime::pipeline::tests::comparison_pipeline::a22_a_display_begin_rule_reports_a_missing_destination_once ... ok
+test runtime::pipeline::tests::comparison_pipeline::a22_an_idle_begin_rule_reports_a_missing_destination_once ... ok
+test runtime::pipeline::tests::comparison_pipeline::x04_incomplete_evidence_survives_into_the_exported_summary ... FAILED
+test runtime::pipeline::tests::datagram_boundaries_do_not_segment_the_stream ... ok
+test runtime::pipeline::tests::default_capacities_bound_the_diagnostics_log ... ok
+test runtime::pipeline::tests::diagnostic_warning_retention_limit_is_applied ... ok
+test runtime::pipeline::tests::disp_is_the_exact_rendered_stream_across_read_boundaries ... ok
+test runtime::pipeline::tests::display_begin_without_destination_reports_clean_setup_instruction ... ok
+test runtime::pipeline::tests::display_recording_captures_rendered_output ... ok
+test runtime::pipeline::tests::display_recording_continues_while_the_view_is_paused ... ok
+test runtime::pipeline::tests::every_occurrence_in_a_chunk_gets_its_own_mark_timestamp ... ok
+test runtime::pipeline::tests::every_read_cut_off_at_the_firing_limit_is_counted ... ok
+test runtime::pipeline::tests::evicting_a_diagnostic_still_counts_as_a_change ... ok
+test runtime::pipeline::tests::idle_rule_deadline_and_firing_use_the_same_monotonic_anchor ... ok
+test runtime::pipeline::tests::idle_rule_fires_once_then_rearms_after_data ... ok
+test runtime::pipeline::tests::ingest_records_handoff_delay_and_total_processing_time ... ok
+test runtime::pipeline::tests::mark_action_annotates_the_display_recording_not_the_raw_stream ... ok
+test runtime::pipeline::tests::mark_separator_trails_the_timestamp_in_disp_and_snapshot ... ok
+test runtime::pipeline::tests::match_view_offset_tracks_the_paused_view_not_the_raw_stream ... ok
+test runtime::pipeline::tests::notify_rule_records_a_diagnostic_logs_the_firing_and_emits_an_event ... ok
+test runtime::pipeline::tests::only_the_first_boundary_split_of_a_run_is_noted ... ok
+test runtime::pipeline::tests::pause_display_rule_freezes_the_view ... ok
+test runtime::pipeline::tests::paused_view_freezes_the_stream_tail ... ok
+test runtime::pipeline::tests::raw_recording_captures_received_bytes ... ok
+test runtime::pipeline::tests::record_action_begins_and_stops_from_the_match_forward ... ok
+test runtime::pipeline::tests::record_action_both_target_drives_raw_and_display_together ... ok
+test runtime::pipeline::tests::record_action_display_target_begins_and_stops_display_recording ... ok
+test runtime::pipeline::tests::record_actions_in_one_read_apply_in_stream_order_not_rule_order ... ok
+test runtime::pipeline::tests::recorder_stop_retires_detached_and_still_reports_the_outcome ... ok
+test runtime::pipeline::tests::repeated_polls_of_an_unchanged_log_reuse_one_shared_snapshot ... ok
+test runtime::pipeline::tests::run_channel_drains_then_stops_when_sender_drops ... ok
+test runtime::pipeline::tests::run_channel_records_a_transport_notice_as_a_diagnostic ... ok
+test runtime::pipeline::tests::run_channel_serves_cheap_stats_while_running ... ok
+test runtime::pipeline::tests::run_channel_serves_snapshots_while_running ... ok
+test runtime::pipeline::tests::run_channel_stops_on_cancellation_with_live_sender ... ok
+test runtime::pipeline::tests::saturated_event_queue_omits_stall_event_but_keeps_diagnostic_and_metrics ... ok
+test runtime::pipeline::tests::set_display_recording_begins_and_stops_display_recording_live ... ok
+test runtime::pipeline::tests::set_recording_begins_and_stops_raw_recording_live ... ok
+test runtime::pipeline::tests::status_shows_the_current_file_its_length_and_the_disk_facts ... ok
+test runtime::pipeline::tests::stream_delta_resets_when_the_cursor_was_evicted ... ok
+test runtime::pipeline::tests::stream_delta_serves_only_new_bytes_since_a_cursor ... ok
+test runtime::pipeline::tests::stream_tail_is_verbatim_across_chunks_and_byte_capped ... ok
+test runtime::pipeline::tests::the_event_log_says_where_udp_arrival_times_come_from ... ok
+test runtime::pipeline::tests::the_gap_lines_the_soak_verifier_reads_keep_their_wording ... ok
+test runtime::pipeline::tests::the_reports_step_3_adds_reach_the_event_log ... ok
+test runtime::pipeline::tests::a_begin_does_not_wait_forever_for_a_stuck_stop ... ok
+test runtime::pipeline::tests::the_view_gets_the_marker_line_the_recording_gets ... ok
+test runtime::pipeline::tests::timestamped_mark_splices_inline_time_into_disp_not_raw ... ok
+test runtime::pipeline::tests::transport_health_distinguishes_active_serial_stalls_and_udp_support ... ok
+test runtime::pipeline::tests::transport_to_pipeline_queue_is_bounded ... ok
+test runtime::pipeline::tests::two_rules_with_interleaved_offsets_both_splice_into_disp ... ok
+test runtime::pipeline::tests::zda_mark_splices_valid_custom_sentence_and_newline_only_into_display ... ok
+test runtime::queue::tests::drop_oldest_capacity_is_at_least_one ... ok
+test runtime::queue::tests::drop_oldest_evicts_front_and_keeps_newest ... ok
+test runtime::run_summary::tests::local_times_are_to_the_second_in_the_local_zone ... ok
+test runtime::run_summary::tests::report_is_stable_escaped_and_self_describing ... ok
+test runtime::run_summary::tests::the_screen_times_are_local_without_an_offset_and_the_report_stays_utc ... ok
+test runtime::run_summary::tests::utc_times_are_rfc3339_with_milliseconds ... ok
+test runtime::snapshot::tests::diagnostics_round_trip_through_grouping_and_flattening ... ok
+test runtime::telemetry::tests::arrival_timestamp_summary_keeps_policy_and_observed_fallbacks_separate ... ok
+test runtime::telemetry::tests::byte_histogram_reports_chunk_count_and_bounded_percentiles ... ok
+test runtime::telemetry::tests::empty_chunk_shape_has_no_synthetic_gap ... ok
+test runtime::telemetry::tests::transport_counter_availability_distinguishes_zero_from_unsupported ... ok
+test transport::serial::tests::a_stall_ended_by_a_closed_queue_sends_no_resumed_notice ... ok
+test transport::serial::tests::a_wedged_pipeline_raises_the_notice_while_still_stalled_and_can_cancel ... ok
+test transport::serial::tests::an_input_change_keeps_the_outputs_set_at_open ... ok
+test transport::serial::tests::an_unwind_mid_stall_still_completes_the_episode ... ok
+test transport::serial::tests::closing_pipeline_while_stalled_finalizes_the_episode ... ok
+test transport::serial::tests::control_lines_apply_commands_and_report_input_changes ... ok
+test transport::serial::tests::dropped_stall_warning_does_not_affect_authoritative_totals ... ok
+test transport::serial::tests::fatal_read_error_yields_a_faulted_outcome ... ok
+test transport::serial::tests::first_successful_retry_at_threshold_still_attempts_warning ... ok
+test transport::serial::tests::full_queue_stalls_reader_and_preserves_order ... ok
+test transport::serial::tests::input_line_polling_is_throttled_not_per_read ... ok
+test transport::serial::tests::momentary_backpressure_updates_totals_without_a_warning ... ok
+test transport::serial::tests::read_error_after_completed_stall_preserves_exact_totals ... ok
+test transport::serial::tests::receive_loop_emits_chunks_then_stops_on_cancellation ... ok
+test transport::serial::tests::rts_under_rts_cts_is_high_where_that_is_known ... ok
+test transport::serial::tests::stall_state_accumulates_multiple_including_subthreshold_episodes ... ok
+test transport::serial::tests::stall_state_keeps_active_episode_separate_until_completion ... ok
+test transport::serial::tests::stall_state_recovers_authoritative_values_after_mutex_poisoning ... ok
+test transport::serial::tests::sustained_stall_sends_a_reception_stalled_notice ... ok
+test transport::serial::tests::the_panel_starts_from_the_outputs_set_at_open ... ok
+test transport::serial::tests::the_stall_cell_stays_exact_under_sustained_backpressure ... ignored, soak: run manually; WIREDATA_SOAK_SECS sets the window (default 10 s)
+test transport::tests::a_dropped_thread_sender_joins_as_faulted ... ok
+test transport::tests::a_panicked_task_joins_as_faulted ... ok
+test transport::tests::a_reported_outcome_passes_through ... ok
+test transport::udp::tests::a_port_not_shared_refuses_a_bind_to_one_address_on_it ... ok
+test transport::udp::tests::a_receive_buffer_is_short_only_when_less_was_granted ... ok
+test transport::udp::tests::a_shared_port_reports_whether_the_os_applied_it ... ok
+test transport::udp::tests::an_empty_datagram_is_not_a_chunk ... ok
+test transport::udp::tests::broadcast_mode_binds ... ok
+test transport::udp::tests::multicast_mode_joins_the_group ... ok
+test transport::udp::tests::multicast_without_group_is_rejected ... ok
+test transport::udp::tests::sockets_that_request_a_shared_port_bind_the_same_port ... ok
+test transport::udp::tests::the_granted_receive_buffer_is_what_the_socket_has ... ok
+test transport::udp::tests::the_receive_buffer_is_reported_when_one_was_asked_for ... ok
+test transport::udp::tests::udp_uses_kernel_times_on_linux_and_post_read_elsewhere ... ok
+test transport::udp::tests::unicast_receives_each_datagram_as_a_chunk ... ok
+test transport::udp::tests::without_sharing_a_second_bind_of_the_port_is_refused ... ok
+test runtime::pipeline::tests::the_size_follows_the_current_segment_without_rescanning_the_folder ... ok
+
+failures:
+
+---- runtime::pipeline::tests::comparison_pipeline::x04_incomplete_evidence_survives_into_the_exported_summary stdout ----
+
+thread 'runtime::pipeline::tests::comparison_pipeline::x04_incomplete_evidence_survives_into_the_exported_summary' (19136) panicked at listener\src\runtime\comparison_pipeline.rs:237:5:
+lost evidence must survive without relying on the event log: wiredata_listener_run_summary=1
+app_version=0.2.0
+build_profile=debug
+platform=windows/x86_64
+channel_id=d3203fcd-2d0f-4493-8589-f68c55f7d33d
+channel_label="comparison"
+transport=udp
+run_id=1095
+started_utc=2026-12-02T03:48:13.690Z
+finished_utc=2026-12-02T03:48:13.690Z
+elapsed_us=0
+end_reason=stop_requested
+final_snapshot_complete=true
+finalization_complete=true
+received_bytes=0
+received_chunks=0
+chunk_size_samples=0
+chunk_size_mean_bytes=none
+chunk_size_p99_upper_bytes=none
+chunk_size_max_bytes=none
+inter_read_gap_samples=0
+inter_read_gap_mean_us=none
+inter_read_gap_p99_upper_us=none
+inter_read_gap_max_us=none
+match_boundary_saves=0
+match_limit_hits=0
+diagnostic_events=0
+diagnostic_warnings=0
+diagnostic_errors=1
+ingest_handoff_samples=0
+ingest_handoff_mean_us=none
+ingest_handoff_p99_upper_us=none
+ingest_handoff_max_us=none
+recent_ingest_handoff_samples=0
+recent_ingest_handoff_mean_us=none
+recent_ingest_handoff_p99_upper_us=none
+recent_ingest_handoff_max_us=none
+ingest_processing_samples=0
+ingest_processing_mean_us=none
+ingest_processing_p99_upper_us=none
+ingest_processing_max_us=none
+recent_ingest_processing_samples=0
+recent_ingest_processing_mean_us=none
+recent_ingest_processing_p99_upper_us=none
+recent_ingest_processing_max_us=none
+ingest_queue_peak=0
+ingest_queue_capacity=256
+raw_recording_queue_bytes_peak=none
+raw_recording_queue_bytes_capacity=none
+arrival_timestamp_status=post_read
+arrival_kernel_samples=0
+arrival_post_read_samples=0
+udp_shared_port=not_requested
+udp_receive_buffer_requested_bytes=not_applicable
+udp_receive_buffer_granted_bytes=not_applicable
+udp_kernel_drops=not_applicable
+serial_stall_episodes=not_applicable
+
+
+
+failures:
+    runtime::pipeline::tests::comparison_pipeline::x04_incomplete_evidence_survives_into_the_exported_summary
+
+test result: FAILED. 772 passed; 1 failed; 2 ignored; 0 measured; 0 filtered out; finished in 21.60s
+
+error: test failed, to rerun pass `-p listener --lib`
+     Running tests\semantic_codex.rs (<repo>/target\debug\deps\semantic_codex-ed94abc99c4a4907.exe)
+
+running 20 tests
+test a01_open_pending_overflow_keeps_the_accepted_prefix ... ok
+test a03_first_open_outage_is_one_episode_and_keeps_first_semantics ... ok
+test a05_retry_then_terminal_refusal_ends_the_episode ... ok
+test a06_a07_overflow_close_failure_widens_to_older_unconfirmed_bytes ... ok
+test a08_a10_candidate_and_tail_split_only_after_confirmation ... ok
+test a09_candidate_failure_merges_tail_and_cleanup_does_not_confirm ... ok
+test a10_candidate_flush_precedes_the_second_payload_and_marks_once ... ok
+test a11_rotation_finalization_confirms_the_candidate ... ok
+test a12_stop_finalization_settles_the_candidate_success_or_uncertainty ... ok
+test a13_confirmation_of_old_backlog_cannot_close_a_later_gap ... ok
+test a14_a15_partial_payload_and_index_failure_are_whole_item_uncertainty ... ok
+test a16_marker_failure_never_attempts_the_payload ... ok
+test a18_stop_during_flush_or_overflow_close_settles_that_effect ... FAILED
+test a18_stop_waiting_or_opening_never_starts_an_extra_recovery_attempt ... ok
+test a19_rotation_open_failure_during_stop_discards_the_unattempted_tail ... ok
+test a25_recovery_never_reopens_an_older_rotation_period ... FAILED
+test a26_failed_confirmations_keep_one_episode_and_do_not_reset_backoff ... ok
+test a04_first_retry_prepares_a_real_destination_without_a_marker ... ok
+test a28_episode_count_survives_lost_gap_notices ... ok
+test a28_notice_overflow_keeps_authoritative_counts_and_a_permanent_latch ... ok
+
+failures:
+
+---- a18_stop_during_flush_or_overflow_close_settles_that_effect stdout ----
+
+thread 'a18_stop_during_flush_or_overflow_close_settles_that_effect' (30876) panicked at listener\tests\semantic_codex.rs:733:13:
+assertion `left == right` failed
+  left: true
+ right: false
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- a25_recovery_never_reopens_an_older_rotation_period stdout ----
+
+thread 'a25_recovery_never_reopens_an_older_rotation_period' (33076) panicked at listener\tests\semantic_codex.rs:644:5:
+assertion `left == right` failed
+  left: Some("2026-12-01_10")
+ right: Some("2026-12-01_20")
+
+
+failures:
+    a18_stop_during_flush_or_overflow_close_settles_that_effect
+    a25_recovery_never_reopens_an_older_rotation_period
+
+test result: FAILED. 18 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+error: test failed, to rerun pass `-p listener --test semantic_codex`
+     Running tests\semantic_parallel.rs (<repo>/target\debug\deps\semantic_parallel-fccdb3b826070f9c.exe)
+
+running 49 tests
+test a02_an_overflow_just_after_the_first_open ... ok
+test a01_offers_fill_the_budget_while_the_first_open_is_pending ... ok
+test a02_an_overflow_while_the_first_open_is_pending ... ok
+test a03_a_first_open_failing_for_two_minutes_is_one_gap ... ok
+test a04_a_first_open_that_works_late_is_still_a_first_open ... ok
+test a05_a_first_open_refused_after_retrying_ends_its_gap ... ok
+test a06_an_older_failure_moves_an_overflow_gap_back ... ok
+test a07_a_failed_close_after_an_overflow_is_reported_once ... ok
+test a08_an_overflow_before_the_candidate_is_written_is_a_later_gap ... ok
+test a09_a_failed_candidate_confirmation_merges_the_overflow ... ok
+test a09_a_failed_candidate_write_merges_the_overflow ... ok
+test a10_the_candidate_is_confirmed_before_the_next_write ... ok
+test a11_a_period_close_confirms_the_candidate ... ok
+test a11_a_size_cap_close_confirms_the_candidate ... ok
+test a12_a_stop_confirms_the_candidate_when_its_finalize_succeeds ... ok
+test a12_a_stop_whose_finalize_fails_leaves_the_gap_open ... ok
+test a13_a_flush_while_draining_an_overflow_closes_no_gap ... ok
+test a14_a_write_that_kept_a_prefix_leaves_its_item_uncertain ... ok
+test a15_a_raw_write_whose_index_failed_leaves_its_item_uncertain ... ok
+test a16_a_failed_gap_line_discards_the_candidate ... ok
+test a18_a_stop_while_a_recovery_open_fails ... ok
+test a18_a_stop_while_a_recovery_open_succeeds ... ok
+test a18_a_stop_while_an_overflow_drains ... ok
+test a17_a_backlog_spanning_several_flushes_still_flushes ... ok
+test a18_a_stop_while_closing_at_the_size_cap ... ok
+test a18_a_stop_while_recovery_waits ... ok
+test a18_a_stop_while_the_first_open_is_pending ... ok
+test a18_a_stop_while_the_first_open_waits_to_retry ... ok
+test a18_a_stop_while_writing ... ok
+test a19_a_write_failing_during_a_stop_fails_the_stop ... ok
+test a19_an_open_failing_during_a_stop_fails_the_stop ... ok
+test a24_a_budget_filled_exactly_admits_every_item ... ok
+test a24_an_item_larger_than_the_budget_is_omitted ... ok
+test a24_an_item_larger_than_the_size_cap_is_written_whole ... ok
+test a25_a_clock_stepped_back_does_not_rotate_backward ... ok
+test a24_empty_items_are_bounded_by_their_overhead ... ok
+test a25_a_loss_begins_at_the_earliest_offset_whatever_the_clock ... ok
+test a26_reopening_without_confirming_is_one_gap ... ok
+test a25_time_alone_opens_no_file ... ok
+test a28_missed_reports_are_counted_and_delivered ... ok
+test a29_a_gap_that_lost_nothing_has_no_start_and_no_line ... ok
+test a29_a_refused_first_open_with_nothing_offered_reports_only_that ... ok
+test a27_three_separate_gaps_make_the_recording_unstable ... ok
+test x01_raw_capacity_is_charged_not_only_payload_length ... FAILED
+test x02_empty_recovery_item_does_not_confirm_continuity ... FAILED
+test x03_failed_write_closes_admission_before_cleanup_returns ... FAILED
+test x05_account_exhaustion_is_represented_or_explicitly_terminal ... FAILED
+test y01_same_128_generated_traces_match_the_settled_item_oracle ... ok
+test the_recovery_flush_is_one_per_recovery_and_none_when_healthy ... ok
+
+failures:
+
+---- x01_raw_capacity_is_charged_not_only_payload_length stdout ----
+
+thread 'x01_raw_capacity_is_charged_not_only_payload_length' (31908) panicked at listener\tests\semantic_parallel.rs:2164:5:
+assertion `left == right` failed: retained 4096-byte allocation cannot fit a 128-byte budget
+  left: 0
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- x02_empty_recovery_item_does_not_confirm_continuity stdout ----
+
+thread 'x02_empty_recovery_item_does_not_confirm_continuity' (22008) panicked at listener\tests\semantic_parallel.rs:2183:5:
+zero payload cannot be the first recovered byte
+
+---- x03_failed_write_closes_admission_before_cleanup_returns stdout ----
+
+thread 'x03_failed_write_closes_admission_before_cleanup_returns' (34796) panicked at listener\tests\semantic_parallel.rs:2249:5:
+assertion `left == right` failed: failed attempt is uncertain even if cleanup hangs
+  left: 0
+ right: 10
+
+---- x05_account_exhaustion_is_represented_or_explicitly_terminal stdout ----
+
+thread 'x05_account_exhaustion_is_represented_or_explicitly_terminal' (15504) panicked at listener\tests\semantic_parallel.rs:2233:5:
+counter exhaustion must not silently erase an offer while remaining live: ByteAccounts { offered: 18446744073709551487, queued: 0, in_flight: 0, buffered: 0, confirmed: 0, discarded: 18446744073709551487, uncertain: 0 }
+
+
+failures:
+    x01_raw_capacity_is_charged_not_only_payload_length
+    x02_empty_recovery_item_does_not_confirm_continuity
+    x03_failed_write_closes_admission_before_cleanup_returns
+    x05_account_exhaustion_is_represented_or_explicitly_terminal
+
+test result: FAILED. 45 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.73s
+
+error: test failed, to rerun pass `-p listener --test semantic_parallel`
+     Running unittests src\lib.rs (<repo>/target\debug\deps\wiredata_soak-ca2a3106b39e6c72.exe)
+
+running 10 tests
+test tests::a_hole_inside_a_file_fails_even_with_gaps_logged ... ok
+test tests::a_record_from_another_stream_is_found ... ok
+test tests::a_record_reads_back_and_damage_is_caught ... ok
+test tests::a_run_whose_gap_record_is_incomplete_does_not_pass ... ok
+test tests::a_torn_end_is_damage ... ok
+test tests::a_jump_between_files_passes_only_where_a_gap_was_logged ... ok
+test tests::duplicates_and_reordering_are_found ... ok
+test tests::nothing_recorded_fails ... ok
+test tests::a_whole_run_across_rotations_passes ... ok
+test tests::the_ends_of_the_run_are_checked_against_what_was_sent ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\comparison_evidence.rs (<repo>/target\debug\deps\comparison_evidence-c0c46061ecd49e56.exe)
+
+running 1 test
+test summary_only_incomplete_evidence_cannot_certify_a_run ... FAILED
+
+failures:
+
+---- summary_only_incomplete_evidence_cannot_certify_a_run stdout ----
+
+thread 'summary_only_incomplete_evidence_cannot_certify_a_run' (2716) panicked at wiredata-soak\tests\comparison_evidence.rs:8:5:
+surviving data is valid, but the summary explicitly says continuity evidence is incomplete
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    summary_only_incomplete_evidence_cannot_certify_a_run
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p wiredata-soak --test comparison_evidence`
+error: 4 targets failed:
+    `-p listener --lib`
+    `-p listener --test semantic_codex`
+    `-p listener --test semantic_parallel`
+    `-p wiredata-soak --test comparison_evidence`

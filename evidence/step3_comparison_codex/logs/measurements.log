@@ -1,0 +1,18 @@
+candidate=a
+healthy: seconds=0.046263 offered_MiB_s=1383.38 written_MiB_s=1383.38 attempts=8192 flushes=1 segments=1 episodes=Some(0) peak_retained_items=528384 writer_buffer=262144 confirmed=67108864 uncertain=0 discarded=0
+recovery: seconds=0.205087 offered_MiB_s=312.06 written_MiB_s=310.84 attempts=8192 flushes=64 segments=33 episodes=Some(32) peak_retained_items=528384 writer_buffer=262144 confirmed=253952 uncertain=66854912 discarded=0
+candidate=b
+healthy: seconds=0.053041 offered_MiB_s=1206.62 written_MiB_s=1206.62 attempts=8192 flushes=1 segments=1 episodes=None peak_retained_items=528384 writer_buffer=262144 confirmed=67108864 uncertain=0 discarded=0
+recovery: seconds=0.258681 offered_MiB_s=247.41 written_MiB_s=246.44 attempts=8192 flushes=64 segments=33 episodes=None peak_retained_items=528384 writer_buffer=262144 confirmed=253952 uncertain=66854912 discarded=0
+candidate=b
+healthy: seconds=0.079711 offered_MiB_s=802.90 written_MiB_s=802.90 attempts=8192 flushes=1 segments=1 episodes=None peak_retained_items=528384 writer_buffer=262144 confirmed=67108864 uncertain=0 discarded=0
+recovery: seconds=0.430379 offered_MiB_s=148.71 written_MiB_s=148.13 attempts=8192 flushes=64 segments=33 episodes=None peak_retained_items=528384 writer_buffer=262144 confirmed=253952 uncertain=66854912 discarded=0
+candidate=a
+healthy: seconds=0.078414 offered_MiB_s=816.18 written_MiB_s=816.18 attempts=8192 flushes=1 segments=1 episodes=Some(0) peak_retained_items=528384 writer_buffer=262144 confirmed=67108864 uncertain=0 discarded=0
+recovery: seconds=0.299192 offered_MiB_s=213.91 written_MiB_s=213.07 attempts=8192 flushes=64 segments=33 episodes=Some(32) peak_retained_items=528384 writer_buffer=262144 confirmed=253952 uncertain=66854912 discarded=0
+candidate=a
+healthy: seconds=0.070543 offered_MiB_s=907.24 written_MiB_s=907.24 attempts=8192 flushes=1 segments=1 episodes=Some(0) peak_retained_items=528384 writer_buffer=262144 confirmed=67108864 uncertain=0 discarded=0
+recovery: seconds=0.330261 offered_MiB_s=193.79 written_MiB_s=193.03 attempts=8192 flushes=64 segments=33 episodes=Some(32) peak_retained_items=528384 writer_buffer=262144 confirmed=253952 uncertain=66854912 discarded=0
+candidate=b
+healthy: seconds=0.055121 offered_MiB_s=1161.08 written_MiB_s=1161.08 attempts=8192 flushes=1 segments=1 episodes=None peak_retained_items=528384 writer_buffer=262144 confirmed=67108864 uncertain=0 discarded=0
+recovery: seconds=0.286804 offered_MiB_s=223.15 written_MiB_s=222.28 attempts=8192 flushes=64 segments=33 episodes=None peak_retained_items=528384 writer_buffer=262144 confirmed=253952 uncertain=66854912 discarded=0

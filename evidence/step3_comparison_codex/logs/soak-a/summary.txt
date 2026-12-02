@@ -1,0 +1,10 @@
+soak run: 4 channels x 1000/s for 60 s, recording Both, to <repo>\target\step3-comparison-codex-20261201\soak-a-final\rec
+listener exit code: 0
+files: 8, 47.8 MiB
+
+PASS  listener exit code 0
+PASS  complete recording continuity evidence
+PASS  peak private memory 6.9 MiB within 800 MiB
+PASS  largest file 8700660 bytes within the 2 GiB cap
+PASS  every sequence number recorded (soak-verify)
+PASS  a non-empty .disp file for each of 4 Display Channels

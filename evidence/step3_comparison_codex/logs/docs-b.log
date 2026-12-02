@@ -1,0 +1,14 @@
+   Compiling wiredata-log v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-log)
+   Compiling wiredata-ui v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-ui)
+   Compiling wiredata-stop v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-stop)
+   Compiling wiredata-timing v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-timing)
+   Compiling talker v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\talker)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 37s
+     Running tests\docs.rs (<repo>/target\debug\deps\docs-6e4fb48b8b08539c.exe)
+
+running 2 tests
+test the_allowlist_holds_only_names_the_source_really_dropped ... ok
+test documents_do_not_cite_identifiers_the_source_has_dropped ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.45s
+

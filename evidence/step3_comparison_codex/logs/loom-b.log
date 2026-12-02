@@ -1,0 +1,18 @@
+   Compiling talker v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\talker)
+   Compiling wiredata-log v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-log)
+   Compiling nmea0183 v0.1.0 (<repo>\target\worktrees\step3-audit-20261201-b\nmea0183)
+   Compiling wiredata-stop v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-stop)
+   Compiling listener v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\listener)
+   Compiling wiredata-ui v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-ui)
+   Compiling wiredata-timing v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-timing)
+   Compiling wiredata-telemetry v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-telemetry)
+   Compiling wiredata-cli v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-cli)
+    Finished `release` profile [optimized] target(s) in 8m 44s
+     Running unittests src\lib.rs (<repo>/target/loom\release\deps\listener-93c066075c5383d1.exe)
+
+running 2 tests
+test record::controller::loom_gate::an_overflow_and_the_first_open_commit_in_either_order ... ok
+test record::controller::loom_gate::a_stop_racing_offers_and_writes_settles_every_byte ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 775 filtered out; finished in 22.22s
+

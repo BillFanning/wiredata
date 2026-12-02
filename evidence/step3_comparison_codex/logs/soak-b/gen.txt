@@ -1,0 +1,5 @@
+# soak-gen manifest: stream, port, first and last sent
+stream 0 port 29490 first 0 last 59999
+stream 1 port 29491 first 0 last 59999
+stream 2 port 29492 first 0 last 59999
+stream 3 port 29493 first 0 last 59999

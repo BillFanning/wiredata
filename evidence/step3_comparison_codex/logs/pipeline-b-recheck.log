@@ -1,0 +1,84 @@
+   Compiling listener v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\listener)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 23s
+     Running unittests src\lib.rs (<repo>/target\debug\deps\listener-354fa6bd2f7ed161.exe)
+
+running 9 tests
+test runtime::pipeline::tests::comparison_pipeline::a22_a23_automatic_missing_destination_is_suppressed_until_stop_or_user_retry ... ok
+test runtime::pipeline::tests::comparison_pipeline::a20_a_stop_that_times_out_is_not_reported_clean ... ok
+test runtime::pipeline::tests::comparison_pipeline::a22_a_display_begin_rule_reports_a_missing_destination_once ... ok
+test runtime::pipeline::tests::comparison_pipeline::a22_an_idle_begin_rule_reports_a_missing_destination_once ... ok
+test runtime::pipeline::tests::comparison_pipeline::a30_new_report_details_reach_the_real_event_log_once ... ok
+
+thread 'runtime::pipeline::tests::comparison_pipeline::x04_incomplete_evidence_survives_into_the_exported_summary' (1828) panicked at listener\src\runtime\comparison_pipeline.rs:361:5:
+lost evidence must survive without relying on the event log: wiredata_listener_run_summary=1
+app_version=0.2.0
+build_profile=debug
+platform=windows/x86_64
+channel_id=48a91a79-d006-43c7-b20f-a06313e022a0
+channel_label="comparison"
+transport=udp
+run_id=1
+started_utc=2026-12-02T04:08:53.180Z
+finished_utc=2026-12-02T04:08:53.180Z
+elapsed_us=0
+end_reason=stop_requested
+final_snapshot_complete=true
+finalization_complete=true
+received_bytes=0
+received_chunks=0
+chunk_size_samples=0
+chunk_size_mean_bytes=none
+chunk_size_p99_upper_bytes=none
+chunk_size_max_bytes=none
+inter_read_gap_samples=0
+inter_read_gap_mean_us=none
+inter_read_gap_p99_upper_us=none
+inter_read_gap_max_us=none
+match_boundary_saves=0
+match_limit_hits=0
+diagnostic_events=0
+diagnostic_warnings=0
+diagnostic_errors=1
+ingest_handoff_samples=0
+ingest_handoff_mean_us=none
+ingest_handoff_p99_upper_us=none
+ingest_handoff_max_us=none
+recent_ingest_handoff_samples=0
+recent_ingest_handoff_mean_us=none
+recent_ingest_handoff_p99_upper_us=none
+recent_ingest_handoff_max_us=none
+ingest_processing_samples=0
+ingest_processing_mean_us=none
+ingest_processing_p99_upper_us=none
+ingest_processing_max_us=none
+recent_ingest_processing_samples=0
+recent_ingest_processing_mean_us=none
+recent_ingest_processing_p99_upper_us=none
+recent_ingest_processing_max_us=none
+ingest_queue_peak=0
+ingest_queue_capacity=256
+raw_recording_queue_bytes_peak=none
+raw_recording_queue_bytes_capacity=none
+arrival_timestamp_status=post_read
+arrival_kernel_samples=0
+arrival_post_read_samples=0
+udp_shared_port=not_requested
+udp_receive_buffer_requested_bytes=not_applicable
+udp_receive_buffer_granted_bytes=not_applicable
+udp_kernel_drops=not_applicable
+serial_stall_episodes=not_applicable
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test runtime::pipeline::tests::comparison_pipeline::x04_incomplete_evidence_survives_into_the_exported_summary ... FAILED
+test runtime::pipeline::tests::comparison_pipeline::a21_a_late_stop_of_the_previous_recording_does_not_fault_the_new_one ... ok
+test runtime::pipeline::tests::comparison_pipeline::a22_file_refusal_suppresses_raw_and_display_byte_and_idle_begins ... ok
+test runtime::pipeline::tests::comparison_pipeline::a22_a_begin_rule_does_not_retry_a_refused_raw_recording ... ok
+
+failures:
+
+failures:
+    runtime::pipeline::tests::comparison_pipeline::x04_incomplete_evidence_survives_into_the_exported_summary
+
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 769 filtered out; finished in 0.44s
+
+error: test failed, to rerun pass `-p listener --lib`

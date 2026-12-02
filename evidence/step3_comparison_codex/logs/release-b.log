@@ -1,0 +1,10 @@
+   Compiling wiredata-log v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-log)
+   Compiling nmea0183 v0.1.0 (<repo>\target\worktrees\step3-audit-20261201-b\nmea0183)
+   Compiling wiredata-stop v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-stop)
+   Compiling listener v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\listener)
+   Compiling wiredata-ui v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-ui)
+   Compiling wiredata-timing v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-timing)
+   Compiling wiredata-telemetry v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-telemetry)
+   Compiling wiredata-cli v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-cli)
+   Compiling talker v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\talker)
+    Finished `release` profile [optimized] target(s) in 6m 41s

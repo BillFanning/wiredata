@@ -1,0 +1,11 @@
+    Checking listener v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\listener)
+    Checking wiredata-soak v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-soak)
+    Checking talker v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\talker)
+    Checking nmea0183 v0.1.0 (<repo>\target\worktrees\step3-audit-20261201-b\nmea0183)
+    Checking wiredata-log v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-log)
+    Checking wiredata-stop v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-stop)
+    Checking wiredata-ui v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-ui)
+    Checking wiredata-timing v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-timing)
+    Checking wiredata-cli v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-cli)
+    Checking wiredata-telemetry v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-b\wiredata-telemetry)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 01s

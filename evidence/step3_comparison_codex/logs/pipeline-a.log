@@ -1,0 +1,17 @@
+   Compiling listener v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-a\listener)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 11s
+     Running unittests src\lib.rs (<repo>/target/worktrees/step3-codex/target\debug\deps\listener-354fa6bd2f7ed161.exe)
+
+running 9 tests
+test runtime::pipeline::tests::comparison_pipeline::a20_a_stop_that_times_out_is_not_reported_clean ... ok
+test runtime::pipeline::tests::comparison_pipeline::a21_a_late_stop_of_the_previous_recording_does_not_fault_the_new_one ... ok
+test runtime::pipeline::tests::comparison_pipeline::a22_a23_automatic_missing_destination_is_suppressed_until_stop_or_user_retry ... ok
+test runtime::pipeline::tests::comparison_pipeline::a22_a_begin_rule_does_not_retry_a_refused_raw_recording ... ok
+test runtime::pipeline::tests::comparison_pipeline::a22_a_display_begin_rule_reports_a_missing_destination_once ... ok
+test runtime::pipeline::tests::comparison_pipeline::a22_an_idle_begin_rule_reports_a_missing_destination_once ... ok
+test runtime::pipeline::tests::comparison_pipeline::a22_file_refusal_suppresses_raw_and_display_byte_and_idle_begins ... ok
+test runtime::pipeline::tests::comparison_pipeline::a30_new_report_details_reach_the_real_event_log_once ... ok
+test runtime::pipeline::tests::comparison_pipeline::x04_incomplete_evidence_survives_into_the_exported_summary ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 737 filtered out; finished in 0.80s
+

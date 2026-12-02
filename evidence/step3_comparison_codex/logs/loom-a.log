@@ -1,0 +1,12 @@
+    Blocking waiting for file lock on build directory
+   Compiling listener v0.2.0 (<repo>\target\worktrees\step3-audit-20261201-a\listener)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 46s
+     Running unittests src\lib.rs (<repo>/target/worktrees/step3-codex/target\debug\deps\listener-cf6aa76c98a33ddb.exe)
+
+running 3 tests
+test record::controller::loom_tests::loom_offer_against_failed_write_settles_every_reservation ... ok
+test record::controller::loom_tests::loom_recovery_candidate_is_fenced_from_later_overflow ... ok
+test record::controller::loom_tests::loom_open_overflow_and_stop_share_one_cutoff ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 743 filtered out; finished in 7.17s
+

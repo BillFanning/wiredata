@@ -1,0 +1,21 @@
+event log: <home>\AppData\Local\listener\logs
+started "step3auditfinalA00"
+started "step3auditfinalA01"
+started "step3auditfinalA02"
+started "step3auditfinalA03"
+listening on 4 of 4 channel(s) — press Ctrl-C to stop
+[step3auditfinalA03] Raw recording started
+[step3auditfinalA00] Raw recording started
+[step3auditfinalA01] Raw recording started
+[step3auditfinalA03] Display recording started
+[step3auditfinalA01] Display recording started
+[step3auditfinalA00] Display recording started
+[step3auditfinalA02] Raw recording started
+[step3auditfinalA02] Display recording started
+stopping (Ctrl-C)…
+stopped
+summary:
+  [step3auditfinalA00] ran throughout
+  [step3auditfinalA01] ran throughout
+  [step3auditfinalA02] ran throughout
+  [step3auditfinalA03] ran throughout
