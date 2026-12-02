@@ -1,21 +1,25 @@
-# Listener Specification v2.6.20
+# Listener Specification v2.6.21
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-11-30) — the core redesign's listener steps:
+Revision note (2026-12-02) — the recorder decides in one place (core
+redesign step 3, ADR-093):
 
-- **§6 (ADR-089).** A running Channel keeps the name it started under for its
-  recordings and log lines until it stops, so a rename to that name is refused.
-- **§50.2 (ADR-089).** Reads cut off at the match firing limit are counted as
-  `match_limit_hits` in the stats, the snapshot and the run summary.
-- **§78 (ADR-090).** The view decodes with the profile's encoding, as the
-  Display recording does, and the colour scheme's key is `color_scheme`;
-  `foreground_color` still reads. `wrapping` and `background_color` are gone:
-  they had no effect, and a profile that has them is refused until it is saved
-  again.
+- **§56.1.** One gate commits admission, byte accounts, gap episodes and the
+  outcome of each file operation. Every offered byte has one fate: queued, in
+  flight, written but unconfirmed, confirmed, discarded or uncertain. A gap is
+  one episode until recovery is confirmed by a flush or finalize of the first
+  nonempty item after a reopen; further failures add detail, never a second
+  gap, a retried open adds none, and instability counts episodes. A first open stays a first
+  open until one succeeds. A stop is clean only if nothing failed after it
+  began. Lost recorder notices are counted and mark the recording's evidence
+  incomplete in snapshots, the run summary and the soak verifier.
+- **§50.2.** A rule's, Idle's or start-up Begin does not retry a Faulted
+  recording; the user's Record does, and a Record Stop rearms it.
+- **§55.** A Begin that cannot start leaves the recording Faulted, not Disabled.
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -1271,9 +1275,10 @@ only offers items through a bounded, non-blocking handoff.
   write followed by an index failure makes the attempted item uncertain. A
   failed annotation before payload dispatch leaves that payload discarded.
 - **A gap is an episode of unresolved continuity.** Overflow, write/open failure,
-  missing destination or low disk space starts one episode. Repeated failures
-  add detail and can move its start to an earlier stream offset; they keep its
-  original reason and do not count as new episodes. The arrival time associated
+  missing destination or low disk space starts one episode. Further failures
+  add detail with their own cause and can move its start to an earlier stream
+  offset; they keep its original reason and do not count as new episodes. An
+  open that fails again while its gap is open is a retry and adds no detail. The arrival time associated
   with the earliest affected offset stays with that offset, even if wall time
   moves backward. A fault before any bytes arrive has no invented byte position.
 - **Recovery needs confirmation.** A successful reopen allows new admission

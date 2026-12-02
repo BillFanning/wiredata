@@ -12,6 +12,18 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-11-30) — the core redesign's listener steps:
+
+- **§6 (ADR-089).** A running Channel keeps the name it started under for its
+  recordings and log lines until it stops, so a rename to that name is refused.
+- **§50.2 (ADR-089).** Reads cut off at the match firing limit are counted as
+  `match_limit_hits` in the stats, the snapshot and the run summary.
+- **§78 (ADR-090).** The view decodes with the profile's encoding, as the
+  Display recording does, and the colour scheme's key is `color_scheme`;
+  `foreground_color` still reads. `wrapping` and `background_color` are gone:
+  they had no effect, and a profile that has them is refused until it is saved
+  again.
+
 Revision note (2026-11-30) — one check for every channel:
 
 - **§71 (ADR-088).** Every way a Channel's configuration enters the runtime goes
