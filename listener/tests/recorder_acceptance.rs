@@ -1056,6 +1056,7 @@ async fn a07_a_failed_close_after_an_overflow_is_reported_once() {
         "{details:?}"
     );
     assert_eq!(finalized.accounts, settled(50, 10, 10, 30));
+    assert_eq!(finalized.fault, None);
 }
 
 // ---- A08–A13: recovery is confirmed, not assumed ----
@@ -1538,6 +1539,7 @@ async fn a18_a_stop_while_the_first_open_waits_to_retry() {
         ]
     );
     assert_eq!(finalized.accounts, settled(10, 0, 10, 0));
+    assert_eq!(finalized.fault, None);
 }
 
 /// A18: a stop while the first open is pending writes what was accepted.
@@ -1571,9 +1573,11 @@ async fn a18_a_stop_while_recovery_waits() {
         rig.gaps().contains(&Opened(WriteFailed))
     })
     .await;
-    rig.stop().await;
+    let finalized = rig.stop().await;
     sleep(Duration::from_secs(10)).await;
 
+    assert!(finalized.fault.is_some());
+    assert_eq!(finalized.accounts, settled(10, 0, 0, 10));
     assert_eq!(io.count(Kind::Open), 1);
     assert_eq!(
         rig.gaps_without_detail(),
@@ -1706,6 +1710,106 @@ async fn a18_a_stop_while_an_overflow_drains() {
         ]
     );
     assert_eq!(finalized.accounts, settled(40, 30, 10, 0));
+}
+
+/// A18: a stop while waiting to reopen after an overflow whose close failed
+/// fails the stop. The gap is still open and lost accepted bytes: the close
+/// left them uncertain.
+#[tokio::test(start_paused = true)]
+async fn a18_a_stop_after_a_failed_overflow_close_fails_the_stop() {
+    let io = Io::new();
+    io.on(Kind::Write, 1, Plan::hold());
+    io.on(Kind::Finalize, 1, Plan::fail());
+    let mut rig = Rig::start(&io, room_for(3, 10));
+    rig.offer(0, 10);
+    rig.held(Kind::Write).await;
+    rig.offer(10, 10);
+    rig.offer(20, 10);
+    rig.offer(30, 10); // over budget
+    io.release();
+    rig.until("the close fails", |rig| !rig.details().is_empty())
+        .await;
+    let finalized = rig.stop().await;
+    sleep(Duration::from_secs(10)).await;
+
+    assert!(finalized.fault.is_some());
+    assert_eq!(io.count(Kind::Open), 1);
+    assert_eq!(
+        rig.gaps_without_detail(),
+        [
+            Opened(QueueOverflow),
+            EndedByStop {
+                reason: QueueOverflow,
+                start: Some(0)
+            }
+        ]
+    );
+    assert_eq!(finalized.accounts, settled(40, 0, 10, 30));
+}
+
+/// A18: a stop while waiting to reopen after an overflow whose close worked
+/// is clean. The gap is still open, but it only omitted bytes at admission;
+/// its line records them.
+#[tokio::test(start_paused = true)]
+async fn a18_a_stop_after_an_overflow_close_is_clean() {
+    let io = Io::new();
+    io.on(Kind::Write, 1, Plan::hold());
+    let mut rig = Rig::start(&io, room_for(3, 10));
+    rig.offer(0, 10);
+    rig.held(Kind::Write).await;
+    rig.offer(10, 10);
+    rig.offer(20, 10);
+    rig.offer(30, 10); // over budget
+    io.release();
+    rig.until("the segment closes", |rig| {
+        rig.io.count(Kind::Finalize) == 1
+    })
+    .await;
+    let finalized = rig.stop().await;
+    sleep(Duration::from_secs(10)).await;
+
+    assert_eq!(finalized.fault, None);
+    assert_eq!(io.count(Kind::Open), 1);
+    assert_eq!(
+        rig.gaps(),
+        [
+            Opened(QueueOverflow),
+            EndedByStop {
+                reason: QueueOverflow,
+                start: Some(30)
+            }
+        ]
+    );
+    assert_eq!(finalized.accounts, settled(40, 30, 10, 0));
+}
+
+/// A18: a stop while waiting to reopen after a size-cap open failed fails
+/// the stop. The failed open discarded the accepted backlog.
+#[tokio::test(start_paused = true)]
+async fn a18_a_stop_after_a_failed_open_discarded_the_backlog_fails_the_stop() {
+    let io = Io::new();
+    io.on(
+        Kind::Open,
+        2,
+        Plan::ends(Outcome::Retry(GapReason::OpenFailed)),
+    );
+    let mut rig = Rig::with(
+        Source::new(&io).capped(15),
+        DEFAULT_QUEUE_BUDGET,
+        Timings::default(),
+    );
+    rig.offer(0, 10);
+    rig.offer(10, 10);
+    rig.until("the gap opens", |rig| {
+        rig.gaps().contains(&Opened(GapReason::OpenFailed))
+    })
+    .await;
+    let finalized = rig.stop().await;
+    sleep(Duration::from_secs(10)).await;
+
+    assert!(finalized.fault.is_some());
+    assert_eq!(io.count(Kind::Open), 2);
+    assert_eq!(finalized.accounts, settled(20, 10, 10, 0));
 }
 
 /// A19: a write that fails while a stop drains the backlog makes the stop

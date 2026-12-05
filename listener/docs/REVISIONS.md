@@ -12,6 +12,22 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-02) — the recorder decides in one place (core
+redesign step 3, ADR-093):
+
+- **§56.1.** One gate commits admission, byte accounts, gap episodes and the
+  outcome of each file operation. Every offered byte has one fate: queued, in
+  flight, written but unconfirmed, confirmed, discarded or uncertain. A gap is
+  one episode until recovery is confirmed by a flush or finalize of the first
+  nonempty item after a reopen; further failures add detail, never a second
+  gap, a retried open adds none, and instability counts episodes. A first open stays a first
+  open until one succeeds. A stop is clean only if nothing failed after it
+  began. Lost recorder notices are counted and mark the recording's evidence
+  incomplete in snapshots, the run summary and the soak verifier.
+- **§50.2.** A rule's, Idle's or start-up Begin does not retry a Faulted
+  recording; the user's Record does, and a Record Stop rearms it.
+- **§55.** A Begin that cannot start leaves the recording Faulted, not Disabled.
+
 Revision note (2026-11-30) — the core redesign's listener steps:
 
 - **§6 (ADR-089).** A running Channel keeps the name it started under for its

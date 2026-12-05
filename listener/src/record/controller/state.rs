@@ -70,6 +70,9 @@ enum Effect {
 struct Gap {
     reason: GapReason,
     start: Option<StreamPos>,
+    /// Accepted bytes were lost in this gap: left uncertain, or discarded
+    /// from the queue. A Stop that ends the gap while this holds fails.
+    lost: bool,
 }
 
 #[derive(Debug)]
@@ -178,8 +181,16 @@ impl State {
     pub fn unstable(&self) -> bool {
         self.unstable
     }
+    /// Whether the Stop settles as failed: accepted work went wrong while
+    /// stopping, or the Stop ends a gap that lost accepted bytes. A gap that
+    /// only omitted bytes at admission does not fail it, and neither does
+    /// one that recovered before the end.
     pub fn stop_failed(&self) -> bool {
         self.stop_failed
+            || match &self.continuity {
+                Continuity::Healthy => false,
+                Continuity::Missing(gap) | Continuity::Recovering { gap, .. } => gap.lost,
+            }
     }
     pub fn accounts(&self) -> Accounts {
         self.accounts
@@ -277,7 +288,11 @@ impl State {
         if self.unstable {
             self.faults.clear();
         }
-        Gap { reason, start }
+        Gap {
+            reason,
+            start,
+            lost: false,
+        }
     }
 
     fn loss(&mut self, pos: StreamPos, now: Instant) {
@@ -410,7 +425,17 @@ impl State {
         self.accounts.queued -= ticket.len;
         self.accounts.discarded += ticket.len;
         self.widen(ticket.pos);
+        if ticket.len > 0 {
+            self.lose_accepted();
+        }
         self.accounts.check();
+    }
+
+    fn lose_accepted(&mut self) {
+        if let Continuity::Missing(gap) | Continuity::Recovering { gap, .. } = &mut self.continuity
+        {
+            gap.lost = true;
+        }
     }
 
     fn widen(&mut self, pos: StreamPos) {
@@ -578,6 +603,7 @@ impl State {
         if self.stopping() {
             self.stop_failed = true;
         }
+        let uncertain = self.accounts.uncertain;
         if let Effect::Writing(ticket) = self.effect {
             self.accounts.in_flight -= ticket.len;
             self.accounts.uncertain += ticket.len;
@@ -624,6 +650,9 @@ impl State {
                 gap
             }
         });
+        if self.accounts.uncertain > uncertain {
+            self.lose_accepted();
+        }
         self.admission = if self.stopping() {
             Admission::Stopped { drain: false }
         } else {
@@ -891,6 +920,50 @@ mod tests {
         assert_eq!(state.accounts().discarded, 1);
         assert!(state.stop_failed());
         state.finish();
+    }
+
+    #[test]
+    fn a_stop_fails_only_in_a_gap_that_lost_accepted_bytes() {
+        let now = Instant::now();
+        // Omitted at admission only: the open gap does not fail the stop.
+        let mut state = State::new(Timings::default());
+        opened(&mut state);
+        assert!(state.offer(10, 10, pos(0), 1, now).is_none());
+        state.request_stop();
+        assert!(!state.stop_failed());
+
+        // A failed write left its bytes uncertain.
+        let mut state = State::new(Timings::default());
+        opened(&mut state);
+        let ticket = state.offer(10, 10, pos(0), 1024, now).unwrap();
+        state.dispatch(ticket);
+        state.fail(GapReason::WriteFailed, "failure", None, now);
+        state.release(ticket);
+        assert!(state.stop_failed());
+
+        // A failed open discarded the accepted backlog.
+        let mut state = State::new(Timings::default());
+        opened(&mut state);
+        let ticket = state.offer(10, 10, pos(0), 1024, now).unwrap();
+        state.open_failed(GapReason::OpenFailed, "failure", now);
+        state.discard(ticket);
+        state.release(ticket);
+        assert!(state.stop_failed());
+
+        // The same loss, recovered before the stop, is history.
+        let mut state = State::new(Timings::default());
+        opened(&mut state);
+        let ticket = state.offer(10, 10, pos(0), 1024, now).unwrap();
+        state.dispatch(ticket);
+        state.fail(GapReason::WriteFailed, "failure", None, now);
+        state.release(ticket);
+        opened(&mut state);
+        let candidate = state.offer(10, 10, pos(10), 1024, now).unwrap();
+        state.dispatch(candidate);
+        state.written();
+        state.release(candidate);
+        confirm(&mut state);
+        assert!(!state.stop_failed());
     }
 
     #[test]

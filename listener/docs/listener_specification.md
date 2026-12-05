@@ -1,25 +1,18 @@
-# Listener Specification v2.6.21
+# Listener Specification v2.6.22
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-12-02) — the recorder decides in one place (core
-redesign step 3, ADR-093):
+Revision note (2026-12-05) — a Stop that ends a gap which lost accepted
+bytes fails:
 
-- **§56.1.** One gate commits admission, byte accounts, gap episodes and the
-  outcome of each file operation. Every offered byte has one fate: queued, in
-  flight, written but unconfirmed, confirmed, discarded or uncertain. A gap is
-  one episode until recovery is confirmed by a flush or finalize of the first
-  nonempty item after a reopen; further failures add detail, never a second
-  gap, a retried open adds none, and instability counts episodes. A first open stays a first
-  open until one succeeds. A stop is clean only if nothing failed after it
-  began. Lost recorder notices are counted and mark the recording's evidence
-  incomplete in snapshots, the run summary and the soak verifier.
-- **§50.2.** A rule's, Idle's or start-up Begin does not retry a Faulted
-  recording; the user's Record does, and a Record Stop rearms it.
-- **§55.** A Begin that cannot start leaves the recording Faulted, not Disabled.
+- **§56.1.** A Stop also fails when it ends a gap that is still open and lost
+  accepted bytes, leaving them uncertain or discarding them from the queue. A
+  gap that only omitted bytes at admission, a failed close before the Stop that
+  left nothing unconfirmed, or a gap that recovered before the Stop ended still
+  lets it finish clean.
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -1307,10 +1300,13 @@ only offers items through a bounded, non-blocking handoff.
 - **Stop.** The gate closes once, then the worker settles the outstanding effect
   and drains accepted backlog using normal rotation rules. It may complete an
   already dispatched open, or make one First attempt if accepted backlog needs
-  it. It never starts another recovery retry after failure. Accepted backlog
-  discarded during Stop, uncertainty incurred during Stop or a failed finalize
-  makes the Stop fail. Previously settled historical gaps alone do not. An outer
-  shutdown timeout is never a clean finalize (§113).
+  it. It never starts another recovery retry after failure. The Stop fails if
+  it discards accepted backlog, incurs uncertainty or its own finalize fails, or
+  if it ends a gap that is still open and lost accepted bytes, leaving them
+  uncertain or discarding them from the queue. A gap that only omitted bytes at
+  admission, a pre-Stop failed close that left nothing unconfirmed, or a gap that
+  recovered before the Stop ended does not make it fail. An outer shutdown
+  timeout is never a clean finalize (§113).
 - **Begin origin.** User Begin can retry Faulted using current settings. Byte
   rules, Idle and startup use automatic Begin: while Faulted they remain counted
   as firings but neither retry nor repeat the refusal diagnostic. Missing

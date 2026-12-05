@@ -627,7 +627,10 @@ async fn a25_recovery_never_reopens_an_older_rotation_period() {
     reply.send(Ok(())).unwrap();
     let ending = tokio::spawn(recording.finalize());
     close(&mut rx, true).await;
-    assert!(ending.await.unwrap().fault.is_none());
+    // The partial write left a byte uncertain and no candidate was confirmed,
+    // so the Stop ends that gap and fails (§56.1). The period assertions above
+    // are what this case is about.
+    assert!(ending.await.unwrap().fault.is_some());
 }
 
 #[tokio::test(start_paused = true)]
