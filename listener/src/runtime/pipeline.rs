@@ -5998,7 +5998,7 @@ mod tests {
             text.lines()
                 .filter(|line| line.contains("comparison")
                     && line.contains("incomplete")
-                    && line.contains('3'))
+                    && line.contains("3 notices lost"))
                 .count(),
             1,
             "{text}"
