@@ -12,6 +12,15 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-05) — a Stop that ends a gap which lost accepted
+bytes fails:
+
+- **§56.1.** A Stop also fails when it ends a gap that is still open and lost
+  accepted bytes, leaving them uncertain or discarding them from the queue. A
+  gap that only omitted bytes at admission, a failed close before the Stop that
+  left nothing unconfirmed, or a gap that recovered before the Stop ended still
+  lets it finish clean.
+
 Revision note (2026-12-02) — the recorder decides in one place (core
 redesign step 3, ADR-093):
 

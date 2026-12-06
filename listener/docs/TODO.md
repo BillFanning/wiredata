@@ -45,24 +45,14 @@ again. Remove an item when it is done: the commit says what changed.
 The retry questions shared with talker are in
 [`talker/docs/TODO.md`](../../talker/docs/TODO.md), under Retry and backoff.
 
-## Recorder lifecycle
-
-- [ ] **Step 4: abandoned worker ownership (ADR-093).** Retain resource ownership
-  and any global capacity permit until a timed-out worker actually exits. Freeze
-  the abandoned public outcome; late completion must not revise it. Step 3
-  preserves the existing timeout-as-incomplete integration.
-- [ ] **Approve the specification header bump for Step 3.** Its recorder
-  amendment is prepared; move the previous revision note to REVISIONS.md and
-  install the new dated note only with the approved bump.
-
 ## Soak
 
 - [ ] **Soak runs 1 and 2 (ADR-051).** The procedure and pass criteria are in
   [the soak runbook](../../wiredata-soak/README.md). The Linux runner has not
   been run yet.
 - [ ] **High-rate recording, if run 2 needs it.** `RawFileRecorder` and
-  `DisplayFileRecorder` write through a Tokio `BufWriter`. Each write that reaches
-  the file goes through Tokio's blocking pool. If run 2 shows recording gaps or
+  `DisplayFileRecorder` gather writes in an 8 KiB buffer. Each write that
+  reaches the file goes through Tokio's blocking pool. If run 2 shows recording gaps or
   recorder-queue drops at 16 × 1,000/s, there are two candidates: batching
   writes, or giving each recording its own writer thread. A faster matcher is a
   separate question, settled by ADR-053 and its threshold.

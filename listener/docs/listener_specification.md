@@ -1,18 +1,36 @@
-# Listener Specification v2.6.22
+# Listener Specification v2.7.0
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-12-05) — a Stop that ends a gap which lost accepted
-bytes fails:
+Revision note (2026-12-06) — a Stop takes effect at once, and blocked work is
+bounded:
 
-- **§56.1.** A Stop also fails when it ends a gap that is still open and lost
-  accepted bytes, leaving them uncertain or discarding them from the queue. A
-  gap that only omitted bytes at admission, a failed close before the Stop that
-  left nothing unconfirmed, or a gap that recovered before the Stop ended still
-  lets it finish clean.
+- **§8.2, §9.** A Stop during Starting withdraws the open: it may no longer
+  reach Running, and whatever it opens is closed. `Starting → Stopping` is a
+  permitted transition.
+- **§9.1.** A reconnect attempt reopens straight from Faulted, with no Stopped
+  between. A Stop, or turning reconnect off, withdraws an attempt for good.
+- **§99.** Stop, Stop all and Shutdown are never refused, however busy the
+  window's command queue is, and they cancel the Starts sent before them.
+- **§99.** Start all reports one result, in input order, with each Channel
+  started, failed or cancelled.
+- **§110.** A Stop has one deadline, which every wait inside it shares. The
+  runtime owns its outcome, so a caller that stops waiting loses nothing.
+- **§110.1 (new).** Work that may block is a fixed total, reserved when a
+  Channel starts: 256 units in all, 4 for a serial Channel and 3 for a UDP
+  Channel. A start that would not fit is refused, with the reason. The units,
+  and the Channel's hold on its port or address, return only when the last of
+  the run's work has ended, so a running Channel's port is refused to another
+  Channel.
+- **§110.1.** A file or port is always closed as part of its Channel's work,
+  never where it happens to be let go, and a recording reports finished only
+  once its files are closed.
+- **§113.** Shutdown also stops Channels still Starting and waits for Stops
+  already under way, within one deadline. An incomplete Stop earlier in the
+  session still makes the exit incomplete.
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -358,6 +376,10 @@ Examples:
 - Opening serial port
 - Binding UDP socket
 
+A Stop while Starting withdraws the open (§9). An open cannot be cancelled
+once the OS call has begun, so the call runs on until it returns; what it
+opened is then closed rather than run.
+
 ### 8.3 Running
 
 The Channel is operational.
@@ -388,11 +410,22 @@ Permitted transitions:
 
 ```text
 Stopped → Starting → Running
+Starting → Stopping → Stopped
 Running → Stopping → Stopped
 Starting → Faulted
 Running → Faulted
-Faulted → Stopped
+Faulted → Stopping → Stopped
 ```
+
+A Channel's state is decided in one place, and every readout derives from it.
+A Running Channel whose transport faults reads Faulted. A Channel being
+stopped reads Stopping until the Stop lands, even if it had faulted, and a
+second Stop meanwhile is refused.
+
+Each start and stop has an operation identity that is never reused. A result
+that belongs to an operation the Channel is no longer in — an open a Stop
+withdrew, or one from before the Channel was removed and added again — changes
+nothing, apart from closing what it opened.
 
 Forbidden direct transitions:
 
@@ -418,6 +451,22 @@ is **on by default** (ADR-081), so a long unattended log outlives an unplug.
 Linemon does not reconnect: pressing Start is how it is used. Auto-reconnect
 applies to Serial (covering USB hot-plug, §14.4) and UDP Channels. Each attempt
 emits a reconnect event (§137).
+
+An attempt reopens straight from Faulted (`Faulted → Starting`), with no
+Stopped between and no `ChannelStopped` event. It first finishes closing the
+faulted run, so a serial port is free before the reopen, and that run is
+settled — its summary, and whether its recordings finished closing — before
+the new run can reach Running. A closing that does not finish in time counts
+for the exit as an incomplete Stop does (§113).
+
+The attempt takes over the faulted run's hold on its port or address
+(§110.1): it is not refused by the run it replaces. A user's Start after a
+Stop is, until that run's work has ended.
+
+A Stop during an attempt withdraws it, and the Channel ends Stopped with no
+retry pending. Turning reconnect off withdraws an attempt already under way
+for good: turning it back on later cannot let that attempt land. It never
+affects a Start the user asked for.
 
 **The retry pace** is 1 s, doubling to 30 s: each failed attempt doubles the
 wait up to the longest, and attempts go on at the longest until the Channel
@@ -2286,7 +2335,50 @@ asked for, and Shutdown does not wait for one. A round of status requests ends
 after 600 ms, and the next round starts with the Channels the last did not
 reach.
 
-The driver sends the GUI two kinds of update (ADR-066). Periodic ones (snapshots, statistics, stream deltas, control lines, and every runtime event) go through a bounded queue, in the order they happened, and are dropped when it is full, since the next poll repeats the state they carry. Results of user actions and profile loads (a Channel added, removed, renamed or reconfigured; profile results; errors) go through an unbounded lane and are never dropped. The GUI applies every waiting result before any periodic update.
+The window sends commands on two lanes. Stop, Stop all and Shutdown are never
+refused: asking again replaces the earlier request, and the driver serves it
+before any other command. The driver keeps a Stop only for a Channel it has
+registered, and forgets it when the Channel is removed. The lane itself is
+emptied each time the driver takes it, so it holds the ids the window sent
+since the last take; the window sends only the ids of its own Channels.
+Every other command waits in a bounded queue; a full queue refuses it, and
+nothing about it happens.
+
+Every command is numbered when it is sent. A Stop cancels the Starts sent
+before it — queued, opening, or still in the queue — and only those: a Start
+sent after it is admitted as usual, and can still be refused or fail. Each
+cancelled Start is reported once as cancelled. A Start that also applies
+settings still applies them. A reconnect attempt, which nobody asked for, is
+dropped without a report.
+
+Repeated Stops for one Channel are merged before the driver sees them, so the
+window's asking again is never an error. This is apart from the runtime's
+own rule (§9) that a second Stop of a Channel already Stopping is refused:
+the driver never sends one.
+
+Every ordinary command takes a result slot when it is sent, from a fixed
+number shared by the window's commands (64, the size of the ordinary queue);
+with none free it is refused as a full queue refuses it. A Stop, Stop all or
+Shutdown takes none. Everything the command sets going — its steps, its
+opens and drains, its profile file work and workspace changes — holds the
+slot until all of it has ended, and, if the command reported anything, until
+the window has read its last report. So the reports the window has not read
+come from at most that many commands, and each command reports a bounded
+amount: one or two for most, a few per Channel for a profile load. A failure
+of work no command owns, such as a Stop's, is kept only as the newest for
+its Channel.
+
+Start all is one command with one slot, however many Channels it names. Each
+Channel it names ends exactly one way — started, failed (its settings were
+refused, could not be applied, or its start was refused or failed), or
+cancelled by a Stop — and the window gets one report for the whole command,
+in the order the Channels were named, a Channel named twice reported twice.
+A cancelled member is not also reported as a cancelled Start. The window
+shows a failed member's reason on its Channel, as for a single Start. Slots
+bound commands, not the size of one: a Start all naming more Channels makes
+a longer report.
+
+The driver sends the GUI two kinds of update (ADR-066). Periodic ones (snapshots, statistics, stream deltas, control lines, and every runtime event) go through a bounded queue, in the order they happened, and are dropped when it is full, since the next poll repeats the state they carry. Results of user actions and profile loads (a Channel added, removed, renamed or reconfigured; profile results; errors) go through a reliable lane and are never dropped; the result slots above bound it. The GUI applies every waiting result before any periodic update.
 
 The runtime records exact observed high-water marks for the Transport→Pipeline and
 Raw-recorder queues, including capacity (§91.2). Reading these scalar counters does
@@ -2471,6 +2563,68 @@ Terminate channel tasks
 Enter Stopped state
 ```
 
+A Stop is admitted at once. Its drain starts then, and the runtime keeps its
+outcome, so a caller that stops waiting, or drops what it waited with, loses
+nothing: the Stop lands at the runtime's next call.
+
+Every wait inside one Stop shares one deadline, 3 s from admission; a nested
+wait never starts a fresh grace. At the deadline the Stop lands Stopped as
+incomplete (§113) if anything it waited for is still running.
+
+A Stop during Starting withdraws the open. If the open returns and what it
+opened is closed before the deadline, the Stop is complete; otherwise it is
+incomplete.
+
+### 110.1 Blocked Work
+
+A blocked OS call cannot be cancelled. A Stop can end the *wait* at its
+deadline, but the call goes on until it returns, and whatever it holds stays
+held. So what bounds that work follows the work, not the caller that asked
+for it.
+
+**A reservation per run.** Starting a Channel reserves, all at once, a fixed
+number of units from one process-wide total of 256: 4 for a serial Channel
+(its open and then its receive thread, its Raw recording, its Display
+recording, and its destination checks) and 3 for a UDP Channel, whose
+receive is not blocking. A start that would not fit is refused before
+anything is opened, with the reason. Nothing waits for units, and nothing
+else takes them: a Stop takes none, so it is never refused. 256 units allow
+64 serial or 85 UDP Channels at once.
+
+Each of those parts runs one blocking call at a time, so a run's blocking
+work never exceeds its units. Every call, thread and close holds the run, and
+its units return only when the last of them has ended: a Stop that gave up
+at its deadline, removing the Channel, or adding it again returns nothing
+early. Work stuck on a device or drive that stopped answering keeps its
+units taken, and further starts are refused once the total is reached, not
+piled up as threads.
+
+**A claim.** A run holds its Channel and its physical resource — the serial
+port, or the UDP address and port unless both binds share it (§75) — for as
+long as its work lasts: from the open, through running, until its last call
+has ended. A second Channel asking for the same port or address while it is
+held is refused as still held, by Listener rather than by the operating
+system. An automatic reconnect takes over the claim of the run it replaces
+(§9.1).
+
+**Closing.** Closing a file, the recording's lock file or a serial port can
+block too, so it is part of the run's work: it happens on the part of the
+run the handle belongs to, after the call in progress there, or on a thread
+of its own that holds that part, never on whatever thread let the handle
+go. It needs no running task, so a handle let go during shutdown is still
+closed this way.
+
+**The recording's lock.** A recorder file call holds its recording's
+destination lock until it returns, so a new recording cannot take the lock
+while a write started for an earlier one is still running. A recording
+reports that it has finished only once its files, its lock file included,
+are closed, so a recording begun next on the same destination can take the
+lock.
+
+**Destination checks (§56.2).** One check runs at a time per Channel, for
+both recordings. A check due while another is still running is skipped,
+not queued; the next one tries again.
+
 ## 111. Cancellation
 
 Cancellation shall be cooperative.
@@ -2489,7 +2643,8 @@ _There are no Messages, so nothing is "partial." At shutdown, in-flight stream b
 
 ## 113. Application Exit
 
-Application exit shall perform Stop on all Running Channels.
+Application exit shall perform Stop on all Starting, Running and Faulted
+Channels, and wait for Stops already under way. All of it shares one deadline.
 
 Each Channel shall shut down independently.
 
@@ -2498,6 +2653,10 @@ cancelled, so a finalization that has not finished when the grace expires is
 abandoned: it is logged as "finalization incomplete" (§118), the CLI exits with
 code 4 (§3.1), and the runtime shuts down within a time limit so a stuck thread
 cannot keep the process alive (ADR-043).
+
+A Stop earlier in the session that was incomplete still counts at exit, even
+though its Channel stopped long before: the end of those recordings may be
+missing.
 
 A Channel that faults finalizes its recordings under the same grace period, from
 the moment of the fault, and logs "finalization incomplete" the same way if it

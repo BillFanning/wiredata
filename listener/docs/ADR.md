@@ -3389,6 +3389,228 @@ cannot erase it, and persistent outages retain one episode. Recovery can require
 an extra flush; the fixed file-I/O measurement separates healthy and repeated
 recovery workloads and reports retained item memory.
 
+## ADR-094 — One observation lease for an aggregate command
+
+**Status:** Implementation decision for approved Step 4, 2026-12-05; aggregate
+result mechanism and driver integration implemented in candidate C.
+
+**Context:** Start all is one admitted command, while its channel operations can
+finish out of order or be cancelled independently. Per-channel result leases
+would make the batch require capacity proportional to its size. Releasing a
+lease as soon as results are produced would leave unread results unbounded.
+
+**Decision:** Reserve one result lease from the normal admission pool before
+creating member obligations. The bridge reuses its admitted command ownership;
+it does not acquire a second result lease.
+Each input gets one non-cloneable settlement right, identified by input position
+rather than channel id. Completing consumes the right; dropping it reports
+cancellation. The last settlement publishes one ordered aggregate. Empty batches
+publish an empty aggregate through the same observation interface.
+
+The bridge retains command ownership through aggregate publication and releases
+its lease only after the window consumes the terminal marker. The standalone
+collector receiver instead transfers its lease to the returned aggregate. Member obligations
+own no worker permits, and dropping an observer does not cancel physical work.
+Deliver results and destroy their payloads outside the collection lock.
+
+**Boundary:** This mechanism does not admit or order channel operations, assign
+command sequence numbers, implement the reserved Stop lane, or bound physical
+workers. The driver must supply the shared result pool and member limit, attach
+members to admitted operations, and distinguish cancellation from failure. It
+must not treat completion of result bookkeeping as proof of worker exit. The
+bridge validates each configuration, preserves configuration updates when Stop
+cancels its start, and reports validation, commit and open failures in the
+aggregate. An active member is held alongside its awaited operation identity;
+late results of withdrawn opens cannot settle a newer member.
+
+Command slots bound outstanding commands, not payload bytes. The bridge currently
+has no profile/channel-count limit, so aggregate storage is proportional to the
+admitted input count. A fixed memory claim requires a separately approved input
+limit; the collector does not establish one.
+
+**Consequences:** Input order survives arbitrary completion order, including
+repeated channel ids. Queue removal can settle cancelled inputs by dropping their
+obligations. A cancelled member emits no separate cancellation update. The window
+projects failed members into its existing channel error presentation.
+
+## ADR-095 — One lifecycle authority per Channel, with work that outlives its waiter
+
+**Status:** Proposed 2026-12-05 (core redesign step 4, entry C, with ideas
+from entry A).
+
+**Context:** A Channel's lifecycle was spread over a stored state, a fault
+flag, the handle's presence and the driver's flags. A Stop during a slow open
+waited for the open (ADR-052). A dropped stop ticket stranded Stopping. A
+timed-out wait released nothing it was counting. Records LG-3, LL-1, LL-2,
+LL-6, LL-7, LR-8, SH-3, EH24, EH63, EH65 and LO13.
+
+**Decision:**
+
+- **One phase per Channel**, with what each stage owns: Stopped; Opening (its
+  operation, its withdrawal flag, a watch on its claim, whether a reconnect
+  began it); Running; Stopping (its operation, its outcome, its deadline);
+  Faulted (a withdrawn reconnect's claim, if still held). The public state is
+  derived from it and never stored apart from it. The fault flag overrides
+  Running only.
+- **Never-reused instance and operation ids.** A result lands only if both
+  match.
+- **The runtime owns the outcome of an admitted Stop.** The drain starts at
+  admission; the ticket and its result only observe it. Lazily, the
+  runtime's next call lands an open nobody waited for and a Stop whose
+  outcome is done or whose deadline has passed.
+- **A process-wide pool** of units and claims (ADR-098). A run's claim on
+  its Channel instance and resource lasts as long as any of its work does.
+- **Reconnect reopens from Faulted** without a hidden Stop; the faulted run is
+  drained inside the attempt and settled through an inbox before any open or
+  Stop lands. The attempt is admitted past the faulted run's claim, which it
+  is about to end; nothing else is.
+
+**Boundary:** No OS call is cancelled. The runtime lands left-behind work
+only when called; the GUI and CLI call it every tick.
+
+**Alternatives:** Separate fields per concern (entry A) — rejected for the
+cross-field invariants it needed. A permanent lockout after an incomplete
+finalization (entry A) — rejected: the recording lock and claims already keep
+a new run off held resources.
+
+**Consequences:** A Stop takes effect at once and is never lost. A device or
+drive that stops answering is visible as taken units and refused starts, not
+as a growing number of threads (ADR-098).
+
+**Correction to ADR-052:** its Boundary ("a Stop for a Channel mid-open waits
+for the open to land") and the 2026-11-20 addition ("the shutdown skips"
+a Starting Channel) no longer hold: a Stop withdraws the open, and shutdown
+includes Starting Channels.
+
+## ADR-096 — Stop has a lane of its own, and commands are ordered by when they were sent
+
+**Status:** Proposed 2026-12-05.
+
+**Context:** A full command queue could refuse a Stop, and a Stop waited
+behind Starts queued before it.
+
+**Decision:** Stop, Stop all and Shutdown go into a record that keeps the
+newest request per Channel and is served first; it never refuses. Every
+command gets a sequence number at send time; a Start is cancelled when a
+Stop for its Channel, or Stop all, has a higher number, and is reported
+cancelled once, to the command that asked for it. Order is by number, not
+arrival.
+
+Every ordinary command takes a result slot at send time, or is refused. The
+driver makes the slot the command's outcome, and each step, open, drain,
+profile turn or workspace change the command queues holds a share of it;
+the last share letting go is the command's terminal completion, whatever
+the result. Reports go out as they happen, so their order is unchanged; if
+there were any, the slot follows the last of them on the reliable lane and
+is free once the window reads past it, and otherwise it is free at once.
+Work no command owns reports only errors, kept as the newest per Channel
+and for Linemon, and pruned on removal. Any other report without a command
+is a driver defect: it is logged and dropped, never queued, and is not a
+command's outcome.
+
+**Boundary:** The Stop record is bounded by the Channels the window sends
+ids for, emptied on every take; the driver's per-Channel record is pruned
+on removal. The reliable lane is bounded by the slots times what one
+command can report, not by a capacity of its own. ADR-094 (Codex) adds one
+aggregate result for StartAll's members on top of these slots; it does not
+by itself bound other commands.
+
+**Alternatives:** For Stop, a reserved place in one bounded queue —
+rejected: repeated clicks can still fill it; and collapsing many Stops into
+Stop all — rejected: it stops Channels nobody asked to stop. For results,
+one envelope per command holding all its reports — rejected: a resume's
+Channels would not appear until its slowest open ended; and releasing the
+slot at the terminal completion — rejected: a window that stops reading
+would let results pile up without limit.
+
+## ADR-097 — A recorder file call holds its recording's lock until it returns
+
+**Status:** Proposed 2026-12-05; revised 2026-12-06 for run reservations.
+
+**Context:** Recordings held their destination lock as a plain `std::fs::File`
+beside a `tokio::fs` writer. A cancelled recorder task closed the lock at once
+while Tokio's hidden blocking write ran on, so a new recording could lock and
+write the same file. Nothing counted that write.
+
+**Decision:** Every recorder file call, opening the lock file included, runs
+on the blocking pool through one layer, as one call on its recording's lane
+of the run (ADR-098), and moves into the call a hold on the recording's lock.
+A file's writes run one at a time in the order asked: a write whose waiter
+was cancelled is settled before the next starts, so bytes cannot land out of
+order. A recording replaced within the run, at a re-arm or the next segment,
+takes the same lane, so its first call waits for the old one's last. The lock
+is released when the recorder, its planner and every call in flight have let
+go, and is closed on the lane like any file. A recording waits for its lane
+to come free before it reports its end, so nothing it opened is still open
+then. Writes gather in an 8 KiB buffer, as before.
+
+**Boundary:** A recorder task that is only awaiting, not inside a call, holds
+no lane: it is not blocked. Recordings built outside a Channel (tests,
+benchmarks) take a run from a small pool of their own; there is no recorder
+without a run.
+
+**Consequences:** A drive that stops answering cannot let two recordings
+write one file, and its stuck writes keep their run's units taken.
+
+## ADR-098 — Blocked work is a fixed total, reserved per run
+
+**Status:** Proposed 2026-12-06. Replaces the first design (a count of opens,
+drains and file calls against an admission limit), which Codex's review
+(2103Z, 2323Z) showed bounded only what was admitted, not what could be
+running.
+
+**Context:** The approved step 4 design promises a fixed total of blocked
+work. Counting work as it starts cannot keep that promise: file calls and
+Stop drains could not be refused, so they could pass the limit, and a
+receive thread and the destination check were counted by nothing.
+
+**Decision:**
+
+- **Reservation at admission.** An open reserves all of its run's units at
+  once (4 serial, 3 UDP, of 256), or is refused; it never waits, and nothing
+  else takes units, so nothing can hold some while waiting for more.
+- **Lanes.** The run has one lane per part that may block: thread (the
+  serial open, then the receive thread, with no gap between), raw, display
+  and check. Each admits one call at a time. Each call takes its lane before
+  it is spawned, and helpers inside a call never take one, so there is no
+  nested wait. The lanes belong to the run, not to a recorder, so every
+  recorder generation in the run shares them.
+- **The run is held by its work.** Every call, the receive thread and every
+  close holds the run; its units and claim return when the last lets go.
+- **Closes on the lane.** A dropped handle queues its close on its lane. The
+  lane's holder runs queued closes before letting go; a handle dropped while
+  the lane is free starts a plain thread that takes the lane and closes it.
+  A lane is never free while a close waits, so waiting for the lane is
+  waiting for every earlier close. No close needs an async runtime, so
+  runtime shutdown cannot lose one, and no close owns another close.
+- **Stop takes nothing.** A drain only waits; the run's own work holds the
+  units.
+
+**Boundary:** The guarantee covers Listener's device and recording blocking
+work: serial opens and receive threads, recorder file calls (lock, planner,
+repair, close) and destination checks. It does not cover the log files
+(`wiredata-log` has its own worker), the GUI's profile file work (one piece
+per driver, behind a result slot), or other threads in the process. Tokio's
+blocking-pool size is not part of the argument. If no thread can be started
+for a close, it runs on the caller and is logged: the one place a close can
+land outside its lane.
+
+**Alternatives:** Counting work as it starts (the first design) — rejected
+above. Reserving a recorder's unit only when it starts recording — rejected:
+recording could then be refused mid-run. One shared lane for both recordings
+and the check (2 units serial, 1 UDP) — not chosen: a stuck write would stall
+the run's other recording, though they usually share a drive. An async
+fallback that waits for the lane to close a dropped handle — rejected after
+Codex's review (0249Z): a runtime shutting down could cancel the wait and
+close the handle on the wrong thread.
+
+**Consequences:** Blocking threads never exceed the units reserved, which
+never exceed 256, however waits time out or Channels are removed and added
+again. A running Channel now holds its port or address by claim, so a second
+Channel asking for it is refused with Listener's own reason rather than the
+operating system's. 256 units is a capacity limit: 64 serial or 85 UDP
+Channels at once.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_
