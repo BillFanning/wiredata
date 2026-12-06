@@ -5,6 +5,7 @@ use listener::core::{GapReason, RecordingState};
 use listener::record::{
     start_recording, OpenError, OpenKind, RecorderReport, Recording, StreamPos, Timings,
 };
+use listener::runtime::lifecycle::WorkPool;
 use script::{fault, fixture, Item, Operation, WriteResult};
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -72,6 +73,9 @@ async fn a04_first_retry_prepares_a_real_destination_without_a_marker() {
                     size_cap: None,
                 },
                 true,
+                &WorkPool::with_limit(4)
+                    .admit_run(1, None, 4)
+                    .expect("a fresh pool has room"),
             ),
         };
         let mut recording = start_recording(

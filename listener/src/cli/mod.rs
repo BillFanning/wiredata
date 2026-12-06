@@ -546,8 +546,8 @@ impl Serving {
         loop {
             tokio::select! {
                 request = stop.next_stop() => {
-                    // Opens still in flight are dropped with `opening`; their
-                    // Channels are still Starting, which the shutdown skips.
+                    // Opens still in flight are dropped with `opening`, but
+                    // the runtime owns them: the shutdown withdraws them.
                     return request.unwrap_or_else(|| STOP_LISTENERS_ENDED.to_owned());
                 }
                 _ = reconnect.tick() => {
@@ -589,9 +589,9 @@ impl Serving {
         }
     }
 
-    /// Begin the reconnect attempts now due (§9.1): stop each Channel here,
-    /// then hand its open to `opening`. A Channel with an open in flight is not
-    /// due again until that open lands.
+    /// Begin the reconnect attempts now due (§9.1): each reopens straight
+    /// from Faulted, its open handed to `opening`. A Channel with an open in
+    /// flight is not due again until that open lands.
     async fn begin_reconnects(
         &mut self,
         opening: &mut JoinSet<Opening>,
@@ -602,8 +602,7 @@ impl Serving {
             .reconnects_due(Instant::now(), |id| opening_ids.contains(&id));
         for attempt in due {
             let id = attempt.id();
-            let _ = self.listener.stop(id).await;
-            match self.listener.begin_start(id) {
+            match self.listener.begin_reconnect(id) {
                 Ok(ticket) => {
                     opening_ids.insert(id);
                     opening.spawn(async move { (attempt, ticket.open().await) });
@@ -973,8 +972,11 @@ mod tests {
         assert_eq!(end, StartEnd::Stopped("the test's stop".to_owned()));
         assert_eq!(run.ids.len(), 1, "AIS was not reached");
         assert_eq!(listener.state(run.ids[0]), Some(ChannelState::Starting));
+        // The shutdown withdraws the open left behind. It is still out at the
+        // deadline, so the stop is reported incomplete, not skipped.
         let outcome = listener.shutdown().await;
-        assert!(outcome.is_complete(), "the open left behind is skipped");
+        assert_eq!(outcome.incomplete.len(), 1);
+        assert_eq!(listener.state(run.ids[0]), Some(ChannelState::Stopped));
     }
 
     #[tokio::test]
@@ -1029,14 +1031,17 @@ mod tests {
             Some(ChannelState::Starting),
             "GPS's open was still outstanding"
         );
+        // The shutdown withdraws GPS's open. Still out at the deadline, it is
+        // reported incomplete, and the shutdown waits no longer than that.
         let asked = Instant::now();
         let outcome = serving.listener.shutdown().await;
-        assert!(outcome.is_complete());
+        assert_eq!(outcome.incomplete.len(), 1);
         assert!(
-            asked.elapsed() < Listener::STOP_GRACE,
+            asked.elapsed() < Listener::STOP_GRACE + Duration::from_secs(1),
             "{:?}",
             asked.elapsed()
         );
+        assert_eq!(serving.listener.state(gps), Some(ChannelState::Stopped));
     }
 
     #[test]

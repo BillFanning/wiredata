@@ -532,6 +532,18 @@ impl AppState {
                     view.recording_fault = None;
                 }
             }
+            // The Channel's state is unchanged, and the next poll carries it.
+            UiUpdate::StartAllFinished(results) => {
+                for (id, result) in results {
+                    if let crate::runtime::batch::MemberOutcome::Completed(
+                        super::bridge::BatchStartResult::Failed(message),
+                    ) = result
+                    {
+                        self.apply(UiUpdate::ChannelError(id, message));
+                    }
+                }
+            }
+            UiUpdate::StartCancelled(..) => {}
             UiUpdate::Event(event) => self.apply_event(event),
             UiUpdate::Snapshot(id, snapshot) => {
                 if let Some(view) = self.views.get_mut(&id) {

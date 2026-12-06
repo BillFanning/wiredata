@@ -26,6 +26,13 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 /// A 64-byte NMEA-shaped line: the common serial read-chunk size (§147).
+/// A run from a pool of its own: a pipeline records on its run's lanes.
+fn run() -> listener::runtime::lifecycle::Run {
+    listener::runtime::lifecycle::WorkPool::with_limit(4)
+        .admit_run(1, None, 4)
+        .expect("a fresh pool has room")
+}
+
 fn payload_64b() -> Vec<u8> {
     let mut line = b"$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M".to_vec();
     line.extend_from_slice(b",*\r\n");
@@ -68,7 +75,7 @@ fn bench_ingest(c: &mut Criterion) {
     c.bench_function("ingest/64B/below-cap", |b| {
         b.iter_batched(
             || {
-                let mut p = ChannelPipeline::new(cid, PipelineCapacities::default());
+                let mut p = ChannelPipeline::new(cid, PipelineCapacities::default(), run());
                 for _ in 0..16 {
                     p.ingest(chunk(cid, &payload));
                 }
@@ -81,7 +88,7 @@ fn bench_ingest(c: &mut Criterion) {
 
     // Steady state at the byte cap: pre-fill past `stream_display` so every
     // chunk evicts its own length from the front.
-    let mut at_cap = ChannelPipeline::new(cid, PipelineCapacities::default());
+    let mut at_cap = ChannelPipeline::new(cid, PipelineCapacities::default(), run());
     let cap_bytes = PipelineCapacities::default().stream_display;
     for _ in 0..(cap_bytes / payload.len() + 16) {
         at_cap.ingest(chunk(cid, &payload));
@@ -99,7 +106,7 @@ fn bench_match_rule_scaling(c: &mut Criterion) {
     let payload = payload_64b();
     let cid = ChannelId::new();
     for n in [1usize, 8, 32] {
-        let mut pipeline = ChannelPipeline::new(cid, PipelineCapacities::default())
+        let mut pipeline = ChannelPipeline::new(cid, PipelineCapacities::default(), run())
             .with_match_rules(&no_match_rules(n));
         c.bench_function(&format!("ingest/64B/{n}-byte-pattern-rules"), |b| {
             b.iter_batched(
@@ -134,7 +141,7 @@ fn bench_dense_match_firing(c: &mut Criterion) {
 
     // Bare firings: rule bookkeeping only, no actions.
     for n in [1usize, 8] {
-        let mut pipeline = ChannelPipeline::new(cid, PipelineCapacities::default())
+        let mut pipeline = ChannelPipeline::new(cid, PipelineCapacities::default(), run())
             .with_match_rules(&firing_rules(n, Vec::new()));
         c.bench_function(&format!("ingest/64B/{n}-rules-firing-every-chunk"), |b| {
             b.iter_batched(
@@ -148,8 +155,8 @@ fn bench_dense_match_firing(c: &mut Criterion) {
     // The action path: one Notify per firing records a diagnostic each chunk
     // (the heaviest always-synchronous action — Record/Mark involve recorders
     // and view splices that need a fuller harness).
-    let mut pipeline =
-        ChannelPipeline::new(cid, PipelineCapacities::default()).with_match_rules(&firing_rules(
+    let mut pipeline = ChannelPipeline::new(cid, PipelineCapacities::default(), run())
+        .with_match_rules(&firing_rules(
             1,
             vec![MatchAction::Notify {
                 severity: DiagnosticSeverity::Event,
@@ -184,8 +191,8 @@ fn bench_snapshot_at_diagnostics_cap(c: &mut Criterion) {
             }
         })
         .collect();
-    let mut pipeline =
-        ChannelPipeline::new(cid, PipelineCapacities::default()).with_prior_diagnostics(seed);
+    let mut pipeline = ChannelPipeline::new(cid, PipelineCapacities::default(), run())
+        .with_prior_diagnostics(seed);
 
     // The steady state: the log is unchanged between polls, so the shared
     // snapshot is reused rather than rebuilt from every retained entry.

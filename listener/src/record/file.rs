@@ -1,48 +1,23 @@
 //! File-backed implementations of the two recorders (spec §53, §54, §55, §57).
 //!
-//! Both use async file I/O (`tokio::fs` + buffered `tokio::io`) so the recorder
-//! task never blocks a runtime worker (§142). [`open_recording_file`] enforces
-//! the [`OverwritePolicy`] atomically at enable time
+//! Their file calls run on the blocking pool through the recorder's physical
+//! I/O layer, so the recorder task never blocks a runtime worker (§142), and
+//! a call whose task was cancelled keeps the recording's lock and its work
+//! count until it returns. The [`OverwritePolicy`] is enforced atomically at enable time
 //! (§55, §121): `Refuse` uses `create_new`, so an existing file is never
 //! clobbered.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::fs::{File, OpenOptions};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter, SeekFrom};
-
 use crate::core::RecordError;
 use crate::display::RenderedOutput;
 use crate::transport::ReceivedData;
 
+use super::physical::{self, Keep, PhysicalFile};
 use super::{DisplayRecorder, GapMark, OverwritePolicy, RawRecorder};
 
-/// Open a recording destination, enforcing the overwrite policy (§55, §121).
-///
-/// `Refuse` opens with `create_new`, which fails atomically with
-/// `AlreadyExists` if the file is present — so enabling fails and no existing
-/// file is touched. `Overwrite` truncates; `AppendIfExists` appends.
-pub async fn open_recording_file(
-    path: &Path,
-    policy: OverwritePolicy,
-) -> Result<File, RecordError> {
-    let mut opts = OpenOptions::new();
-    opts.write(true);
-    match policy {
-        OverwritePolicy::Refuse => {
-            opts.create_new(true);
-        }
-        OverwritePolicy::Overwrite => {
-            opts.create(true).truncate(true);
-        }
-        OverwritePolicy::AppendIfExists => {
-            opts.create(true).append(true);
-        }
-    }
-    Ok(opts.open(path).await?)
-}
-
+#[cfg(test)]
 fn lock_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
@@ -59,16 +34,29 @@ fn lock_path(path: &Path) -> PathBuf {
 /// the lock handle), and it is taken *before* the data file is opened, so a lock
 /// conflict never touches the destination. The returned **synchronous**
 /// [`std::fs::File`] is the lock holder: a `std::fs::File` closes *deterministically*
-/// on drop, releasing the lock the instant a recorder is dropped (so a Stop→Start can
-/// immediately re-lock). A `tokio::fs::File` is unsuitable — it closes the OS handle
-/// asynchronously, so its lock would linger past drop. Returns
+/// on drop. The recorder hands it to a [`Keep`], so it is released once the recorder
+/// and every file call it started have let go (so a Stop→Start can re-lock as soon
+/// as nothing still writes). Returns
 /// [`RecordError::DestinationInUse`] if the destination is already locked.
+#[cfg(test)]
 fn lock_recording_destination(path: &Path) -> Result<std::fs::File, RecordError> {
     lock_file(&lock_path(path))
 }
 
+/// [`lock_recording_destination`] as a call on its lane: opening the lock
+/// file can block on a drive that stopped answering, though taking the lock
+/// does not.
+#[cfg(test)]
+async fn lock_destination(keep: &Keep, path: &Path) -> Result<Keep, RecordError> {
+    let path = path.to_path_buf();
+    physical::run(keep, move |keep| {
+        Ok(keep.locked(lock_recording_destination(&path)?))
+    })
+    .await
+}
+
 /// Take the advisory exclusive lock on `lock` itself (see
-/// [`lock_recording_destination`]). A recording made of segments holds one such
+/// `lock_recording_destination`). A recording made of segments holds one such
 /// lock for its whole life, so its numbered files are allocated under it (§59).
 ///
 /// The lock file is never deleted, so it stays beside the recording after
@@ -195,43 +183,36 @@ async fn repair_index(
     index: &Path,
     raw: &Path,
     window: u64,
+    keep: &Keep,
 ) -> Result<Option<String>, RecordError> {
-    let mut file = match OpenOptions::new().read(true).write(true).open(index).await {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let raw_len = match tokio::fs::metadata(raw).await {
-        Ok(meta) => meta.len(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(error) => return Err(error.into()),
-    };
-    let len = file.metadata().await?.len();
-    let mut window = window.max(1).min(len);
-    loop {
-        let start = len - window;
-        file.seek(SeekFrom::Start(start)).await?;
-        let mut tail = vec![0; window as usize];
-        file.read_exact(&mut tail).await?;
-        // A window that starts mid-file may start mid-line: begin after the
-        // first line break.
-        let skip = if start == 0 {
-            0
-        } else {
-            tail.iter()
-                .position(|&b| b == b'\n')
-                .map_or(tail.len(), |n| n + 1)
-        };
-        let repair = plan_index_repair(&tail[skip..], raw_len);
-        if repair.keep > 0 || start == 0 {
-            let keep = start + (skip + repair.keep) as u64;
-            if keep < len {
-                file.set_len(keep).await?;
+    let repaired = physical::repair(index, raw, keep, move |file, raw_len| {
+        let len = file.metadata()?.len();
+        let mut window = window.max(1).min(len);
+        loop {
+            let start = len - window;
+            let tail = physical::read_at(file, start, window as usize)?;
+            // A window that starts mid-file may start mid-line: begin after the
+            // first line break.
+            let skip = if start == 0 {
+                0
+            } else {
+                tail.iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(tail.len(), |n| n + 1)
+            };
+            let repair = plan_index_repair(&tail[skip..], raw_len);
+            if repair.keep > 0 || start == 0 {
+                let keep = start + (skip + repair.keep) as u64;
+                if keep < len {
+                    file.set_len(keep)?;
+                }
+                return Ok(repair.describe());
             }
-            return Ok(repair.describe());
+            window = window.saturating_mul(4).min(len);
         }
-        window = window.saturating_mul(4).min(len);
-    }
+    })
+    .await?;
+    Ok(repaired.flatten())
 }
 
 fn wall_clock_nanos(time: SystemTime) -> u128 {
@@ -244,9 +225,9 @@ fn wall_clock_nanos(time: SystemTime) -> u128 {
 /// sidecar keyed by byte offset (§53, §57). The byte stream contains received
 /// payload bytes only — timestamps never interleave it (§53).
 pub struct RawFileRecorder {
-    file: BufWriter<File>,
+    file: PhysicalFile,
     /// Timestamp index: one `offset,wall_clock_nanos` line per chunk (§57).
-    sidecar: Option<BufWriter<File>>,
+    sidecar: Option<PhysicalFile>,
     /// Absolute offset in the destination file where the next byte lands.
     ///
     /// Absolute, not "bytes this recorder wrote", because that is what the
@@ -255,10 +236,6 @@ pub struct RawFileRecorder {
     /// and they differ silently — the `.raw` stays perfectly correct while its
     /// index points into the wrong part of it.
     stream_offset: u64,
-    /// Advisory lock on the destination (§121, ADR-014); held for the recorder's
-    /// lifetime, released deterministically when this std handle drops. `None`
-    /// for a segment, whose recording holds one lock for all its files.
-    _lock: Option<std::fs::File>,
     path: PathBuf,
     /// What reopening the index repaired, until the controller reports it.
     open_note: Option<String>,
@@ -267,6 +244,7 @@ pub struct RawFileRecorder {
 impl RawFileRecorder {
     /// Create the recording (and, if `timestamps`, its sidecar), failing per the
     /// overwrite policy if the destination exists (§55).
+    #[cfg(test)]
     pub async fn create(
         path: &Path,
         policy: OverwritePolicy,
@@ -278,18 +256,17 @@ impl RawFileRecorder {
         // recordings collide on the main path (caught here) before their sidecars could.
         // The one uncovered edge — a user pointing one channel's *main* destination at
         // another's sidecar path — is left unguarded as vanishingly unlikely.
-        let lock = lock_recording_destination(path)?;
-        let mut recorder = Self::open(path, policy, timestamps).await?;
-        recorder._lock = Some(lock);
-        Ok(recorder)
+        let keep = lock_destination(&Keep::for_test(), path).await?;
+        Self::open(path, policy, timestamps, &keep).await
     }
 
-    /// Open one segment of a recording whose lock is held elsewhere (§59).
-    /// The overwrite policy applies as in [`create`](Self::create).
-    pub async fn open(
+    /// Open one segment of a recording whose lock `keep` holds (§59). The
+    /// overwrite policy applies as in `create`.
+    pub(crate) async fn open(
         path: &Path,
         policy: OverwritePolicy,
         timestamps: bool,
+        keep: &Keep,
     ) -> Result<Self, RecordError> {
         // Sidecar BEFORE the main destination: opening can create/truncate,
         // so the fallible pair must touch the derived artifact first — a
@@ -302,13 +279,13 @@ impl RawFileRecorder {
             // Appending continues an index an interrupted run may have left
             // damaged; repair it against the `.raw` first (§57).
             if policy == OverwritePolicy::AppendIfExists {
-                open_note = repair_index(&index, path, INDEX_REPAIR_WINDOW).await?;
+                open_note = repair_index(&index, path, INDEX_REPAIR_WINDOW, keep).await?;
             }
-            Some(BufWriter::new(open_recording_file(&index, policy).await?))
+            Some(physical::open(&index, policy, keep).await?)
         } else {
             None
         };
-        let file = open_recording_file(path, policy).await?;
+        let file = physical::open(path, policy, keep).await?;
         // Start counting from wherever this recording's first byte will land,
         // which under `AppendIfExists` (§55) is the end of what is already
         // there. Taken from the opened file rather than branched on the policy:
@@ -320,12 +297,11 @@ impl RawFileRecorder {
         // is also the default — so restarting a recording inside its current
         // period is the ordinary path, not a corner. Counting from zero there
         // left every new index entry pointing at bytes from the previous run.
-        let stream_offset = file.metadata().await?.len();
+        let stream_offset = file.opened_len();
         Ok(Self {
-            file: BufWriter::new(file),
+            file,
             sidecar,
             stream_offset,
-            _lock: None,
             path: path.to_path_buf(),
             open_note,
         })
@@ -396,11 +372,9 @@ impl RawRecorder for RawFileRecorder {
 /// timestamps are already spliced into `output.text`; `‹MARK …›` marker lines
 /// arrive pre-framed with their own newlines.
 pub struct DisplayFileRecorder {
-    file: BufWriter<File>,
+    file: PhysicalFile,
     /// Bytes in the file, for the size cap (§59).
     len: u64,
-    /// Advisory lock on the destination (§121, ADR-014); see `RawFileRecorder._lock`.
-    _lock: Option<std::fs::File>,
     path: PathBuf,
     /// Whether to write a `‹GAP …›` line where recording resumed after a gap
     /// that lost bytes (§56.1).
@@ -415,23 +389,25 @@ impl DisplayFileRecorder {
         self
     }
 
+    #[cfg(test)]
     pub async fn create(path: &Path, policy: OverwritePolicy) -> Result<Self, RecordError> {
         // Lock the destination first (§121, ADR-014) — same as Raw, so a `.disp` cannot
         // be shared by two recordings either.
-        let lock = lock_recording_destination(path)?;
-        let mut recorder = Self::open(path, policy).await?;
-        recorder._lock = Some(lock);
-        Ok(recorder)
+        let keep = lock_destination(&Keep::for_test(), path).await?;
+        Self::open(path, policy, &keep).await
     }
 
-    /// Open one segment of a recording whose lock is held elsewhere (§59).
-    pub async fn open(path: &Path, policy: OverwritePolicy) -> Result<Self, RecordError> {
-        let file = open_recording_file(path, policy).await?;
-        let len = file.metadata().await?.len();
+    /// Open one segment of a recording whose lock `keep` holds (§59).
+    pub(crate) async fn open(
+        path: &Path,
+        policy: OverwritePolicy,
+        keep: &Keep,
+    ) -> Result<Self, RecordError> {
+        let file = physical::open(path, policy, keep).await?;
+        let len = file.opened_len();
         Ok(Self {
-            file: BufWriter::new(file),
+            file,
             len,
-            _lock: None,
             path: path.to_path_buf(),
             mark_gaps: false,
         })
@@ -805,9 +781,14 @@ mod tests {
         tokio::fs::write(sidecar_path(&path), b"0,1\n3,2\n9,3\n12,4")
             .await
             .unwrap();
-        let mut recorder = RawFileRecorder::open(&path, OverwritePolicy::AppendIfExists, true)
-            .await
-            .unwrap();
+        let mut recorder = RawFileRecorder::open(
+            &path,
+            OverwritePolicy::AppendIfExists,
+            true,
+            &Keep::for_test(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             recorder.take_open_note().as_deref(),
             Some(
@@ -846,7 +827,9 @@ mod tests {
         damaged.push(b'1');
         tokio::fs::write(&index, &damaged).await.unwrap();
 
-        let note = repair_index(&index, &raw, 8).await.unwrap();
+        let note = repair_index(&index, &raw, 8, &Keep::for_test())
+            .await
+            .unwrap();
         assert_eq!(tokio::fs::read(&index).await.unwrap(), b"0,1\n");
         assert_eq!(
             note.as_deref(),

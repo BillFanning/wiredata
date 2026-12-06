@@ -21,9 +21,13 @@ pub enum ChannelState {
 impl ChannelState {
     /// Whether a direct transition `self -> next` is permitted by §9.
     ///
-    /// Permitted edges (§9):
+    /// Permitted edges (§9, §9.1):
     /// `Stopped → Starting → Running`, `Running → Stopping → Stopped`,
-    /// `Starting → Faulted`, `Running → Faulted`, `Faulted → Stopped`.
+    /// `Starting → Stopping` (a Stop withdraws an open),
+    /// `Starting → Faulted`, `Running → Faulted`, `Faulted → Stopping` (a
+    /// Faulted Channel is stopped like any other, then lands Stopped, §8.5),
+    /// and `Faulted → Starting`, which only an automatic reconnect takes: a
+    /// user's Start from Faulted goes through Stopped first.
     ///
     /// Everything else — including the explicitly forbidden
     /// `Stopped → Running`, `Running → Starting`, `Faulted → Running`, and any
@@ -36,9 +40,11 @@ impl ChannelState {
                 | (Starting, Running)
                 | (Running, Stopping)
                 | (Stopping, Stopped)
+                | (Starting, Stopping)
                 | (Starting, Faulted)
+                | (Faulted, Starting)
                 | (Running, Faulted)
-                | (Faulted, Stopped)
+                | (Faulted, Stopping)
         )
     }
 }
@@ -109,7 +115,9 @@ mod tests {
         assert!(Stopping.can_transition_to(Stopped));
         assert!(Starting.can_transition_to(Faulted));
         assert!(Running.can_transition_to(Faulted));
-        assert!(Faulted.can_transition_to(Stopped));
+        assert!(Faulted.can_transition_to(Stopping));
+        assert!(Starting.can_transition_to(Stopping));
+        assert!(Faulted.can_transition_to(Starting));
     }
 
     #[test]

@@ -55,6 +55,7 @@ use crate::transport::udp::SharedPortStatus;
 use crate::transport::{ReceivedData, SerialStallState, TransportNotice, STALL_WARNING};
 use wiredata_ui::format::{compact_duration, thousands};
 
+use super::lifecycle::{Lane, Run};
 use super::queue::DropOldestQueue;
 
 /// An inline Mark annotation produced by a firing this chunk (§50.2): the
@@ -294,6 +295,9 @@ enum BeginOrigin {
 /// [`ChannelPipeline::ingest`]; [`run_channel`] is the async loop around it.
 pub struct ChannelPipeline {
     channel_id: ChannelId,
+    /// What the Channel's open reserved: the recorders' file calls and the
+    /// destination checks run on its lanes, and hold it until they end.
+    run: Run,
     /// The Channel's name, as diagnostics and the event log state it (§118).
     channel_name: String,
     /// Opaque identity for this pipeline run. Stream offsets restart at zero for
@@ -534,9 +538,11 @@ const RECENT_MATCHES_CAP: usize = 256;
 static NEXT_STREAM_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 impl ChannelPipeline {
-    pub fn new(channel_id: ChannelId, caps: PipelineCapacities) -> Self {
+    /// The pipeline of the run `run` reserved.
+    pub fn new(channel_id: ChannelId, caps: PipelineCapacities, run: Run) -> Self {
         Self {
             channel_id,
+            run,
             // A Channel without a configured name is named
             // by its UUID; `with_channel_name` replaces it.
             channel_name: channel_id.to_string(),
@@ -1617,7 +1623,7 @@ impl ChannelPipeline {
         // "started" — or why it could not — arrives as a report once the first
         // file's open resolves (`note_recorder_report`).
         let recording = start_recording(
-            RawSegments::new(settings.plan(), settings.extra.timestamps),
+            RawSegments::new(settings.plan(), settings.extra.timestamps, &self.run),
             settings.queue_budget,
             Timings::default(),
         );
@@ -1817,7 +1823,8 @@ impl ChannelPipeline {
             return;
         };
         let recording = start_recording(
-            DisplaySegments::new(settings.plan()).with_gap_marks(settings.extra.mark_gaps),
+            DisplaySegments::new(settings.plan(), &self.run)
+                .with_gap_marks(settings.extra.mark_gaps),
             settings.queue_budget,
             Timings::default(),
         );
@@ -1988,7 +1995,7 @@ impl ChannelPipeline {
         {
             self.raw
                 .disk
-                .start_check(settings.plan(), recorder.current_file());
+                .start_check(&self.run, settings.plan(), recorder.current_file());
         }
         if let (Some(rec), Some(settings)) = (
             self.display_recorder.as_ref(),
@@ -1996,7 +2003,7 @@ impl ChannelPipeline {
         ) {
             self.display
                 .disk
-                .start_check(settings.plan(), rec.recording.current_file());
+                .start_check(&self.run, settings.plan(), rec.recording.current_file());
         }
     }
 
@@ -2484,44 +2491,41 @@ struct DiskWatch {
     /// The last scan of the other files, reused while the same segment is
     /// current. Dropped with the watch when the recording stops.
     others: Option<OtherFiles>,
+    /// Runs inside each check before it touches the disk (tests use it to
+    /// hold one).
+    #[cfg(test)]
+    before: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl DiskWatch {
-    /// Start a check of `plan`'s destination, unless one is still in flight.
+    /// Start a check of `plan`'s destination as a call on `run`'s check
+    /// lane, unless one is in flight here or any check of the run is still
+    /// inside, whatever watch started it: a check whose watch was dropped
+    /// with its recording still holds the lane until its OS calls return.
+    /// A skipped check is not queued; the next periodic one tries again.
     /// `current` is the segment being written: the folder is scanned when it
     /// changes (and at the first check), not on every check.
-    fn start_check(&mut self, plan: SegmentPlan, current: Option<PathBuf>) {
+    fn start_check(&mut self, run: &Run, plan: SegmentPlan, current: Option<PathBuf>) {
         if self.check.is_some() {
             return;
         }
+        let Some(lane) = run.try_lane(Lane::Check) else {
+            return;
+        };
         let known = self
             .others
             .clone()
             .filter(|others| Some(&others.current) == current.as_ref());
+        #[cfg(test)]
+        let before = self.before.clone();
         let handle = tokio::task::spawn_blocking(move || {
-            let folder = plan.folder();
-            let free = fs4::available_space(&folder)?;
-            let Some(current) = current else {
-                // No segment is open, so there is nothing to keep a scan for.
-                return Ok(DiskFound {
-                    free,
-                    files: plan.files_size()?,
-                    others: None,
-                });
-            };
-            let others = match known {
-                Some(known) => known,
-                None => OtherFiles {
-                    size: plan.files_size_except(&current)?,
-                    current,
-                },
-            };
-            let own = plan.segment_size(&others.current);
-            Ok(DiskFound {
-                free,
-                files: others.size.saturating_add(own),
-                others: Some(others),
-            })
+            #[cfg(test)]
+            if let Some(before) = before {
+                before();
+            }
+            let found = check_destination(&plan, current, known);
+            lane.finish();
+            found
         });
         self.check = Some(DiskCheck {
             started: Instant::now(),
@@ -2529,6 +2533,37 @@ impl DiskWatch {
             handle,
         });
     }
+}
+
+/// The blocking body of a destination check (§56.2).
+fn check_destination(
+    plan: &SegmentPlan,
+    current: Option<PathBuf>,
+    known: Option<OtherFiles>,
+) -> std::io::Result<DiskFound> {
+    let folder = plan.folder();
+    let free = fs4::available_space(&folder)?;
+    let Some(current) = current else {
+        // No segment is open, so there is nothing to keep a scan for.
+        return Ok(DiskFound {
+            free,
+            files: plan.files_size()?,
+            others: None,
+        });
+    };
+    let others = match known {
+        Some(known) => known,
+        None => OtherFiles {
+            size: plan.files_size_except(&current)?,
+            current,
+        },
+    };
+    let own = plan.segment_size(&others.current);
+    Ok(DiskFound {
+        free,
+        files: others.size.saturating_add(own),
+        others: Some(others),
+    })
 }
 
 /// The error logged when a Channel's stop did not finish within `grace`, so the
@@ -2733,6 +2768,88 @@ async fn wait_for_idle_deadline(deadline: Option<Instant>) {
             tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
         }
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+    use crate::record::{FileRotationPolicy, OverwritePolicy};
+    use crate::runtime::lifecycle::WorkPool;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+
+    /// Reservations, correction 1: a destination check keeps the run's check
+    /// lane until its closure returns. A recording stopped and begun again
+    /// gets a fresh watch, but its first check does not start while the old
+    /// one is still inside; it is skipped, and starts once the lane is free.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_check_starts_only_when_none_of_the_run_is_inside() {
+        let dir = std::env::temp_dir().join(format!("listener-check-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plan = SegmentPlan {
+            destination: dir.join("run.raw"),
+            channel: "GPS".to_owned(),
+            ext: ".raw".to_owned(),
+            rotation: FileRotationPolicy::None,
+            overwrite: OverwritePolicy::AppendIfExists,
+            size_cap: None,
+        };
+        let pool = WorkPool::with_limit(4);
+        let run = pool.admit_run(1, None, 4).unwrap();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (leave_tx, leave_rx) = std::sync::mpsc::channel::<()>();
+        let leave_rx = Arc::new(Mutex::new(leave_rx));
+        let hook: Arc<dyn Fn() + Send + Sync> = {
+            let entered = Arc::clone(&entered);
+            Arc::new(move || {
+                if entered.fetch_add(1, Ordering::AcqRel) == 0 {
+                    let _ = leave_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(30));
+                }
+            })
+        };
+        let mut old = DiskWatch {
+            before: Some(Arc::clone(&hook)),
+            ..DiskWatch::default()
+        };
+        old.start_check(&run, plan.clone(), None);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while entered.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // The recording stops: its watch, and the check's handle, are dropped.
+        drop(old);
+
+        let mut new = DiskWatch {
+            before: Some(hook),
+            ..DiskWatch::default()
+        };
+        new.start_check(&run, plan.clone(), None);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            entered.load(Ordering::Acquire),
+            1,
+            "a second check entered while the first was inside"
+        );
+        assert!(new.check.is_none(), "the check was skipped, not queued");
+
+        leave_tx.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        new.start_check(&run, plan, None);
+        let check = new.check.take().expect("the lane is free again");
+        tokio::time::timeout(Duration::from_secs(5), check.handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(entered.load(Ordering::Acquire), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -2973,7 +3090,7 @@ mod tests {
     }
 
     fn pipeline(cid: ChannelId, caps: PipelineCapacities) -> ChannelPipeline {
-        ChannelPipeline::new(cid, caps)
+        ChannelPipeline::new(cid, caps, crate::record::physical::test_run())
     }
 
     fn bytes_chunk(cid: ChannelId, data: &[u8]) -> ReceivedData {
@@ -5871,7 +5988,8 @@ mod tests {
         );
         assert_eq!(
             text.lines()
-                .filter(|line| line.contains("comparison") && line.contains("50"))
+                .filter(|line| line.contains("comparison")
+                    && line.contains("first affected stream offset: Some(50)"))
                 .count(),
             1,
             "{text}"

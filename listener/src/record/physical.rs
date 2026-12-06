@@ -1,0 +1,785 @@
+//! The recorder's physical file I/O (core redesign step 4).
+//!
+//! Every blocking file call runs on the blocking pool as one call on its
+//! recorder's lane of the run (`runtime::lifecycle`), and carries into that
+//! call what must outlive whatever waits for it:
+//!
+//! - the lane, and through it the run's units and claim, so a drive that
+//!   stops answering keeps them taken, and the next call of the recorder, or
+//!   of the one that replaces it, waits for this one to return;
+//! - a hold on the recording's destination lock ([`Keep`]), so the lock is
+//!   released only when the last physical operation on its files has
+//!   returned, never while a write a cancelled task started is still running.
+//!
+//! Every file this opens, the lock file included, is closed as work on the
+//! same lane, wherever its last owner lets go of it (see [`Handle`]).
+//!
+//! A future that is dropped, by a Stop that gave up or a runtime shutting
+//! down, abandons only its wait: the call, its file and its lock hold stay
+//! with the blocking thread until the OS call returns.
+
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::core::RecordError;
+use crate::runtime::lifecycle::{Lane, Run};
+
+use super::OverwritePolicy;
+
+#[cfg(test)]
+type Hook = Option<Arc<dyn Fn() + Send + Sync>>;
+
+/// An open file of a run, closed as work on its lane when dropped: by the
+/// call holding the lane, or by a closer thread, never inline where it is
+/// let go, which may be an async thread.
+pub(crate) struct Handle {
+    file: Option<std::fs::File>,
+    run: Run,
+    lane: Lane,
+    #[cfg(test)]
+    close_hook: Hook,
+}
+
+impl Handle {
+    fn new(file: std::fs::File, keep: &Keep) -> Self {
+        Self {
+            file: Some(file),
+            run: keep.0.run.clone(),
+            lane: keep.0.lane,
+            #[cfg(test)]
+            close_hook: keep.0.close_hook.clone(),
+        }
+    }
+
+    fn file(&self) -> &std::fs::File {
+        self.file
+            .as_ref()
+            .expect("a handle holds its file until dropped")
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let Some(file) = self.file.take() else {
+            return;
+        };
+        #[cfg(test)]
+        let hook = self.close_hook.clone();
+        self.run.close_on(
+            self.lane,
+            Box::new(move || {
+                #[cfg(test)]
+                if let Some(hook) = hook {
+                    hook();
+                }
+                drop(file);
+            }),
+        );
+    }
+}
+
+struct KeepInner {
+    run: Run,
+    lane: Lane,
+    /// The recording's destination lock, if this recording holds one.
+    _lock: Option<Handle>,
+    /// Runs inside every blocking call before it touches a file (tests use
+    /// it to hold one).
+    #[cfg(test)]
+    hook: Hook,
+    /// Runs where a file of this recording is closed (tests use it to hold
+    /// a close).
+    #[cfg(test)]
+    close_hook: Hook,
+}
+
+/// Where a recorder's physical calls run (its run and lane), and what they
+/// keep alive until they return: its destination lock. Cheap to clone; the
+/// lock is released when the recorder, its planner and every call in flight
+/// have all let go.
+#[derive(Clone)]
+pub(crate) struct Keep(Arc<KeepInner>);
+
+impl Keep {
+    /// What a recorder of `run` keeps, its calls taking `lane`. Build it on
+    /// the blocking thread that opened `lock`, so the lock is a [`Handle`]
+    /// before anything can drop it.
+    pub(crate) fn for_run(run: &Run, lane: Lane, lock: Option<std::fs::File>) -> Self {
+        Self::build(
+            run,
+            lane,
+            lock,
+            #[cfg(test)]
+            None,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn build(
+        run: &Run,
+        lane: Lane,
+        lock: Option<std::fs::File>,
+        #[cfg(test)] hook: Hook,
+        #[cfg(test)] close_hook: Hook,
+    ) -> Self {
+        let mut inner = KeepInner {
+            run: run.clone(),
+            lane,
+            _lock: None,
+            #[cfg(test)]
+            hook,
+            #[cfg(test)]
+            close_hook,
+        };
+        if let Some(lock) = lock {
+            inner._lock = Some(Handle {
+                file: Some(lock),
+                run: run.clone(),
+                lane,
+                #[cfg(test)]
+                close_hook: inner.close_hook.clone(),
+            });
+        }
+        Self(Arc::new(inner))
+    }
+
+    /// This keep's run and lane, with `lock` held instead.
+    pub(crate) fn locked(&self, lock: std::fs::File) -> Self {
+        Self::build(
+            &self.0.run,
+            self.0.lane,
+            Some(lock),
+            #[cfg(test)]
+            self.0.hook.clone(),
+            #[cfg(test)]
+            self.0.close_hook.clone(),
+        )
+    }
+
+    /// A keep on the raw lane of one run all such keeps share (tests only).
+    /// Sharing the lane keeps a test's files in the order production does:
+    /// a recorder dropped, then opened again on the same path, finds the old
+    /// lock closed, as its close and the new lock's open take turns on it.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        static SHARED: std::sync::OnceLock<Run> = std::sync::OnceLock::new();
+        Self::for_run(SHARED.get_or_init(test_run), Lane::Raw, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_run_with_hooks(
+        run: &Run,
+        lane: Lane,
+        lock: Option<std::fs::File>,
+        hook: Hook,
+        close_hook: Hook,
+    ) -> Self {
+        Self::build(run, lane, lock, hook, close_hook)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_hook(
+        lock: Option<std::fs::File>,
+        hook: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self::build(&test_run(), Lane::Raw, lock, Some(hook), None)
+    }
+}
+
+/// A run from a small pool of its own, for tests that need one.
+#[cfg(test)]
+pub(crate) fn test_run() -> Run {
+    crate::runtime::lifecycle::WorkPool::with_limit(4)
+        .admit_run(crate::runtime::lifecycle::new_instance(), None, 4)
+        .expect("a fresh pool has room")
+}
+
+/// Wait for `keep`'s lane, then start `op` on the blocking pool holding the
+/// lane and `keep` until it returns.
+async fn spawn<T, F>(keep: &Keep, op: F) -> tokio::task::JoinHandle<Result<T, RecordError>>
+where
+    T: Send + 'static,
+    F: FnOnce(&Keep) -> Result<T, RecordError> + Send + 'static,
+{
+    let permit = keep.0.run.lane(keep.0.lane).await;
+    let keep = keep.clone();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some(hook) = &keep.0.hook {
+            hook();
+        }
+        let result = op(&keep);
+        // Dropping the keep may release the lock; its close waits on the
+        // lane, which `finish` closes here before letting go.
+        drop(keep);
+        permit.finish();
+        result
+    })
+}
+
+fn joined<T>(
+    joined: Result<Result<T, RecordError>, tokio::task::JoinError>,
+) -> Result<T, RecordError> {
+    joined.map_err(|join| {
+        RecordError::Io(std::io::Error::other(format!("a file call failed: {join}")))
+    })?
+}
+
+/// Wait until every file of `keep`'s lane let go before now has closed. A
+/// close waiting for the lane is run by whoever holds it before letting go,
+/// so once the lane is free, nothing let go earlier is still open.
+pub(crate) async fn closed(keep: &Keep) {
+    keep.0.run.lane(keep.0.lane).await.finish();
+}
+
+/// Run `op` on the blocking pool as one call on `keep`'s lane, holding
+/// `keep`. `op` is given the keep, to wrap what it opens.
+pub(crate) async fn run<T, F>(keep: &Keep, op: F) -> Result<T, RecordError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Keep) -> Result<T, RecordError> + Send + 'static,
+{
+    joined(spawn(keep, op).await.await)
+}
+
+/// Open a recording destination, enforcing the overwrite policy (§55, §121).
+///
+/// `Refuse` opens with `create_new`, which fails atomically with
+/// `AlreadyExists` if the file is present, so no existing file is touched.
+/// `Overwrite` truncates; `AppendIfExists` appends.
+pub(crate) async fn open(
+    path: &Path,
+    policy: OverwritePolicy,
+    keep: &Keep,
+) -> Result<PhysicalFile, RecordError> {
+    let path: PathBuf = path.to_path_buf();
+    let (file, len) = run(keep, move |keep| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true);
+        match policy {
+            OverwritePolicy::Refuse => opts.create_new(true),
+            OverwritePolicy::Overwrite => opts.create(true).truncate(true),
+            OverwritePolicy::AppendIfExists => opts.create(true).append(true),
+        };
+        let file = opts.open(&path)?;
+        let len = file.metadata()?.len();
+        Ok((Handle::new(file, keep), len))
+    })
+    .await?;
+    Ok(PhysicalFile {
+        file: Arc::new(file),
+        buf: Vec::with_capacity(BUFFER),
+        len,
+        keep: keep.clone(),
+        pending: None,
+    })
+}
+
+/// How much is gathered before it is written, as `tokio::io::BufWriter` did.
+const BUFFER: usize = 8 * 1024;
+
+/// A recording file opened for writing, buffered. Its writes are calls on
+/// its lane, holding the lock (see the module docs), made one at a time in
+/// the order asked: a write whose waiter was cancelled still runs, and the
+/// next one waits for it, so the bytes land in order.
+pub(crate) struct PhysicalFile {
+    file: Arc<Handle>,
+    /// Gathered bytes, never more than [`BUFFER`].
+    buf: Vec<u8>,
+    /// The file's length when it was opened, before anything was written.
+    len: u64,
+    keep: Keep,
+    /// The write in flight, kept until it has returned: one whose waiter
+    /// was cancelled is still settled before the next is started.
+    pending: Option<tokio::task::JoinHandle<Result<(), RecordError>>>,
+}
+
+impl PhysicalFile {
+    /// The file's length when it was opened.
+    pub(crate) fn opened_len(&self) -> u64 {
+        self.len
+    }
+
+    /// Gather `bytes`, as `tokio::io::BufWriter` does: what has gathered is
+    /// written first if `bytes` would not fit, and `bytes` as large as the
+    /// buffer go straight to the file.
+    pub(crate) async fn write_all(&mut self, bytes: &[u8]) -> Result<(), RecordError> {
+        if self.buf.len() + bytes.len() > BUFFER {
+            self.flush().await?;
+        }
+        if bytes.len() >= BUFFER {
+            self.write(bytes.to_vec()).await
+        } else {
+            self.buf.extend_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    /// Write everything gathered.
+    pub(crate) async fn flush(&mut self) -> Result<(), RecordError> {
+        self.settle().await?;
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let bytes = std::mem::replace(&mut self.buf, Vec::with_capacity(BUFFER));
+        self.write(bytes).await
+    }
+
+    /// Write `bytes` after any write still in flight.
+    async fn write(&mut self, bytes: Vec<u8>) -> Result<(), RecordError> {
+        self.settle().await?;
+        let file = Arc::clone(&self.file);
+        self.pending = Some(
+            spawn(&self.keep, move |_| {
+                file.file().write_all(&bytes)?;
+                Ok(())
+            })
+            .await,
+        );
+        self.settle().await
+    }
+
+    /// Wait for the write in flight, if any, and report how it went. A
+    /// cancelled wait leaves it pending, for the next call to settle.
+    async fn settle(&mut self) -> Result<(), RecordError> {
+        let Some(pending) = self.pending.as_mut() else {
+            return Ok(());
+        };
+        let result = pending.await;
+        self.pending = None;
+        joined(result)
+    }
+}
+
+/// Read the last `window` bytes of the file at `path` and, if `cut` says so,
+/// cut it there; the repair of an index (§57) runs as one blocking call.
+pub(crate) async fn repair<T, F>(
+    path: &Path,
+    raw: &Path,
+    keep: &Keep,
+    plan: F,
+) -> Result<Option<T>, RecordError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut std::fs::File, u64) -> Result<T, RecordError> + Send + 'static,
+{
+    let (path, raw) = (path.to_path_buf(), raw.to_path_buf());
+    run(keep, move |_| {
+        let mut file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let raw_len = match std::fs::metadata(&raw) {
+            Ok(meta) => meta.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error.into()),
+        };
+        plan(&mut file, raw_len).map(Some)
+    })
+    .await
+}
+
+/// Read `len` bytes from `start` of `file`.
+pub(crate) fn read_at(
+    file: &mut std::fs::File,
+    start: u64,
+    len: usize,
+) -> std::io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = vec![0; len];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::file::lock_file;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    fn temp(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("listener-physical-{tag}-{}", uuid::Uuid::new_v4()))
+    }
+
+    /// A hook that, once `hold` is set, says it entered and waits for leave.
+    fn holding_hook(
+        hold: Arc<AtomicBool>,
+    ) -> (
+        Arc<dyn Fn() + Send + Sync>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (leave_tx, leave_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Mutex::new(entered_tx);
+        let leave_rx = Mutex::new(leave_rx);
+        let hook = Arc::new(move || {
+            if hold.load(Ordering::Acquire) {
+                let _ = entered_tx.lock().unwrap().send(());
+                let _ = leave_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30));
+            }
+        });
+        (hook, entered_rx, leave_tx)
+    }
+
+    /// The case behind this module: a write whose task was cancelled keeps
+    /// the destination locked and its work counted until the OS call returns,
+    /// even after the recorder and every other hold are gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_write_keeps_the_lock_and_its_count_until_it_returns() {
+        let path = temp("cancelled");
+        let lock_path = temp("cancelled-lock");
+        let hold = Arc::new(AtomicBool::new(false));
+        let (hook, entered, leave) = holding_hook(Arc::clone(&hold));
+        let (pool, run) = reserved(4);
+        let keep = Keep::for_run_with_hooks(
+            &run,
+            Lane::Raw,
+            Some(lock_file(&lock_path).unwrap()),
+            Some(hook),
+            None,
+        );
+        let mut file = open(&path, OverwritePolicy::Overwrite, &keep)
+            .await
+            .unwrap();
+        drop((keep, run));
+
+        hold.store(true, Ordering::Release);
+        let writer = tokio::spawn(async move {
+            file.write_all(b"held").await.unwrap();
+            file.flush().await
+        });
+        tokio::task::spawn_blocking(move || entered.recv().unwrap())
+            .await
+            .unwrap();
+        writer.abort();
+        assert!(writer.await.is_err(), "the waiting task was cancelled");
+
+        assert_eq!(pool.units_taken(), 4, "the blocked write holds the run");
+        assert!(
+            matches!(lock_file(&lock_path), Err(RecordError::DestinationInUse)),
+            "the lock was released while the write was still running"
+        );
+
+        leave.send(()).unwrap();
+        let released = async {
+            while lock_file(&lock_path).is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), released)
+            .await
+            .expect("the lock was released once the write returned");
+        assert_eq!(std::fs::read(&path).unwrap(), b"held");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pool.units_taken() != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the run's units returned once the file closed");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&lock_path);
+    }
+
+    /// A cancelled flush still runs; a later write on the same file must not
+    /// pass it. (Codex's reproducer, 2110Z.)
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelled_flush_cannot_be_overtaken_when_the_writer_is_reused() {
+        let path = temp("reuse-cancelled");
+        let hold = Arc::new(AtomicBool::new(false));
+        let (hook, entered, leave) = holding_hook(Arc::clone(&hold));
+        let keep = Keep::with_hook(None, hook);
+        let mut file = open(&path, OverwritePolicy::Overwrite, &keep)
+            .await
+            .unwrap();
+        file.write_all(b"first").await.unwrap();
+        hold.store(true, Ordering::Release);
+        let entered = tokio::task::spawn_blocking(move || entered.recv().unwrap());
+        tokio::select! {
+            result = file.flush() => panic!("held write unexpectedly completed: {result:?}"),
+            result = entered => result.unwrap(),
+        }
+        // Dropping the flush future releases its mutable borrow, but its
+        // blocking write has not returned. A later write must not pass it.
+        hold.store(false, Ordering::Release);
+        // Let the held write return a little later, while the next flush
+        // waits for it (it would otherwise wait out the hook's timeout).
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            let _ = leave.send(());
+        });
+        file.write_all(b"second").await.unwrap();
+        file.flush().await.unwrap();
+        releaser.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while std::fs::metadata(&path).unwrap().len() != 11 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        drop(file);
+        drop(keep);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(bytes, b"firstsecond");
+    }
+
+    /// Counts the calls inside a hook, and holds them while told to.
+    struct Gate {
+        entered: AtomicUsize,
+        active: AtomicUsize,
+        most: AtomicUsize,
+        hold: AtomicBool,
+        released: (Mutex<bool>, std::sync::Condvar),
+        thread: Mutex<Option<std::thread::ThreadId>>,
+    }
+
+    impl Gate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                entered: AtomicUsize::new(0),
+                active: AtomicUsize::new(0),
+                most: AtomicUsize::new(0),
+                hold: AtomicBool::new(false),
+                released: (Mutex::new(false), std::sync::Condvar::new()),
+                thread: Mutex::new(None),
+            })
+        }
+
+        fn hook(self: &Arc<Self>) -> Hook {
+            let gate = Arc::clone(self);
+            Some(Arc::new(move || {
+                let now = gate.active.fetch_add(1, Ordering::AcqRel) + 1;
+                gate.most.fetch_max(now, Ordering::AcqRel);
+                *gate.thread.lock().unwrap() = Some(std::thread::current().id());
+                gate.entered.fetch_add(1, Ordering::AcqRel);
+                if gate.hold.load(Ordering::Acquire) {
+                    let (lock, cvar) = &gate.released;
+                    let released = lock.lock().unwrap();
+                    let _ = cvar
+                        .wait_timeout_while(released, Duration::from_secs(30), |r| !*r)
+                        .unwrap();
+                }
+                gate.active.fetch_sub(1, Ordering::AcqRel);
+            }))
+        }
+
+        fn release(&self) {
+            let (lock, cvar) = &self.released;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+
+        fn entered(&self) -> usize {
+            self.entered.load(Ordering::Acquire)
+        }
+
+        /// Releases the gate when dropped, so a failing test does not leave
+        /// a held call waiting out its timeout.
+        fn on_exit(self: &Arc<Self>) -> impl Drop {
+            struct Release(Arc<Gate>);
+            impl Drop for Release {
+                fn drop(&mut self) {
+                    self.0.release();
+                }
+            }
+            Release(Arc::clone(self))
+        }
+
+        async fn until_entered(&self, n: usize) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while self.entered() < n {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("the call entered");
+        }
+    }
+
+    fn reserved(units: u32) -> (crate::runtime::lifecycle::WorkPool, Run) {
+        let pool = crate::runtime::lifecycle::WorkPool::with_limit(units as usize);
+        let run = pool.admit_run(1, None, units).unwrap();
+        (pool, run)
+    }
+
+    /// Reservations, correction 1: a recorder replaced after a cancelled
+    /// call (a re-arm, or the next segment's recorder) takes the run's lane,
+    /// so its first call cannot enter while the old one is still inside.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replaced_recorder_waits_for_the_cancelled_call_of_the_one_before() {
+        let (_pool, run) = reserved(4);
+        let gate = Gate::new();
+        let _release = gate.on_exit();
+        let old = Keep::for_run_with_hooks(&run, Lane::Raw, None, gate.hook(), None);
+        let new = Keep::for_run_with_hooks(&run, Lane::Raw, None, gate.hook(), None);
+        gate.hold.store(true, Ordering::Release);
+        let cancelled = tokio::spawn(async move { super::run(&old, |_| Ok(())).await });
+        gate.until_entered(1).await;
+        cancelled.abort();
+        let _ = cancelled.await;
+
+        gate.hold.store(false, Ordering::Release);
+        let next = tokio::spawn(async move { super::run(&new, |_| Ok(())).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            gate.entered(),
+            1,
+            "the new recorder's call entered while the cancelled one was inside"
+        );
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(5), next)
+            .await
+            .expect("the new call ran once the old one returned")
+            .unwrap()
+            .unwrap();
+        assert_eq!(gate.most.load(Ordering::Acquire), 1);
+    }
+
+    /// Reservations: a call keeps its run's units until it returns, after
+    /// its waiter, its recorder and the coordinator have all let go.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_holds_its_run_until_it_returns() {
+        let (pool, run) = reserved(3);
+        let gate = Gate::new();
+        let _release = gate.on_exit();
+        let keep = Keep::for_run_with_hooks(&run, Lane::Raw, None, gate.hook(), None);
+        gate.hold.store(true, Ordering::Release);
+        let call = {
+            let keep = keep.clone();
+            tokio::spawn(async move { super::run(&keep, |_| Ok(())).await })
+        };
+        gate.until_entered(1).await;
+        call.abort();
+        let _ = call.await;
+        drop((keep, run));
+        assert_eq!(pool.units_taken(), 3, "the call inside still holds the run");
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pool.units_taken() != 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the units returned when the call did");
+    }
+
+    /// Reservations, row 6: dropping a recording file closes it as counted
+    /// work on its lane, off the async thread. A close stuck on a drive then
+    /// holds the run's units and blocks nothing else. Run on a one-thread
+    /// runtime, so a close made inline would stop the heartbeat.
+    #[test]
+    fn a_dropped_file_closes_in_counted_work_off_the_async_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let path = temp("close");
+            let (pool, run) = reserved(3);
+            let gate = Gate::new();
+            let _release = gate.on_exit();
+            let keep = Keep::for_run_with_hooks(&run, Lane::Raw, None, None, gate.hook());
+            let file = open(&path, OverwritePolicy::Overwrite, &keep)
+                .await
+                .unwrap();
+            let async_thread = std::thread::current().id();
+            let ticks = Arc::new(AtomicUsize::new(0));
+            let beat = Arc::clone(&ticks);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    beat.fetch_add(1, Ordering::AcqRel);
+                }
+            });
+            gate.hold.store(true, Ordering::Release);
+            let releaser = {
+                let gate = Arc::clone(&gate);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(400));
+                    gate.release();
+                })
+            };
+            drop((file, keep, run));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(gate.entered(), 1, "the file was not closed in counted work");
+            assert_ne!(
+                *gate.thread.lock().unwrap(),
+                Some(async_thread),
+                "the file was closed on the async thread"
+            );
+            assert!(
+                ticks.load(Ordering::Acquire) >= 10,
+                "the async thread was blocked by the close"
+            );
+            assert_eq!(pool.units_taken(), 3, "a close in progress holds the run");
+            releaser.join().unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while pool.units_taken() != 0 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("the units returned when the close did");
+            let _ = std::fs::remove_file(&path);
+        });
+    }
+
+    #[tokio::test]
+    async fn writes_gather_until_flushed_or_the_buffer_fills() {
+        let path = temp("gather");
+        let keep = Keep::for_test();
+        let mut file = open(&path, OverwritePolicy::Overwrite, &keep)
+            .await
+            .unwrap();
+        file.write_all(b"abc").await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        file.write_all(&vec![b'x'; BUFFER]).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap().len(), BUFFER + 3);
+        assert!(
+            file.buf.is_empty(),
+            "a write as large as the buffer is not gathered"
+        );
+        file.write_all(b"z").await.unwrap();
+        file.flush().await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap().len(), BUFFER + 4);
+        file.write_all(&vec![b'y'; BUFFER - 1]).await.unwrap();
+        file.write_all(b"yy").await.unwrap();
+        assert!(
+            file.buf.len() <= BUFFER,
+            "gathering never passes the buffer"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn open_reports_the_length_an_append_starts_from() {
+        let path = temp("append");
+        std::fs::write(&path, b"12345").unwrap();
+        let keep = Keep::for_test();
+        let file = open(&path, OverwritePolicy::AppendIfExists, &keep)
+            .await
+            .unwrap();
+        assert_eq!(file.opened_len(), 5);
+        let refused = open(&path, OverwritePolicy::Refuse, &keep).await;
+        assert!(
+            matches!(refused, Err(RecordError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+}

@@ -18,6 +18,7 @@
 pub mod controller;
 pub mod file;
 pub mod file_rotation;
+pub(crate) mod physical;
 pub mod segments;
 
 use std::path::Path;

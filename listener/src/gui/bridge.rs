@@ -22,6 +22,8 @@ use crate::config::{
     Profile, RawRecordingConfig, ReconnectPolicy, RetentionConfig, StopBits,
 };
 use crate::core::{ChannelId, ChannelName, ChannelState, RuntimeEvent};
+use crate::runtime::batch::{self, BatchMember, MemberOutcome};
+use crate::runtime::lifecycle::Deadline;
 use crate::runtime::{
     ChannelSnapshot, ChannelStats, DrainedStop, Listener, OpenedStart, OrchestratorError,
     PipelineCapacities, ReconnectAttempt, StreamDelta,
@@ -30,6 +32,8 @@ use crate::transport::udp::UdpMode;
 use crate::transport::SerialControlLines;
 
 use super::bind_scope::{local_addresses, LocalAddress};
+use super::command_lanes::{command_lanes, CommandReceiver, CommandSender, Received, Seq, Stops};
+use super::result_slots::{Outcome, Reliable, Slot, Unowned};
 
 /// The longest one poll round may run before the Channels it has not reached
 /// are left for the next round. Each request already waits at most
@@ -192,6 +196,12 @@ pub enum UiUpdate {
     /// A command on a channel failed (e.g. a Start whose bind hit "address in
     /// use"): the channel id and the error text, so the UI can show the reason.
     ChannelError(ChannelId, String),
+    /// A Start the window asked for was cancelled before it could run, by a
+    /// Stop sent after it. Sent once per cancelled Start; the Channel's state
+    /// is unchanged by it.
+    StartCancelled(ChannelId, StartCancelled),
+    /// One ordered terminal result for every input of StartAll.
+    StartAllFinished(Vec<(ChannelId, MemberOutcome<BatchStartResult>)>),
     /// A forwarded runtime event (the authoritative push surface, ADR-006).
     Event(RuntimeEvent),
     /// A periodic snapshot of the *selected* running channel's small observable
@@ -228,6 +238,20 @@ pub enum UiUpdate {
     LocalAddresses(Result<Vec<LocalAddress>, String>),
     /// Something about Linemon's hidden Channel (spec §50.3).
     Linemon(LinemonUpdate),
+}
+
+/// Terminal status of a batch member that was not cancelled.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BatchStartResult {
+    Started,
+    Failed(String),
+}
+
+/// Why a Start was cancelled before it ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartCancelled {
+    /// A Stop for its Channel, or Stop all, was sent after it.
+    ByStop,
 }
 
 /// An update about Linemon's hidden Channel. It never appears as an ordinary
@@ -276,6 +300,8 @@ impl UiUpdate {
             | Self::ChannelRenamed(..)
             | Self::ChannelRemoved(_)
             | Self::ChannelError(..)
+            | Self::StartCancelled(..)
+            | Self::StartAllFinished(..)
             | Self::ProfileSaved(_)
             | Self::ProfileLoaded(_)
             | Self::ProfileError(_)
@@ -288,75 +314,144 @@ impl UiUpdate {
     }
 }
 
-/// The driver's end of the two update lanes made by [`update_lanes`].
+/// The driver's end of the update lanes made by [`update_lanes`].
 pub struct UpdateSender {
     periodic: Sender<UiUpdate>,
-    reliable: mpsc::UnboundedSender<UiUpdate>,
+    reliable: mpsc::UnboundedSender<Reliable>,
+    unowned: std::sync::Arc<Unowned>,
 }
 
 impl UpdateSender {
     /// Queue one update on the lane its [`UiUpdate::is_periodic`] names. Never
-    /// blocks. Returns whether the update was queued: a periodic update is
-    /// dropped when its bounded lane is full, and a structural result is
-    /// dropped only when the receiver has gone.
-    fn send(&self, update: UiUpdate) -> bool {
+    /// blocks. A structural result goes out as one of `owner`'s results; with
+    /// no owner it is an error kept as the newest for its Channel (see
+    /// [`result_slots`](super::result_slots)). Returns whether the update was
+    /// queued: a periodic update is dropped when its bounded lane is full,
+    /// and a structural result only when the receiver has gone.
+    fn send(&self, update: UiUpdate, owner: Option<&Outcome>) -> bool {
         if update.is_periodic() {
-            self.periodic.try_send(update).is_ok()
-        } else {
-            self.reliable.send(update).is_ok()
+            return self.periodic.try_send(update).is_ok();
         }
+        if let Some(owner) = owner {
+            return owner.send(update);
+        }
+        match self.unowned.keep(update) {
+            Ok(()) => !self.reliable.is_closed(),
+            Err(update) => {
+                // Every other structural result belongs to a command, so
+                // this is a driver bug: tests stop on it.
+                debug_assert!(false, "a structural result with no command: {update:?}");
+                drop_unowned(&update)
+            }
+        }
+    }
+
+    /// The outcome of a command holding `slot`.
+    fn outcome(&self, slot: Option<Slot>) -> Outcome {
+        Outcome::new(slot, self.reliable.clone())
+    }
+
+    /// Forget a removed Channel's unread unowned error.
+    fn forget(&self, id: ChannelId) {
+        self.unowned.forget(id);
+    }
+
+    /// Send as a command no slot limits would (tests only).
+    #[cfg(test)]
+    fn send_test(&self, update: UiUpdate) -> bool {
+        self.send(update, Some(&self.outcome(None)))
     }
 }
 
-/// The GUI's end of the two update lanes made by [`update_lanes`].
+/// What becomes of a structural result no command owns that is not an
+/// error: it is logged and dropped. Sending it would put it on the reliable
+/// lane with no slot behind it, outside the lane's bound. Reaching here is a
+/// broken invariant, not an outcome: the update is lost, and no legitimate
+/// command path comes here. Returns `false`, as nothing was queued.
+fn drop_unowned(update: &UiUpdate) -> bool {
+    tracing::error!(
+        "a window update that no command owns was dropped; this is a driver bug: {update:?}"
+    );
+    false
+}
+
+/// The GUI's end of the update lanes made by [`update_lanes`].
 pub struct UpdateReceiver {
     periodic: Receiver<UiUpdate>,
-    reliable: mpsc::UnboundedReceiver<UiUpdate>,
+    reliable: mpsc::UnboundedReceiver<Reliable>,
+    unowned: std::sync::Arc<Unowned>,
 }
 
 impl UpdateReceiver {
     /// The next update without waiting. Every structural result queued is
     /// returned before any periodic update, each lane in the order it was sent,
-    /// so telemetry never arrives ahead of the channel it describes.
+    /// so telemetry never arrives ahead of the channel it describes. Reading
+    /// past a command's last result frees its slot.
     pub fn try_recv(&mut self) -> Result<UiUpdate, mpsc::error::TryRecvError> {
-        if let Ok(update) = self.reliable.try_recv() {
+        if let Some(update) = self.try_structural() {
             return Ok(update);
         }
         self.periodic.try_recv()
     }
 
+    /// The next structural result, or unowned error, without waiting.
+    fn try_structural(&mut self) -> Option<UiUpdate> {
+        while let Ok(reliable) = self.reliable.try_recv() {
+            match reliable {
+                Reliable::Update(update) => return Some(update),
+                // Its command's results are all read: the slot is free.
+                Reliable::Done(_slot) => {}
+            }
+        }
+        self.unowned.take()
+    }
+
     /// The next update, waiting for one; `None` once the driver is gone and
     /// both lanes are empty. Ordered as [`try_recv`](Self::try_recv).
     pub async fn recv(&mut self) -> Option<UiUpdate> {
-        tokio::select! {
-            biased;
-            Some(update) = self.reliable.recv() => Some(update),
-            update = self.periodic.recv() => update,
+        loop {
+            if let Some(update) = self.try_structural() {
+                return Some(update);
+            }
+            let unowned = std::sync::Arc::clone(&self.unowned);
+            tokio::select! {
+                biased;
+                Some(reliable) = self.reliable.recv() => match reliable {
+                    Reliable::Update(update) => return Some(update),
+                    Reliable::Done(_slot) => {}
+                },
+                () = unowned.arrived() => {}
+                update = self.periodic.recv() => return update,
+            }
         }
     }
 }
 
-/// Make the two lanes between the driver and the GUI.
+/// Make the lanes between the driver and the GUI.
 ///
 /// The periodic lane holds `periodic_capacity` updates and drops what does not
 /// fit: the next poll sends fresh telemetry anyway. Runtime events ride this
 /// lane too, so they stay in order with the telemetry they precede. The
-/// reliable lane is unbounded and never drops, because structural results are
-/// not re-sent and the GUI cannot rebuild a missing one. Only a user action or
-/// a loaded profile produces one, so its volume follows what users do and the
-/// size of a profile, never the polling rate or what the Channels do on their
-/// own.
+/// reliable lane never drops, because structural results are not re-sent and
+/// the GUI cannot rebuild a missing one. It is bounded by the commands'
+/// result slots, not by its own capacity: every structural result belongs to
+/// a command holding a slot until the GUI has read past it, and an error no
+/// command owns is kept only as the newest for its Channel (see
+/// [`result_slots`](super::result_slots)).
 pub fn update_lanes(periodic_capacity: usize) -> (UpdateSender, UpdateReceiver) {
     let (periodic_tx, periodic_rx) = mpsc::channel(periodic_capacity);
     let (reliable_tx, reliable_rx) = mpsc::unbounded_channel();
+    let unowned = std::sync::Arc::new(Unowned::default());
     (
         UpdateSender {
             periodic: periodic_tx,
             reliable: reliable_tx,
+            unowned: std::sync::Arc::clone(&unowned),
         },
         UpdateReceiver {
             periodic: periodic_rx,
             reliable: reliable_rx,
+            unowned,
         },
     )
 }
@@ -495,13 +590,18 @@ fn profile_name_from_path(path: &std::path::Path) -> String {
 /// runs its steps one at a time, in order; an interface open or a stop's drain
 /// runs off the loop, so every other readout keeps updating meanwhile.
 enum Step {
+    BatchCommit {
+        checked: Box<CheckedChannel>,
+        member: BatchMember<BatchStartResult>,
+        cancelled: bool,
+    },
+    BatchStart(BatchMember<BatchStartResult>),
     /// Start; `report` says whether a failure is shown on the Channel. A
     /// reconnect attempt's is not: its reconnect status says it.
     Start {
         report: bool,
     },
-    Stop,
-    /// Stop a Running or Faulted Channel; nothing otherwise.
+    /// Stop a Starting, Running or Faulted Channel; nothing otherwise.
     StopIfLive,
     /// Bring the Channel up unless it is Running, stopping a Faulted one
     /// first (§8.5).
@@ -510,6 +610,8 @@ enum Step {
     Commit(Box<CheckedChannel>),
     /// Drop the Channel from the runtime and the UI.
     Remove,
+    /// Reopen a Faulted Channel for a reconnect attempt (§9.1).
+    Reopen,
     /// Record how a reconnect attempt went (§9.1).
     Reconnected(Box<ReconnectAttempt>),
 }
@@ -569,20 +671,46 @@ fn event_channel(event: &RuntimeEvent) -> ChannelId {
     }
 }
 
+/// A queued step, and the command it belongs to (see
+/// [`result_slots`](super::result_slots)); `None` for work no command owns,
+/// such as a Stop or a reconnect attempt.
+struct Queued {
+    step: Step,
+    owner: Option<Outcome>,
+}
+
 /// A Channel's queued steps, and how its last step off the loop went.
 #[derive(Default)]
 struct ChannelSteps {
-    queue: VecDeque<Step>,
-    /// A step is running off the loop; the queue waits for it.
-    running: bool,
+    batch: Option<BatchMember<BatchStartResult>>,
+    queue: VecDeque<Queued>,
+    /// The command that owns the open or drain the queue waits for.
+    owner: Option<Outcome>,
+    /// The operation id of the open the queue waits for. An open a Stop
+    /// withdrew is no longer waited for: its result, whenever it comes, is
+    /// landed (so what it opened is closed) and is otherwise not news.
+    opening: Option<u64>,
+    /// A stop's drain is out; the queue waits for it.
+    draining: bool,
     /// Whether the running start's failure is shown on the Channel.
     report: bool,
     /// Whether the last start reached Running.
     started: bool,
 }
 
+impl ChannelSteps {
+    /// A step is running off the loop; the queue waits for it.
+    fn running(&self) -> bool {
+        self.opening.is_some() || self.draining
+    }
+}
+
 /// What a step running off the loop sends back when it finishes.
 enum StepDone {
+    Batch(
+        Vec<(ChannelId, MemberOutcome<BatchStartResult>)>,
+        Option<Outcome>,
+    ),
     Opened(Box<OpenedStart>),
     Drained(Box<DrainedStop>),
     /// Profile file work finished (see [`ProfileWork`]).
@@ -767,7 +895,11 @@ pub struct Driver {
     /// back unchanged until they are removed (§71).
     kept: Vec<KeptChannel>,
     events: Receiver<RuntimeEvent>,
-    commands: Receiver<UiCommand>,
+    commands: CommandReceiver,
+    /// The newest Stop sent for each Channel, and the newest Stop all: a
+    /// Start sent before either is cancelled, not run.
+    stopped_at: HashMap<ChannelId, Seq>,
+    all_stopped_at: Seq,
     updates: UpdateSender,
     repaint: Box<dyn Fn() + Send>,
     /// Channels registered so far, polled for stats.
@@ -784,17 +916,25 @@ pub struct Driver {
     stream_cursors: HashMap<ChannelId, StreamPollCursor>,
     /// Each Channel's queued lifecycle steps (ADR-052).
     steps: HashMap<ChannelId, ChannelSteps>,
-    /// Workspace changes waiting for every Channel's steps to finish.
-    workspace: VecDeque<WorkspaceStep>,
+    /// Workspace changes waiting for every Channel's steps to finish, each
+    /// with the command it belongs to.
+    workspace: VecDeque<(WorkspaceStep, Option<Outcome>)>,
+    /// The command whose work is being done now, which owns what it queues
+    /// and the structural results it sends (see
+    /// [`result_slots`](super::result_slots)).
+    owner: Option<Outcome>,
     /// Steps running off the loop report here. Unbounded, because each Channel
     /// has at most one step running.
     done_tx: mpsc::UnboundedSender<StepDone>,
     done_rx: mpsc::UnboundedReceiver<StepDone>,
-    /// Profile file work waiting its turn behind the piece running now.
-    profile_work: VecDeque<ProfileTurn>,
+    /// Profile file work waiting its turn behind the piece running now, each
+    /// with the command it belongs to.
+    profile_work: VecDeque<(ProfileTurn, Option<Outcome>)>,
     /// A piece of profile file work is running off the loop. It is not a
     /// Channel step: Shutdown does not wait for it.
     profile_running: bool,
+    /// The command that owns the piece running now.
+    profile_owner: Option<Outcome>,
     /// Where the next status poll round starts.
     poll_rotation: PollRotation,
     /// Linemon's hidden Channel, once the window has opened it.
@@ -810,7 +950,7 @@ impl Driver {
     pub fn new(
         listener: Listener,
         events: Receiver<RuntimeEvent>,
-        commands: Receiver<UiCommand>,
+        commands: CommandReceiver,
         updates: UpdateSender,
         repaint: Box<dyn Fn() + Send>,
     ) -> Self {
@@ -820,6 +960,8 @@ impl Driver {
             kept: Vec::new(),
             events,
             commands,
+            stopped_at: HashMap::new(),
+            all_stopped_at: Seq::default(),
             updates,
             repaint,
             channels: Vec::new(),
@@ -828,10 +970,12 @@ impl Driver {
             stream_cursors: HashMap::new(),
             steps: HashMap::new(),
             workspace: VecDeque::new(),
+            owner: None,
             done_tx,
             done_rx,
             profile_work: VecDeque::new(),
             profile_running: false,
+            profile_owner: None,
             poll_rotation: PollRotation::default(),
             linemon: None,
             #[cfg(test)]
@@ -861,9 +1005,14 @@ impl Driver {
 
         loop {
             tokio::select! {
-                cmd = self.commands.recv() => match cmd {
-                    Some(cmd) => {
-                        if !self.handle(cmd).await {
+                received = self.commands.recv() => match received {
+                    Some(Received::Stops(stops)) => {
+                        if !self.take_stops(stops) {
+                            break; // Shutdown
+                        }
+                    }
+                    Some(Received::Command(seq, cmd, slot)) => {
+                        if !self.handle_sent(seq, cmd, Some(slot)).await {
                             break; // Shutdown
                         }
                     }
@@ -882,13 +1031,89 @@ impl Driver {
 
         // The App is gone (or asked to shut down): let what is opening or
         // draining land, then stop every channel cleanly.
-        self.finish_in_flight().await;
-        self.listener.shutdown().await;
+        let deadline = Deadline::after(Listener::STOP_GRACE);
+        self.finish_in_flight(deadline).await;
+        self.listener.shutdown_by(deadline).await;
     }
 
-    /// Queue `steps` for a Channel, after any it already has (ADR-052).
+    /// Queue `steps` for a Channel, after any it already has (ADR-052), as
+    /// work of the command being handled.
     fn queue(&mut self, id: ChannelId, steps: impl IntoIterator<Item = Step>) {
-        self.steps.entry(id).or_default().queue.extend(steps);
+        let owned = self.owned(steps);
+        self.steps.entry(id).or_default().queue.extend(owned);
+    }
+
+    /// `steps` as work of the command being handled.
+    fn owned(&self, steps: impl IntoIterator<Item = Step>) -> Vec<Queued> {
+        steps
+            .into_iter()
+            .map(|step| Queued {
+                step,
+                owner: self.owner.clone(),
+            })
+            .collect()
+    }
+
+    /// A Stop does not wait behind a start (core redesign step 4): starts
+    /// still queued for the Channel are dropped, an open already out is
+    /// withdrawn now, and otherwise `stop` goes to the front of the queue.
+    /// `then` runs after it.
+    ///
+    /// Every Start dropped or withdrawn here was sent before this Stop: one
+    /// sent after it is not queued until the Stop has been taken. Each such
+    /// Start the window asked for is reported cancelled once; a reconnect
+    /// attempt, which nobody asked for, is dropped quietly.
+    fn stop_first(&mut self, id: ChannelId, stop: Step, then: impl IntoIterator<Item = Step>) {
+        let (stop, then) = (self.owned([stop]), self.owned(then));
+        let steps = self.steps.entry(id).or_default();
+        // Each cancelled Start is reported to the command that asked for it.
+        let mut cancelled = Vec::new();
+        for queued in std::mem::take(&mut steps.queue) {
+            match queued.step {
+                Step::BatchStart(_) => {}
+                Step::BatchCommit {
+                    checked, member, ..
+                } => steps.queue.push_back(Queued {
+                    step: Step::BatchCommit {
+                        checked,
+                        member,
+                        cancelled: true,
+                    },
+                    owner: queued.owner,
+                }),
+                Step::Start { .. } | Step::StartIfDown => cancelled.push(queued.owner),
+                // A reconnect attempt and its bookkeeping go together: the
+                // Stop ends the retry, so nothing is left to record.
+                Step::Reopen | Step::Reconnected(_) => {}
+                _ => steps.queue.push_back(queued),
+            }
+        }
+        let withdrawn = steps.opening.take().is_some();
+        if withdrawn {
+            steps.batch.take();
+            let owner = steps.owner.take();
+            if steps.report {
+                cancelled.push(owner);
+            }
+        }
+        // A Start no command owns was asked for by nobody: dropped quietly.
+        for owner in cancelled.into_iter().flatten() {
+            self.updates.send(
+                UiUpdate::StartCancelled(id, StartCancelled::ByStop),
+                Some(&owner),
+            );
+            (self.repaint)();
+        }
+        let steps = self.steps.entry(id).or_default();
+        if withdrawn {
+            steps.started = false;
+            steps.queue.extend(then);
+            self.stop_step(id);
+        } else {
+            for (at, queued) in stop.into_iter().chain(then).enumerate() {
+                steps.queue.insert(at, queued);
+            }
+        }
     }
 
     /// The steps of "optionally adopt `config`, optionally start" (§13): a live
@@ -935,16 +1160,18 @@ impl Driver {
             let ready: Vec<ChannelId> = self
                 .steps
                 .iter()
-                .filter(|(_, steps)| !steps.running && !steps.queue.is_empty())
+                .filter(|(_, steps)| !steps.running() && !steps.queue.is_empty())
                 .map(|(id, _)| *id)
                 .collect();
             for id in ready {
-                while let Some(step) = self.next_step(id) {
+                while let Some(Queued { step, owner }) = self.next_step(id) {
+                    let outer = std::mem::replace(&mut self.owner, owner);
                     self.run_step(id, step).await;
+                    self.owner = outer;
                 }
             }
             self.steps
-                .retain(|_, steps| steps.running || !steps.queue.is_empty());
+                .retain(|_, steps| steps.running() || !steps.queue.is_empty());
             if self.linemon_ready() {
                 continue;
             }
@@ -954,7 +1181,11 @@ impl Driver {
                 break;
             }
             match self.workspace.pop_front() {
-                Some(change) => self.run_workspace(change),
+                Some((change, owner)) => {
+                    let outer = std::mem::replace(&mut self.owner, owner);
+                    self.run_workspace(change);
+                    self.owner = outer;
+                }
                 None => break,
             }
         }
@@ -1041,9 +1272,9 @@ impl Driver {
     }
 
     /// A Channel's next step, unless one is still running off the loop.
-    fn next_step(&mut self, id: ChannelId) -> Option<Step> {
+    fn next_step(&mut self, id: ChannelId) -> Option<Queued> {
         let steps = self.steps.get_mut(&id)?;
-        if steps.running {
+        if steps.running() {
             None
         } else {
             steps.queue.pop_front()
@@ -1052,12 +1283,36 @@ impl Driver {
 
     async fn run_step(&mut self, id: ChannelId, step: Step) {
         match step {
+            Step::BatchCommit {
+                checked,
+                member,
+                cancelled,
+            } => {
+                let config = Box::new(checked.get().clone());
+                let details = describe_interface(&config);
+                match self.listener.commit_config(id, *checked) {
+                    Ok(()) => {
+                        self.push(UiUpdate::ChannelReconfigured(id, details, config));
+                        if !cancelled {
+                            self.steps.entry(id).or_default().queue.push_front(Queued {
+                                step: Step::BatchStart(member),
+                                owner: self.owner.clone(),
+                            });
+                        }
+                    }
+                    Err(err) => member.complete(BatchStartResult::Failed(err.to_string())),
+                }
+            }
+            Step::BatchStart(member) => {
+                self.steps.entry(id).or_default().batch = Some(member);
+                self.start_step(id, false);
+            }
             Step::Start { report } => self.start_step(id, report),
-            Step::Stop => self.stop_step(id),
+            Step::Reopen => self.reopen_step(id),
             Step::StopIfLive => {
                 if matches!(
                     self.listener.state(id),
-                    Some(ChannelState::Running | ChannelState::Faulted)
+                    Some(ChannelState::Running | ChannelState::Faulted | ChannelState::Starting)
                 ) {
                     self.stop_step(id);
                 }
@@ -1065,11 +1320,11 @@ impl Driver {
             Step::StartIfDown => {
                 let state = self.listener.state(id);
                 if state != Some(ChannelState::Running) {
-                    self.steps
-                        .entry(id)
-                        .or_default()
-                        .queue
-                        .push_front(Step::Start { report: true });
+                    let start = Queued {
+                        step: Step::Start { report: true },
+                        owner: self.owner.clone(),
+                    };
+                    self.steps.entry(id).or_default().queue.push_front(start);
                     if state == Some(ChannelState::Faulted) {
                         self.stop_step(id);
                     }
@@ -1091,6 +1346,9 @@ impl Driver {
                 // Already stopped by the step before, so this does not wait.
                 let _ = self.listener.remove_channel(id).await;
                 self.channels.retain(|c| *c != id);
+                // Its id is never used again, so its newest Stop is not needed.
+                self.stopped_at.remove(&id);
+                self.updates.forget(id);
                 self.stream_cursors.remove(&id);
                 self.popouts.remove(&id);
                 self.push(UiUpdate::ChannelRemoved(id));
@@ -1107,8 +1365,10 @@ impl Driver {
     fn start_step(&mut self, id: ChannelId, report: bool) {
         match self.listener.begin_start(id) {
             Ok(ticket) => {
+                let owner = self.owner.clone();
                 let steps = self.steps.entry(id).or_default();
-                steps.running = true;
+                steps.opening = Some(ticket.op());
+                steps.owner = owner;
                 steps.report = report;
                 let done = self.done_tx.clone();
                 tokio::spawn(async move {
@@ -1116,7 +1376,11 @@ impl Driver {
                 });
             }
             Err(err) => {
-                self.steps.entry(id).or_default().started = false;
+                let steps = self.steps.entry(id).or_default();
+                steps.started = false;
+                if let Some(member) = steps.batch.take() {
+                    member.complete(BatchStartResult::Failed(err.to_string()));
+                }
                 if report {
                     self.push_channel_error(id, err);
                 }
@@ -1124,11 +1388,32 @@ impl Driver {
         }
     }
 
+    /// Begin a reconnect attempt's open, off the loop (ADR-052, §9.1). Its
+    /// failure is not shown on the Channel: its reconnect status says it.
+    fn reopen_step(&mut self, id: ChannelId) {
+        match self.listener.begin_reconnect(id) {
+            Ok(ticket) => {
+                let steps = self.steps.entry(id).or_default();
+                steps.opening = Some(ticket.op());
+                steps.owner = None;
+                steps.report = false;
+                let done = self.done_tx.clone();
+                tokio::spawn(async move {
+                    let _ = done.send(StepDone::Opened(Box::new(ticket.open().await)));
+                });
+            }
+            Err(_) => self.steps.entry(id).or_default().started = false,
+        }
+    }
+
     /// Begin a stop, and drain it off the loop (ADR-052).
     fn stop_step(&mut self, id: ChannelId) {
         match self.listener.begin_stop(id) {
             Ok(ticket) => {
-                self.steps.entry(id).or_default().running = true;
+                let owner = self.owner.clone();
+                let steps = self.steps.entry(id).or_default();
+                steps.draining = true;
+                steps.owner = owner;
                 let done = self.done_tx.clone();
                 tokio::spawn(async move {
                     let _ = done.send(StepDone::Drained(Box::new(ticket.drain().await)));
@@ -1141,27 +1426,52 @@ impl Driver {
     /// Land a step that ran off the loop (ADR-052).
     fn on_done(&mut self, done: StepDone) {
         match done {
+            StepDone::Batch(results, owner) => {
+                self.updates
+                    .send(UiUpdate::StartAllFinished(results), owner.as_ref());
+                (self.repaint)();
+            }
             StepDone::Opened(opened) => {
-                let id = opened.id();
+                let (id, op) = (opened.id(), opened.op());
+                // Landed either way, so what a withdrawn open opened is closed.
                 let result = self.listener.finish_start(*opened);
                 let steps = self.steps.entry(id).or_default();
-                steps.running = false;
+                if steps.opening != Some(op) {
+                    // Withdrawn by a Stop: refused on purpose, and not news.
+                    return;
+                }
+                steps.opening = None;
                 steps.started = result.is_ok();
+                if let Some(member) = steps.batch.take() {
+                    member.complete(match &result {
+                        Ok(_) => BatchStartResult::Started,
+                        Err(err) => BatchStartResult::Failed(err.to_string()),
+                    });
+                }
                 let report = steps.report;
+                // The open is the Start's last work: its command lets go here.
+                let owner = steps.owner.take();
                 if let Err(err) = result {
                     if report {
+                        let outer = std::mem::replace(&mut self.owner, owner);
                         self.push_channel_error(id, err);
+                        self.owner = outer;
                     }
                 }
             }
             StepDone::Drained(drained) => {
                 let id = drained.id();
                 self.listener.finish_stop(*drained);
-                self.steps.entry(id).or_default().running = false;
+                let steps = self.steps.entry(id).or_default();
+                steps.draining = false;
+                steps.owner = None;
             }
             StepDone::Profile(done) => {
                 self.profile_running = false;
+                let owner = self.profile_owner.take();
+                let outer = std::mem::replace(&mut self.owner, owner);
                 self.land_profile(*done);
+                self.owner = outer;
             }
         }
     }
@@ -1175,13 +1485,15 @@ impl Driver {
             }
             match self.profile_work.pop_front() {
                 None => return,
-                Some(ProfileTurn::Save(path)) => {
-                    self.workspace.push_back(WorkspaceStep::Save(path));
+                Some((ProfileTurn::Save(path), owner)) => {
+                    self.workspace.push_back((WorkspaceStep::Save(path), owner));
                 }
-                Some(ProfileTurn::Run(work)) => break work,
+                Some((ProfileTurn::Run(work), owner)) => break (work, owner),
             }
         };
+        let (work, owner) = work;
         self.profile_running = true;
+        self.profile_owner = owner;
         let done = self.done_tx.clone();
         let hook = self.file_hook();
         tokio::spawn(async move {
@@ -1233,15 +1545,20 @@ impl Driver {
     ) {
         self.supersede_queued_loads();
         self.queue_removal_of_all();
-        self.workspace.push_back(WorkspaceStep::Clear);
-        self.workspace.push_back(WorkspaceStep::Load {
+        self.queue_workspace(WorkspaceStep::Clear);
+        self.queue_workspace(WorkspaceStep::Load {
             profile: Box::new(profile),
             warnings,
             start,
         });
         if let Some(name) = resumed {
-            self.workspace.push_back(WorkspaceStep::Resumed(name));
+            self.queue_workspace(WorkspaceStep::Resumed(name));
         }
+    }
+
+    /// Queue a workspace change as work of the command being handled.
+    fn queue_workspace(&mut self, change: WorkspaceStep) {
+        self.workspace.push_back((change, self.owner.clone()));
     }
 
     /// Queue the reconnect attempts now due (§9.1): each a stop and a start,
@@ -1257,14 +1574,7 @@ impl Driver {
             });
         for attempt in attempts {
             let id = attempt.id();
-            self.queue(
-                id,
-                [
-                    Step::StopIfLive,
-                    Step::Start { report: false },
-                    Step::Reconnected(Box::new(attempt)),
-                ],
-            );
+            self.queue(id, [Step::Reopen, Step::Reconnected(Box::new(attempt))]);
         }
     }
 
@@ -1305,30 +1615,34 @@ impl Driver {
     /// first profile's in place (LG-4). A Save queued before it stays.
     fn supersede_queued_loads(&mut self) {
         let mut cancelled = Vec::new();
-        self.workspace.retain(|step| match step {
+        self.workspace.retain(|(step, owner)| match step {
             WorkspaceStep::Load { .. } => false,
             WorkspaceStep::Resumed(name) => {
-                cancelled.push(name.clone());
+                cancelled.push((name.clone(), owner.clone()));
                 false
             }
             WorkspaceStep::Clear | WorkspaceStep::Save(_) => true,
         });
-        for name in cancelled {
+        // Told to the resume that was replaced, as its last result.
+        for (name, owner) in cancelled {
+            let outer = std::mem::replace(&mut self.owner, owner);
             self.push(UiUpdate::ProfileError(format!(
                 "resuming \u{201C}{name}\u{201D} was replaced by a later request"
             )));
+            self.owner = outer;
         }
     }
 
     /// Land every step still running off the loop, starting no more, within
     /// the stop grace: an open still hanging then is abandoned.
-    async fn finish_in_flight(&mut self) {
+    async fn finish_in_flight(&mut self, deadline: Deadline) {
         for steps in self.steps.values_mut() {
             steps.queue.clear();
         }
-        let deadline = tokio::time::Instant::now() + Listener::STOP_GRACE;
-        while self.steps.values().any(|steps| steps.running) {
-            match tokio::time::timeout_at(deadline, self.done_rx.recv()).await {
+        // Opens still out are the shutdown's to withdraw; only stops already
+        // draining are waited for here, within the shutdown's one deadline.
+        while self.steps.values().any(|steps| steps.draining) {
+            match tokio::time::timeout(deadline.remaining(), self.done_rx.recv()).await {
                 // Profile file work that lands now changes nothing: the app is
                 // closing, and starting a teardown here would only delay it.
                 Ok(Some(StepDone::Profile(_))) => {}
@@ -1375,8 +1689,66 @@ impl Driver {
         }
     }
 
-    /// Apply one command. Returns `false` only for `Shutdown` (end the loop).
+    /// Take the Stops the window recorded (see [`command_lanes`]). Returns
+    /// `false` when Shutdown was among them (end the loop).
+    fn take_stops(&mut self, stops: Stops) -> bool {
+        if let Some(all) = stops.all {
+            self.all_stopped_at = self.all_stopped_at.max(all);
+            for id in self.channels.clone() {
+                self.stop_first(id, Step::StopIfLive, []);
+            }
+        }
+        for (id, seq) in stops.channels {
+            // Only registered Channels are kept, so the record is bounded by
+            // them and a removed Channel's entry goes with it; a Stop for an
+            // id the driver does not know changes nothing.
+            if !self.channels.contains(&id) {
+                continue;
+            }
+            let newest = self.stopped_at.entry(id).or_default();
+            *newest = (*newest).max(seq);
+            // A Stop overtakes the Starts sent before it, so the Channel may
+            // not have started yet, or a Stop all may be stopping it already.
+            self.stop_first(id, Step::StopIfLive, []);
+        }
+        !stops.shutdown
+    }
+
+    /// Whether a Start sent at `seq` for `id` was overtaken by a Stop sent
+    /// after it.
+    fn start_cancelled(&self, id: ChannelId, seq: Seq) -> bool {
+        let stopped = self.stopped_at.get(&id).copied().unwrap_or_default();
+        seq < stopped.max(self.all_stopped_at)
+    }
+
+    /// `start`, unless a Stop sent after `seq` cancelled it, which is
+    /// reported.
+    fn start_if_not_cancelled(&mut self, id: ChannelId, seq: Seq, start: bool) -> bool {
+        if start && self.start_cancelled(id, seq) {
+            self.push(UiUpdate::StartCancelled(id, StartCancelled::ByStop));
+            return false;
+        }
+        start
+    }
+
+    /// Apply one command as if sent after every other (tests drive the
+    /// driver directly with this).
+    #[cfg(test)]
     async fn handle(&mut self, cmd: UiCommand) -> bool {
+        self.handle_sent(Seq::after_all(), cmd, None).await
+    }
+
+    /// Apply one command, sent at `seq` holding `slot`. Everything it sets
+    /// going is its work, which holds the slot until it ends and its results
+    /// are read. Returns `false` only for `Shutdown` (end the loop).
+    async fn handle_sent(&mut self, seq: Seq, cmd: UiCommand, slot: Option<Slot>) -> bool {
+        let outer = self.owner.replace(self.updates.outcome(slot));
+        let go_on = self.handle_command(seq, cmd).await;
+        self.owner = outer;
+        go_on
+    }
+
+    async fn handle_command(&mut self, seq: Seq, cmd: UiCommand) -> bool {
         match cmd {
             UiCommand::AddChannel(config) => {
                 let name = config.name.as_str().to_string();
@@ -1400,28 +1772,62 @@ impl Driver {
             // own in order, and opens and drains run off this loop. A failure is
             // surfaced on the Channel (e.g. a bind "address in use"), rather than
             // leaving it Faulted with no explanation.
-            UiCommand::Start(id) => self.queue(id, [Step::Start { report: true }]),
-            UiCommand::Stop(id) => self.queue(id, [Step::Stop]),
+            UiCommand::Start(id) => {
+                if self.start_if_not_cancelled(id, seq, true) {
+                    self.queue(id, [Step::Start { report: true }]);
+                }
+            }
+            // A command sender routes these to the Stop lane; one reaching
+            // here is taken the same way.
+            UiCommand::Stop(id) => {
+                self.take_stops(Stops {
+                    channels: HashMap::from([(id, seq)]),
+                    ..Stops::default()
+                });
+            }
+            // A Channel already Stopped is skipped, so only a genuine problem
+            // surfaces as an error.
+            UiCommand::StopAll => {
+                self.take_stops(Stops {
+                    all: Some(seq),
+                    ..Stops::default()
+                });
+            }
             UiCommand::CommitAndStart { id, config, start } => {
+                let start = self.start_if_not_cancelled(id, seq, start);
                 if let Some(steps) = self.commit_steps(id, config, start) {
                     self.queue(id, steps);
                 }
             }
             UiCommand::StartAll(batch) => {
-                for (id, config) in batch {
-                    if let Some(steps) = self.commit_steps(id, Some(config), true) {
-                        self.queue(id, steps);
+                let ids: Vec<_> = batch.iter().map(|(id, _)| *id).collect();
+                let owner = self.owner.clone();
+                let done = self.done_tx.clone();
+                let members = batch::collect(batch.len(), move |outcomes| {
+                    let _ = done.send(StepDone::Batch(
+                        ids.into_iter().zip(outcomes).collect(),
+                        owner,
+                    ));
+                });
+                for ((id, config), member) in batch.into_iter().zip(members) {
+                    match check_channel(*config, &DefaultConfig::default()) {
+                        Ok(checked) => self.queue(
+                            id,
+                            [
+                                Step::StopIfLive,
+                                Step::BatchCommit {
+                                    checked: Box::new(checked),
+                                    member,
+                                    cancelled: self.start_cancelled(id, seq),
+                                },
+                            ],
+                        ),
+                        Err(errors) => member
+                            .complete(BatchStartResult::Failed(describe_channel_errors(&errors))),
                     }
                 }
             }
-            // A Channel already Stopped is skipped, so only a genuine problem
-            // surfaces as an error.
-            UiCommand::StopAll => {
-                for id in self.channels.clone() {
-                    self.queue(id, [Step::StopIfLive]);
-                }
-            }
-            UiCommand::RemoveChannel(id) => self.queue(id, [Step::StopIfLive, Step::Remove]),
+            UiCommand::RemoveChannel(id) => self.stop_first(id, Step::StopIfLive, [Step::Remove]),
             UiCommand::Rename(id, name) => match self.listener.rename(id, name.clone()) {
                 Ok(()) => {
                     self.push(UiUpdate::ChannelRenamed(id, name.as_str().to_string()));
@@ -1525,23 +1931,22 @@ impl Driver {
             // Profile file work runs off the loop, one piece at a time (see
             // `ProfileWork`).
             // After every load and step asked for before it (LG-4).
-            UiCommand::SaveProfile(path) => self.profile_work.push_back(ProfileTurn::Save(path)),
+            UiCommand::SaveProfile(path) => self.queue_profile(ProfileTurn::Save(path)),
             UiCommand::ForgetKept(index) => {
                 if index < self.kept.len() {
                     self.kept.remove(index);
                     self.push(UiUpdate::KeptChannels(self.kept_list()));
                 }
             }
-            UiCommand::LoadProfile(path) => self
-                .profile_work
-                .push_back(ProfileTurn::Run(ProfileWork::Load { path })),
-            UiCommand::CheckResume(path) => {
-                self.profile_work
-                    .push_back(ProfileTurn::Run(ProfileWork::CheckResume { path }));
+            UiCommand::LoadProfile(path) => {
+                self.queue_profile(ProfileTurn::Run(ProfileWork::Load { path }));
             }
-            UiCommand::Resume(path) => self
-                .profile_work
-                .push_back(ProfileTurn::Run(ProfileWork::Resume { path })),
+            UiCommand::CheckResume(path) => {
+                self.queue_profile(ProfileTurn::Run(ProfileWork::CheckResume { path }));
+            }
+            UiCommand::Resume(path) => {
+                self.queue_profile(ProfileTurn::Run(ProfileWork::Resume { path }));
+            }
             UiCommand::ListLocalAddresses => {
                 self.push(UiUpdate::LocalAddresses(local_addresses()));
             }
@@ -1570,11 +1975,15 @@ impl Driver {
             .filter_map(|id| self.listener.config(*id).cloned())
             .collect();
         profile.kept = self.kept.clone();
-        self.profile_work
-            .push_back(ProfileTurn::Run(ProfileWork::Save {
-                path,
-                profile: Box::new(profile),
-            }));
+        self.queue_profile(ProfileTurn::Run(ProfileWork::Save {
+            path,
+            profile: Box::new(profile),
+        }));
+    }
+
+    /// Queue profile file work as work of the command being handled.
+    fn queue_profile(&mut self, turn: ProfileTurn) {
+        self.profile_work.push_back((turn, self.owner.clone()));
     }
 
     /// Each kept channel's name and why it could not load, for the list.
@@ -1590,7 +1999,7 @@ impl Driver {
     fn new_profile(&mut self) {
         self.supersede_queued_loads();
         self.queue_removal_of_all();
-        self.workspace.push_back(WorkspaceStep::Clear);
+        self.queue_workspace(WorkspaceStep::Clear);
     }
 
     /// Say so when a line command was not taken in time. Any other refusal
@@ -1802,7 +2211,7 @@ impl Driver {
     /// Returns whether the update was actually enqueued — the stream-delta poll
     /// uses this to avoid advancing its cursor past bytes the UI never received.
     fn push(&self, update: UiUpdate) -> bool {
-        let sent = self.updates.send(update);
+        let sent = self.updates.send(update, self.owner.as_ref());
         (self.repaint)();
         sent
     }
@@ -1832,7 +2241,7 @@ impl Driver {
 /// A handle the egui App holds: the command sender, the update receiver, and the
 /// runtime thread's join handle (kept alive for the App's lifetime).
 pub struct BridgeHandle {
-    pub commands: Sender<UiCommand>,
+    pub commands: CommandSender,
     pub updates: UpdateReceiver,
     /// The runtime thread, taken and joined by [`shutdown_and_join`](Self::shutdown_and_join)
     /// on app exit. `Option` so it can be moved out of `&mut self` (in `on_exit`).
@@ -1877,7 +2286,7 @@ const UPDATE_CAPACITY: usize = 256;
 /// `repaint` is invoked whenever an update is pushed; the App passes
 /// `egui::Context::request_repaint` so a streaming source wakes the UI.
 pub fn spawn(repaint: impl Fn() + Send + 'static) -> anyhow::Result<BridgeHandle> {
-    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(COMMAND_CAPACITY);
+    let (cmd_tx, cmd_rx) = command_lanes(COMMAND_CAPACITY);
     let (upd_tx, upd_rx) = update_lanes(UPDATE_CAPACITY);
 
     // Built here, so a failure is this function's error. Built on the
@@ -1959,7 +2368,7 @@ mod tests {
         let mut listener = Listener::with_default_capacities();
         let events = listener.take_events().unwrap();
         listener.delay_opens_for_test(OPEN_TAKES);
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (cmd_tx, cmd_rx) = command_lanes(16);
         let (upd_tx, mut upd_rx) = update_lanes(4096);
         let handle =
             tokio::spawn(Driver::new(listener, events, cmd_rx, upd_tx, Box::new(|| {})).run());
@@ -2010,7 +2419,7 @@ mod tests {
         open_takes: Duration,
         n: usize,
     ) -> (
-        Sender<UiCommand>,
+        CommandSender,
         UpdateReceiver,
         Vec<ChannelId>,
         tokio::task::JoinHandle<()>,
@@ -2018,7 +2427,7 @@ mod tests {
         let mut listener = Listener::with_default_capacities();
         let events = listener.take_events().unwrap();
         listener.delay_opens_for_test(open_takes);
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (cmd_tx, cmd_rx) = command_lanes(16);
         let (upd_tx, mut upd_rx) = update_lanes(4096);
         let handle =
             tokio::spawn(Driver::new(listener, events, cmd_rx, upd_tx, Box::new(|| {})).run());
@@ -2035,6 +2444,182 @@ mod tests {
             });
         }
         (cmd_tx, upd_rx, ids, handle)
+    }
+
+    /// Read every update waiting, as the window does each frame, which also
+    /// reads past the markers that free result slots.
+    fn read_all(rx: &mut UpdateReceiver) -> Vec<UiUpdate> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    /// A command's result keeps its slot until the window has read past it,
+    /// and a command with no result frees its slot at once.
+    #[tokio::test]
+    async fn a_result_holds_its_slot_until_the_window_reads_past_it() {
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        let (_cmd_tx, cmd_rx) = command_lanes(4);
+        let (upd_tx, mut upd_rx) = update_lanes(64);
+        let mut driver = Driver::new(listener, events, cmd_rx, upd_tx, Box::new(|| {}));
+        let pool = super::super::result_slots::SlotPool::new(1);
+
+        let add = UiCommand::AddChannel(Box::new(udp_config(free_udp_port())));
+        driver
+            .handle_sent(Seq::default(), add, pool.try_take())
+            .await;
+        assert_eq!(pool.free(), 0, "the result is unread");
+        assert!(matches!(upd_rx.try_recv(), Ok(UiUpdate::ChannelAdded(..))));
+        assert_eq!(pool.free(), 0, "the window has not read past it yet");
+        assert!(upd_rx.try_recv().is_err());
+        assert_eq!(pool.free(), 1);
+
+        driver
+            .handle_sent(Seq::default(), UiCommand::Select(None), pool.try_take())
+            .await;
+        assert_eq!(pool.free(), 1, "nothing to read, so nothing held");
+        assert!(upd_rx.try_recv().is_err(), "and no message for it");
+    }
+
+    /// A Start's slot is held while its open is out, and freed when the
+    /// open lands Running, though a successful Start sends no result.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_holds_its_slot_until_its_open_lands() {
+        let (cmd_tx, mut upd_rx, ids, handle) = slow_driver(Duration::from_secs(10), 1).await;
+        read_all(&mut upd_rx);
+        let all = cmd_tx.free_slots();
+        cmd_tx.send(UiCommand::Start(ids[0])).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        read_all(&mut upd_rx);
+        assert_eq!(cmd_tx.free_slots(), all - 1, "the open is still out");
+        loop {
+            if let Some(UiUpdate::Event(RuntimeEvent::ChannelStarted(_))) = upd_rx.recv().await {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        read_all(&mut upd_rx);
+        assert_eq!(cmd_tx.free_slots(), all);
+        cmd_tx.send(UiCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+    }
+
+    /// A Start a Stop cancelled reports it as its own result, and then
+    /// frees its slot: the Stop, which has no slot, owns none of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_start_reports_through_its_own_slot() {
+        let (cmd_tx, mut upd_rx, ids, handle) = slow_driver(Duration::from_secs(30), 1).await;
+        read_all(&mut upd_rx);
+        let all = cmd_tx.free_slots();
+        cmd_tx.send(UiCommand::Start(ids[0])).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        cmd_tx.send(UiCommand::Stop(ids[0])).await.unwrap();
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(UiUpdate::StartCancelled(..)) = upd_rx.recv().await {
+                    break;
+                }
+            }
+        });
+        cancelled.await.expect("the cancelled Start is reported");
+        assert_eq!(cmd_tx.free_slots(), all - 1, "read, but not past");
+        read_all(&mut upd_rx);
+        assert_eq!(cmd_tx.free_slots(), all);
+        cmd_tx.send(UiCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+    }
+
+    /// A Load takes one slot for all it does — the removals, the Channels it
+    /// adds and what it reports — and frees it once all of it is read.
+    #[tokio::test]
+    async fn a_load_holds_one_slot_until_its_last_result_is_read() {
+        let (cmd_tx, mut upd_rx, _ids, handle) = slow_driver(Duration::ZERO, 1).await;
+        read_all(&mut upd_rx);
+        let all = cmd_tx.free_slots();
+        let mut profile = Profile::new("slots");
+        let mut a = udp_config(free_udp_port());
+        a.name = crate::core::ChannelName::new("A");
+        let mut b = udp_config(free_udp_port());
+        b.name = crate::core::ChannelName::new("B");
+        profile.channels = vec![a, b];
+        let path =
+            std::env::temp_dir().join(format!("listener-slots-{}.toml", uuid::Uuid::new_v4()));
+        profile.save(&path).unwrap();
+
+        cmd_tx
+            .send(UiCommand::LoadProfile(path.clone()))
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        loop {
+            let update = upd_rx.recv().await.unwrap();
+            assert!(cmd_tx.free_slots() >= all - 1, "the Load took one slot");
+            let loaded = matches!(update, UiUpdate::ProfileLoaded(_));
+            seen.push(update);
+            if loaded {
+                break;
+            }
+        }
+        assert!(seen
+            .iter()
+            .any(|u| matches!(u, UiUpdate::ChannelRemoved(_))));
+        assert_eq!(
+            seen.iter()
+                .filter(|u| matches!(u, UiUpdate::ChannelAdded(..)))
+                .count(),
+            2
+        );
+        assert_eq!(cmd_tx.free_slots(), all - 1, "not yet read past");
+        read_all(&mut upd_rx);
+        assert_eq!(cmd_tx.free_slots(), all);
+        let _ = std::fs::remove_file(&path);
+        cmd_tx.send(UiCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+    }
+
+    /// A structural result no command owns that is not an error is dropped
+    /// in a release build rather than put on the reliable lane, where no
+    /// slot would bound it. (A debug build stops on it first; this checks
+    /// what the release path does.)
+    #[test]
+    fn an_unowned_structural_result_never_reaches_the_reliable_lane() {
+        let (_tx, mut rx) = update_lanes(4);
+        assert!(!drop_unowned(&UiUpdate::ChannelRemoved(ChannelId::new())));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// An error no command owns, such as a Stop's, is kept as the newest for
+    /// its Channel, and forgotten when the Channel is removed.
+    #[tokio::test]
+    async fn an_unowned_error_is_kept_newest_and_forgotten_on_removal() {
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        let (_cmd_tx, cmd_rx) = command_lanes(4);
+        let (upd_tx, mut upd_rx) = update_lanes(64);
+        let mut driver = Driver::new(listener, events, cmd_rx, upd_tx, Box::new(|| {}));
+        driver
+            .handle(UiCommand::AddChannel(Box::new(udp_config(free_udp_port()))))
+            .await;
+        let Some(UiUpdate::ChannelAdded(id, ..)) = read_all(&mut upd_rx).into_iter().next() else {
+            panic!("the Channel was added");
+        };
+        for n in 0..50 {
+            driver.push_channel_error(id, format!("refused {n}"));
+        }
+        let read = read_all(&mut upd_rx);
+        assert!(
+            matches!(read.as_slice(), [UiUpdate::ChannelError(_, why)] if why == "refused 49"),
+            "{read:?}"
+        );
+
+        driver.push_channel_error(id, "unread");
+        driver.owner = Some(driver.updates.outcome(None));
+        driver.run_step(id, Step::Remove).await;
+        driver.owner = None;
+        let read = read_all(&mut upd_rx);
+        assert!(
+            matches!(read.as_slice(), [UiUpdate::ChannelRemoved(_)]),
+            "{read:?}"
+        );
     }
 
     /// LG-4: while a start held the workspace, a second Load queued a second
@@ -2091,26 +2676,510 @@ mod tests {
         let _ = std::fs::remove_file(&saved);
     }
 
-    /// ADR-052: a Stop sent while the Channel is still starting waits its
-    /// turn, then runs, so the Channel ends Stopped rather than refusing it.
+    /// Step 4: a Stop sent while the Channel is still starting does not wait
+    /// behind it. The open is withdrawn and never runs, a Start queued behind
+    /// it is dropped, and the Channel lands Stopped at the Stop's deadline,
+    /// since the open is still out. Nothing is reported as an error.
     #[tokio::test(start_paused = true)]
-    async fn a_stop_during_a_slow_start_runs_once_the_start_lands() {
+    async fn a_stop_during_a_slow_start_withdraws_it_and_drops_queued_starts() {
         let (cmd_tx, mut upd_rx, ids, handle) = slow_driver(Duration::from_secs(10), 1).await;
         let id = ids[0];
+        let asked = tokio::time::Instant::now();
+        cmd_tx.send(UiCommand::Start(id)).await.unwrap();
+        // Let the first Start's open begin, so the Stop finds it out.
+        tokio::time::sleep(Duration::from_millis(10)).await;
         cmd_tx.send(UiCommand::Start(id)).await.unwrap();
         cmd_tx.send(UiCommand::Stop(id)).await.unwrap();
-        let mut seen = Vec::new();
-        while seen.len() < 2 {
+        let mut cancelled = 0;
+        loop {
             match upd_rx.recv().await.expect("the driver keeps running") {
-                UiUpdate::Event(RuntimeEvent::ChannelStarted(_)) => seen.push("started"),
-                UiUpdate::Event(RuntimeEvent::ChannelStopped(_)) => seen.push("stopped"),
-                UiUpdate::ChannelError(_, why) => panic!("the stop was refused: {why}"),
+                UiUpdate::StartCancelled(_, StartCancelled::ByStop) => cancelled += 1,
+                UiUpdate::Event(RuntimeEvent::ChannelStarted(_)) => panic!("a withdrawn open ran"),
+                UiUpdate::Event(RuntimeEvent::ChannelStopped(_)) => break,
+                UiUpdate::ChannelError(_, why) => panic!("an error was shown: {why}"),
                 _ => {}
             }
         }
-        assert_eq!(seen, ["started", "stopped"]);
+        assert!(asked.elapsed() <= Listener::STOP_GRACE + Duration::from_millis(100));
+        assert_eq!(cancelled, 2, "the open withdrawn and the Start queued");
+        // The withdrawn open lands at 10 s; nothing starts after it.
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        while let Ok(update) = upd_rx.try_recv() {
+            if let UiUpdate::Event(RuntimeEvent::ChannelStarted(_)) = update {
+                panic!("the queued Start ran after the Stop");
+            }
+        }
         cmd_tx.send(UiCommand::Shutdown).await.unwrap();
         handle.await.unwrap();
+    }
+
+    /// An open a Stop withdrew no longer holds up the Channel's steps: once
+    /// the Stop lands, the Channel can be removed at once, without waiting
+    /// for the withdrawn open, which here takes 30 s, to come back.
+    #[tokio::test(start_paused = true)]
+    async fn a_withdrawn_open_does_not_hold_up_later_steps() {
+        let (cmd_tx, mut upd_rx, ids, handle) = slow_driver(Duration::from_secs(30), 1).await;
+        let id = ids[0];
+        cmd_tx.send(UiCommand::Start(id)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        cmd_tx.send(UiCommand::Stop(id)).await.unwrap();
+        loop {
+            if let UiUpdate::Event(RuntimeEvent::ChannelStopped(_)) = upd_rx.recv().await.unwrap() {
+                break;
+            }
+        }
+        let asked = tokio::time::Instant::now();
+        cmd_tx.send(UiCommand::RemoveChannel(id)).await.unwrap();
+        loop {
+            if let UiUpdate::ChannelRemoved(_) = upd_rx.recv().await.unwrap() {
+                break;
+            }
+        }
+        assert!(
+            asked.elapsed() < Duration::from_secs(1),
+            "the removal waited {:?} for the withdrawn open",
+            asked.elapsed()
+        );
+        cmd_tx.send(UiCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+    }
+
+    /// A Stop cancels only the Starts sent before it: one sent after it runs,
+    /// and nothing is reported cancelled.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_sent_after_a_stop_runs() {
+        let (cmd_tx, mut upd_rx, ids, handle) = slow_driver(Duration::from_millis(1), 1).await;
+        let id = ids[0];
+        cmd_tx.send(UiCommand::Stop(id)).await.unwrap();
+        cmd_tx.send(UiCommand::Start(id)).await.unwrap();
+        loop {
+            match upd_rx.recv().await.expect("the driver keeps running") {
+                UiUpdate::Event(RuntimeEvent::ChannelStarted(_)) => break,
+                UiUpdate::StartCancelled(..) => panic!("a Start sent after the Stop was cancelled"),
+                UiUpdate::ChannelError(_, why) => panic!("an error was shown: {why}"),
+                _ => {}
+            }
+        }
+        cmd_tx.send(UiCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+    }
+
+    /// Stop all cancels every Start sent before it, in a batch or alone,
+    /// once each.
+    #[tokio::test(start_paused = true)]
+    async fn stop_all_cancels_the_starts_sent_before_it() {
+        let (cmd_tx, mut upd_rx, ids, handle) = slow_driver(Duration::from_secs(10), 2).await;
+        cmd_tx
+            .send(UiCommand::StartAll(
+                ids.iter()
+                    .map(|id| (*id, Box::new(udp_config(free_udp_port()))))
+                    .collect(),
+            ))
+            .await
+            .unwrap();
+        cmd_tx.send(UiCommand::StopAll).await.unwrap();
+        let mut cancelled = HashMap::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout_at(deadline, upd_rx.recv()).await {
+                Ok(Some(UiUpdate::StartAllFinished(results))) => {
+                    for (id, result) in results {
+                        assert_eq!(result, MemberOutcome::Cancelled);
+                        *cancelled.entry(id).or_insert(0) += 1;
+                    }
+                }
+                Ok(Some(UiUpdate::StartCancelled(..))) => {
+                    panic!("batch emitted an individual cancellation")
+                }
+                Ok(Some(UiUpdate::Event(RuntimeEvent::ChannelStarted(_)))) => {
+                    panic!("a Start sent before Stop all ran")
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        assert_eq!(cancelled, ids.iter().map(|id| (*id, 1)).collect());
+        cmd_tx.send(UiCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_reports_success_failure_and_repeated_inputs_in_order() {
+        let (tx, mut rx, ids, handle) = slow_driver(Duration::from_millis(1), 2).await;
+        let unknown = ChannelId::new();
+        let inputs = [ids[0], unknown, ids[0], ids[1]];
+        tx.send(UiCommand::StartAll(
+            inputs
+                .iter()
+                .map(|id| (*id, Box::new(udp_config(free_udp_port()))))
+                .collect(),
+        ))
+        .await
+        .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let UiUpdate::StartAllFinished(result) = rx.recv().await.unwrap() {
+                    break result;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.iter().map(|(id, _)| *id).collect::<Vec<_>>(), inputs);
+        for (index, (_, outcome)) in result.iter().enumerate() {
+            if index == 1 {
+                assert!(matches!(
+                    outcome,
+                    MemberOutcome::Completed(BatchStartResult::Failed(_))
+                ));
+            } else {
+                assert_eq!(
+                    *outcome,
+                    MemberOutcome::Completed(BatchStartResult::Started)
+                );
+            }
+        }
+        tx.send(UiCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+    }
+
+    /// A member whose Start is refused at admission settles as Failed, so the
+    /// aggregate still finishes. Two channels on one fixed port: whichever
+    /// opens first holds the port for its run, and the other is refused.
+    #[tokio::test(start_paused = true)]
+    async fn batch_member_refused_at_admission_settles_failed() {
+        let (tx, mut rx, ids, handle) = slow_driver(Duration::from_millis(1), 2).await;
+        let mut config = udp_config(free_udp_port());
+        if let InterfaceConfig::Udp(udp) = &mut config.interface {
+            udp.shared_port = false;
+        }
+        tx.send(UiCommand::StartAll(
+            ids.iter()
+                .map(|id| (*id, Box::new(config.clone())))
+                .collect(),
+        ))
+        .await
+        .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let UiUpdate::StartAllFinished(result) = rx.recv().await.unwrap() {
+                    break result;
+                }
+            }
+        })
+        .await
+        .expect("the aggregate finished");
+        let started = result
+            .iter()
+            .filter(|(_, r)| *r == MemberOutcome::Completed(BatchStartResult::Started))
+            .count();
+        let refused: Vec<_> = result
+            .iter()
+            .filter_map(|(_, r)| match r {
+                MemberOutcome::Completed(BatchStartResult::Failed(why)) => Some(why),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, 1, "{result:?}");
+        assert_eq!(refused.len(), 1, "{result:?}");
+        assert!(refused[0].contains("127.0.0.1"), "{}", refused[0]);
+        tx.send(UiCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_uses_one_slot_through_cancel_and_unread_aggregate() {
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        let hold = listener.hold_opens_for_test();
+        let config = udp_config(free_udp_port());
+        let id =
+            listener.add_channel(check_channel(config.clone(), &DefaultConfig::default()).unwrap());
+        let (_tx, commands) = command_lanes(1);
+        let (updates, mut rx) = update_lanes(64);
+        let mut driver = Driver::new(listener, events, commands, updates, Box::new(|| {}));
+        driver.channels.push(id);
+        let pool = super::super::result_slots::SlotPool::new(1);
+        driver
+            .handle_sent(
+                Seq::default(),
+                UiCommand::StartAll(vec![(id, Box::new(config))]),
+                pool.try_take(),
+            )
+            .await;
+        driver.pump().await;
+        assert!(driver.steps[&id].opening.is_some());
+        assert_eq!(pool.free(), 0);
+        assert!(pool.try_take().is_none());
+        driver.stop_first(id, Step::StopIfLive, []);
+        let done = driver.done_rx.recv().await.unwrap();
+        assert!(matches!(done, StepDone::Batch(..)));
+        driver.on_done(done);
+        assert_eq!(pool.free(), 0, "unread aggregate owns the only slot");
+        let results = read_all(&mut rx);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|u| matches!(u, UiUpdate::StartAllFinished(_)))
+                .count(),
+            1
+        );
+        assert!(!results
+            .iter()
+            .any(|u| matches!(u, UiUpdate::StartCancelled(..))));
+        assert!(results.iter().any(|u| matches!(u, UiUpdate::StartAllFinished(r) if r == &vec![(id, MemberOutcome::Cancelled)])));
+        assert_eq!(pool.free(), 1);
+        hold.add_permits(1);
+        // Late physical completion must not publish a second member outcome.
+        for _ in 0..2 {
+            let done = tokio::time::timeout(Duration::from_secs(5), driver.done_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            driver.on_done(done);
+        }
+        assert!(!read_all(&mut rx)
+            .iter()
+            .any(|u| matches!(u, UiUpdate::StartAllFinished(_))));
+        assert_eq!(driver.listener.state(id), Some(ChannelState::Stopped));
+    }
+
+    // A real withdrawn open releases its physical claim before its result is
+    // delivered. Hold that old delivery while a new batch opens the same id.
+    #[tokio::test(start_paused = true)]
+    async fn batch_old_open_cannot_settle_new_member_on_same_channel() {
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        let hold = listener.hold_opens_for_test();
+        let config = udp_config(free_udp_port());
+        let id =
+            listener.add_channel(check_channel(config.clone(), &DefaultConfig::default()).unwrap());
+        let (_tx, commands) = command_lanes(2);
+        let (updates, mut rx) = update_lanes(64);
+        let mut driver = Driver::new(listener, events, commands, updates, Box::new(|| {}));
+        driver.channels.push(id);
+        let pool = super::super::result_slots::SlotPool::new(2);
+        driver
+            .handle_sent(
+                Seq::default(),
+                UiCommand::StartAll(vec![(id, Box::new(config.clone()))]),
+                pool.try_take(),
+            )
+            .await;
+        driver.pump().await;
+        let old_op = driver.steps[&id].opening.unwrap();
+        driver.stop_first(id, Step::StopIfLive, []);
+        hold.add_permits(1);
+        let mut late = None;
+        for _ in 0..3 {
+            let done = tokio::time::timeout(Duration::from_secs(5), driver.done_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match done {
+                StepDone::Opened(_) => late = Some(done),
+                other => driver.on_done(other),
+            }
+        }
+        driver.pump().await;
+        assert_eq!(driver.listener.state(id), Some(ChannelState::Stopped));
+        read_all(&mut rx);
+        driver
+            .handle_sent(
+                Seq::default(),
+                UiCommand::StartAll(vec![(id, Box::new(config))]),
+                pool.try_take(),
+            )
+            .await;
+        driver.pump().await;
+        let new_op = driver.steps[&id].opening.unwrap();
+        assert_ne!(old_op, new_op);
+        driver.on_done(late.unwrap());
+        assert_eq!(
+            driver.steps[&id].opening,
+            Some(new_op),
+            "old delivery erased the new operation"
+        );
+        assert!(
+            driver.steps[&id].batch.is_some(),
+            "old delivery settled the new member"
+        );
+        assert!(!read_all(&mut rx)
+            .iter()
+            .any(|u| matches!(u, UiUpdate::StartAllFinished(_))));
+        hold.add_permits(1);
+        for _ in 0..2 {
+            let done = tokio::time::timeout(Duration::from_secs(5), driver.done_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            driver.on_done(done);
+        }
+        let results = read_all(&mut rx);
+        assert!(results.iter().any(|u| matches!(u, UiUpdate::StartAllFinished(r) if r == &vec![(id, MemberOutcome::Completed(BatchStartResult::Started))])));
+        assert_eq!(pool.free(), 2);
+        driver.listener.stop(id).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_invalid_configuration_does_not_commit_or_start() {
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        let config = udp_config(free_udp_port());
+        let id =
+            listener.add_channel(check_channel(config.clone(), &DefaultConfig::default()).unwrap());
+        let mut invalid = config.clone();
+        let InterfaceConfig::Udp(ref mut udp) = invalid.interface else {
+            unreachable!()
+        };
+        udp.bind_address = "not an IP address".into();
+        assert!(check_channel(invalid.clone(), &DefaultConfig::default()).is_err());
+        let (_tx, commands) = command_lanes(1);
+        let (updates, mut rx) = update_lanes(64);
+        let mut driver = Driver::new(listener, events, commands, updates, Box::new(|| {}));
+        driver.channels.push(id);
+        driver
+            .handle(UiCommand::StartAll(vec![(id, Box::new(invalid))]))
+            .await;
+        driver.pump().await;
+        let done = driver.done_rx.recv().await.unwrap();
+        driver.on_done(done);
+        let results = read_all(&mut rx);
+        assert_eq!(results.len(), 1);
+        assert!(
+            matches!(&results[0], UiUpdate::StartAllFinished(r) if matches!(&r[0].1, MemberOutcome::Completed(BatchStartResult::Failed(_))))
+        );
+        assert_eq!(driver.listener.state(id), Some(ChannelState::Stopped));
+        assert_eq!(
+            driver.listener.config(id).unwrap().interface,
+            config.interface
+        );
+        assert!(driver.steps.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_gui_disconnect_does_not_cancel_open_or_leak_slot() {
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        let hold = listener.hold_opens_for_test();
+        let config = udp_config(free_udp_port());
+        let id =
+            listener.add_channel(check_channel(config.clone(), &DefaultConfig::default()).unwrap());
+        let (_tx, commands) = command_lanes(1);
+        let (updates, rx) = update_lanes(64);
+        let mut driver = Driver::new(listener, events, commands, updates, Box::new(|| {}));
+        driver.channels.push(id);
+        let pool = super::super::result_slots::SlotPool::new(1);
+        driver
+            .handle_sent(
+                Seq::default(),
+                UiCommand::StartAll(vec![(id, Box::new(config))]),
+                pool.try_take(),
+            )
+            .await;
+        driver.pump().await;
+        drop(rx);
+        assert_eq!(driver.listener.state(id), Some(ChannelState::Starting));
+        hold.add_permits(1);
+        for _ in 0..2 {
+            let done = tokio::time::timeout(Duration::from_secs(5), driver.done_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            driver.on_done(done);
+        }
+        assert_eq!(driver.listener.state(id), Some(ChannelState::Running));
+        assert_eq!(
+            pool.free(),
+            1,
+            "undeliverable aggregate leaked its result slot"
+        );
+        driver.listener.stop(id).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_during_driver_reconnect_discards_late_success_and_retry_event() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut config = udp_config(socket.local_addr().unwrap().port());
+        config.reconnect = ReconnectPolicy { enabled: true };
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        listener.set_reconnect_backoff_for_test(crate::retry::Backoff {
+            first: Duration::ZERO,
+            max: Duration::ZERO,
+        });
+        let id = listener.add_channel(check_channel(config, &DefaultConfig::default()).unwrap());
+        assert!(listener.start(id).await.is_err());
+        drop(socket);
+        let hold = listener.hold_opens_for_test();
+        let (_tx, commands) = command_lanes(1);
+        let (updates, mut rx) = update_lanes(64);
+        let mut driver = Driver::new(listener, events, commands, updates, Box::new(|| {}));
+        driver.channels.push(id);
+        driver.queue_reconnects();
+        driver.queue_reconnects();
+        driver.pump().await;
+        assert!(driver.steps[&id].opening.is_some());
+        driver.stop_first(id, Step::StopIfLive, []);
+        assert!(!driver.steps[&id]
+            .queue
+            .iter()
+            .any(|q| matches!(q.step, Step::Reconnected(_))));
+        hold.add_permits(1);
+        for _ in 0..2 {
+            let done = tokio::time::timeout(Duration::from_secs(5), driver.done_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            driver.on_done(done);
+        }
+        driver.pump().await;
+        driver.queue_reconnects();
+        assert_eq!(driver.listener.state(id), Some(ChannelState::Stopped));
+        assert!(!driver.steps.contains_key(&id));
+        while let Ok(event) = driver.events.try_recv() {
+            assert!(!matches!(
+                event,
+                RuntimeEvent::ChannelReconnected(_) | RuntimeEvent::ChannelStarted(_)
+            ));
+        }
+        assert!(!read_all(&mut rx)
+            .iter()
+            .any(|u| matches!(u, UiUpdate::StartCancelled(..))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_batch_publishes_one_terminal_result() {
+        let (tx, mut rx, _, handle) = slow_driver(Duration::from_millis(1), 0).await;
+        tx.send(UiCommand::StartAll(Vec::new())).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let UiUpdate::StartAllFinished(result) = rx.recv().await.unwrap() {
+                    break result;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(result.is_empty());
+        tx.send(UiCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+    }
+
+    /// Shutdown with an open still out spends one stop deadline in all, not
+    /// one for the open and another for the shutdown. (Ported from A.)
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_with_a_slow_open_uses_one_stop_deadline() {
+        let (cmd_tx, _upd_rx, ids, handle) = slow_driver(Duration::from_secs(10), 1).await;
+        let asked = tokio::time::Instant::now();
+        cmd_tx.send(UiCommand::Start(ids[0])).await.unwrap();
+        cmd_tx.send(UiCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+        assert!(
+            asked.elapsed() <= Listener::STOP_GRACE + Duration::from_millis(100),
+            "shutdown restarted the stop deadline: {:?}",
+            asked.elapsed()
+        );
     }
 
     /// ADR-052: Channels do not wait on each other. Two starts that each take
@@ -2185,7 +3254,7 @@ mod tests {
         }
         let mut listener = Listener::with_default_capacities();
         let events = listener.take_events().unwrap();
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(8);
+        let (cmd_tx, cmd_rx) = command_lanes(8);
         let (upd_tx, mut upd_rx) = update_lanes(64);
         let handle =
             tokio::spawn(Driver::new(listener, events, cmd_rx, upd_tx, Box::new(|| {})).run());
@@ -2204,13 +3273,13 @@ mod tests {
     /// A running driver with one UDP Channel added: the command sender, the
     /// update receiver, the Channel's id and port, and the driver task.
     async fn popout_driver() -> (
-        Sender<UiCommand>,
+        CommandSender,
         UpdateReceiver,
         ChannelId,
         u16,
         tokio::task::JoinHandle<()>,
     ) {
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (cmd_tx, cmd_rx) = command_lanes(16);
         let (upd_tx, mut upd_rx) = update_lanes(256);
         let mut listener = Listener::with_default_capacities();
         let events = listener.take_events().unwrap();
@@ -2343,7 +3412,7 @@ mod tests {
     async fn the_popout_set_drops_unknown_and_removed_channels() {
         let mut listener = Listener::with_default_capacities();
         let events = listener.take_events().unwrap();
-        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(4);
+        let (_cmd_tx, cmd_rx) = command_lanes(4);
         let (upd_tx, _upd_rx) = update_lanes(64);
         let mut driver = Driver::new(listener, events, cmd_rx, upd_tx, Box::new(|| {}));
         driver
@@ -2362,11 +3431,33 @@ mod tests {
         assert!(driver.popouts.is_empty());
     }
 
+    /// The driver's record of Stops holds only registered Channels: a Stop
+    /// for an unknown id is not kept, and a removed Channel's entry goes.
+    #[tokio::test]
+    async fn the_stop_record_holds_only_registered_channels() {
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        let (_cmd_tx, cmd_rx) = command_lanes(4);
+        let (upd_tx, _upd_rx) = update_lanes(64);
+        let mut driver = Driver::new(listener, events, cmd_rx, upd_tx, Box::new(|| {}));
+        driver
+            .handle(UiCommand::AddChannel(Box::new(udp_config(free_udp_port()))))
+            .await;
+        let id = driver.channels[0];
+        let unknown = ChannelId::new();
+        driver.handle(UiCommand::Stop(unknown)).await;
+        driver.handle(UiCommand::Stop(id)).await;
+        assert_eq!(driver.stopped_at.keys().collect::<Vec<_>>(), vec![&id]);
+        driver.handle(UiCommand::RemoveChannel(id)).await;
+        driver.pump().await;
+        assert!(driver.stopped_at.is_empty());
+    }
+
     /// The driver translates commands into runtime calls, forwards lifecycle events,
     /// and pushes snapshots — end to end over a loopback UDP channel.
     #[tokio::test]
     async fn driver_adds_starts_reports_and_snapshots_a_channel() {
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (cmd_tx, cmd_rx) = command_lanes(16);
         let (upd_tx, mut upd_rx) = update_lanes(64);
 
         let mut listener = Listener::with_default_capacities();
@@ -2450,7 +3541,7 @@ mod tests {
     /// to the UI instead of leaving the channel Faulted with no explanation.
     #[tokio::test]
     async fn starting_two_channels_on_one_udp_port_reports_the_conflict() {
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (cmd_tx, cmd_rx) = command_lanes(16);
         let (upd_tx, mut upd_rx) = update_lanes(64);
         let mut listener = Listener::with_default_capacities();
         let events = listener.take_events().unwrap();
@@ -2533,7 +3624,7 @@ mod tests {
                 .expect("driver update timed out")
                 .expect("update stream closed")
         }
-        async fn save(cmd_tx: &mpsc::Sender<UiCommand>, rx: &mut UpdateReceiver) -> Profile {
+        async fn save(cmd_tx: &CommandSender, rx: &mut UpdateReceiver) -> Profile {
             let path = temp_profile_path();
             cmd_tx
                 .send(UiCommand::SaveProfile(path.clone()))
@@ -2563,7 +3654,7 @@ mod tests {
         let path = temp_profile_path();
         profile.save(&path).unwrap();
 
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (cmd_tx, cmd_rx) = command_lanes(16);
         let (upd_tx, mut upd_rx) = update_lanes(64);
         let mut listener = Listener::with_default_capacities();
         let events = listener.take_events().unwrap();
@@ -2618,7 +3709,7 @@ mod tests {
         let path = temp_profile_path();
 
         // First driver: add two channels, then save.
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (cmd_tx, cmd_rx) = command_lanes(16);
         let (upd_tx, mut upd_rx) = update_lanes(64);
         let mut listener = Listener::with_default_capacities();
         let events = listener.take_events().unwrap();
@@ -2684,7 +3775,7 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
 
         // Second, fresh driver: load the saved profile; the channels come back.
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (cmd_tx, cmd_rx) = command_lanes(16);
         let (upd_tx, mut upd_rx) = update_lanes(64);
         let mut listener = Listener::with_default_capacities();
         let events = listener.take_events().unwrap();
@@ -2807,7 +3898,7 @@ mod tests {
         std::fs::write(recordings.join(crate::record::DESTINATION_MARKER), "").unwrap();
         let path = resume_profile(&recordings);
 
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (cmd_tx, cmd_rx) = command_lanes(16);
         let (upd_tx, mut upd_rx) = update_lanes(64);
         let mut listener = Listener::with_default_capacities();
         let events = listener.take_events().unwrap();
@@ -2847,7 +3938,7 @@ mod tests {
                 .expect("update stream closed")
         }
 
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (cmd_tx, cmd_rx) = command_lanes(16);
         let (upd_tx, mut upd_rx) = update_lanes(64);
         let mut listener = Listener::with_default_capacities();
         let events = listener.take_events().unwrap();
@@ -2907,7 +3998,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("listener-dup-{}.toml", uuid::Uuid::new_v4()));
         profile.save(&path).unwrap();
 
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (cmd_tx, cmd_rx) = command_lanes(16);
         let (upd_tx, mut upd_rx) = update_lanes(64);
         let mut listener = Listener::with_default_capacities();
         let events = listener.take_events().unwrap();
@@ -3029,14 +4120,14 @@ mod tests {
     async fn driver_with_file_hook(
         file_hook: FileHook,
     ) -> (
-        Sender<UiCommand>,
+        CommandSender,
         UpdateReceiver,
         ChannelId,
         tokio::task::JoinHandle<()>,
     ) {
         let mut listener = Listener::with_default_capacities();
         let events = listener.take_events().unwrap();
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (cmd_tx, cmd_rx) = command_lanes(16);
         let (upd_tx, mut upd_rx) = update_lanes(4096);
         let mut driver = Driver::new(listener, events, cmd_rx, upd_tx, Box::new(|| {}));
         driver.file_hook = file_hook;
@@ -3187,7 +4278,7 @@ mod tests {
     /// Dropping the command sender ends the driver (the App closed).
     #[tokio::test]
     async fn dropping_the_command_sender_stops_the_driver() {
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<UiCommand>(4);
+        let (cmd_tx, cmd_rx) = command_lanes(4);
         let (upd_tx, _upd_rx) = update_lanes(16);
         let mut listener = Listener::with_default_capacities();
         let events = listener.take_events().unwrap();
@@ -3213,7 +4304,7 @@ mod tests {
                 .expect("update stream closed")
         }
 
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (cmd_tx, cmd_rx) = command_lanes(16);
         let (upd_tx, mut upd_rx) = update_lanes(64);
         let mut listener = Listener::with_default_capacities();
         let events = listener.take_events().unwrap();
@@ -3275,7 +4366,7 @@ mod tests {
     /// the reasons on the Channel, and the stored config still the old one.
     #[tokio::test]
     async fn a_commit_that_fails_the_check_queues_nothing() {
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (cmd_tx, cmd_rx) = command_lanes(16);
         let (upd_tx, mut upd_rx) = update_lanes(64);
         let mut listener = Listener::with_default_capacities();
         let events = listener.take_events().unwrap();
@@ -3339,27 +4430,27 @@ mod tests {
         let (tx, mut rx) = update_lanes(1);
         let id = ChannelId::new();
         let telemetry = || UiUpdate::ControlLines(id, SerialControlLines::default());
-        assert!(tx.send(telemetry()), "the first periodic update fits");
+        assert!(tx.send_test(telemetry()), "the first periodic update fits");
         assert!(
-            !tx.send(telemetry()),
+            !tx.send_test(telemetry()),
             "a periodic update past capacity is dropped"
         );
 
         let config = udp_config(10110);
-        assert!(tx.send(UiUpdate::ChannelAdded(
+        assert!(tx.send_test(UiUpdate::ChannelAdded(
             id,
             "A".into(),
             "details".into(),
             Box::new(config.clone())
         )));
-        assert!(tx.send(UiUpdate::ChannelReconfigured(
+        assert!(tx.send_test(UiUpdate::ChannelReconfigured(
             id,
             "details".into(),
             Box::new(config)
         )));
-        assert!(tx.send(UiUpdate::ChannelRenamed(id, "B".into())));
-        assert!(tx.send(UiUpdate::ChannelRemoved(id)));
-        assert!(tx.send(UiUpdate::ProfileError("x".into())));
+        assert!(tx.send_test(UiUpdate::ChannelRenamed(id, "B".into())));
+        assert!(tx.send_test(UiUpdate::ChannelRemoved(id)));
+        assert!(tx.send_test(UiUpdate::ProfileError("x".into())));
 
         let mut kinds = Vec::new();
         while let Ok(update) = rx.try_recv() {
@@ -3394,8 +4485,8 @@ mod tests {
         let id = ChannelId::new();
         // Telemetry is queued first, yet must not be applied ahead of the
         // ChannelAdded it refers to.
-        assert!(tx.send(UiUpdate::ControlLines(id, SerialControlLines::default())));
-        assert!(tx.send(UiUpdate::ChannelAdded(
+        assert!(tx.send_test(UiUpdate::ControlLines(id, SerialControlLines::default())));
+        assert!(tx.send_test(UiUpdate::ChannelAdded(
             id,
             "A".into(),
             "details".into(),
@@ -3410,8 +4501,8 @@ mod tests {
     async fn waiting_for_an_update_also_prefers_the_reliable_lane() {
         let (tx, mut rx) = update_lanes(8);
         let id = ChannelId::new();
-        assert!(tx.send(UiUpdate::ControlLines(id, SerialControlLines::default())));
-        assert!(tx.send(UiUpdate::ChannelRemoved(id)));
+        assert!(tx.send_test(UiUpdate::ControlLines(id, SerialControlLines::default())));
+        assert!(tx.send_test(UiUpdate::ChannelRemoved(id)));
         assert!(matches!(rx.recv().await, Some(UiUpdate::ChannelRemoved(_))));
         assert!(matches!(rx.recv().await, Some(UiUpdate::ControlLines(..))));
         drop(tx);
@@ -3462,14 +4553,14 @@ mod tests {
         let (tx, mut rx) = update_lanes(8);
         let mut state = AppState::default();
         let id = ChannelId::new();
-        assert!(tx.send(UiUpdate::ChannelAdded(
+        assert!(tx.send_test(UiUpdate::ChannelAdded(
             id,
             "A".into(),
             "details".into(),
             Box::new(udp_config(10110))
         )));
-        assert!(tx.send(running_stats(id)));
-        assert!(tx.send(UiUpdate::Event(RuntimeEvent::ChannelStopped(id))));
+        assert!(tx.send_test(running_stats(id)));
+        assert!(tx.send_test(UiUpdate::Event(RuntimeEvent::ChannelStopped(id))));
         while let Ok(update) = rx.try_recv() {
             state.apply(update);
         }
@@ -3493,7 +4584,7 @@ mod tests {
             assert!(UiUpdate::Event(event.clone()).is_periodic(), "{event:?}");
             // Only the first fits the one-slot periodic lane; none may reach
             // the unbounded lane, so the rest are dropped.
-            tx.send(UiUpdate::Event(event));
+            tx.send_test(UiUpdate::Event(event));
         }
         let mut received = 0;
         while rx.try_recv().is_ok() {
@@ -3506,14 +4597,14 @@ mod tests {
     fn a_full_periodic_queue_drops_events_and_telemetry_but_not_structural_results() {
         let (tx, mut rx) = update_lanes(1);
         let id = ChannelId::new();
-        assert!(tx.send(running_stats(id)));
-        assert!(!tx.send(running_stats(id)), "telemetry is dropped");
+        assert!(tx.send_test(running_stats(id)));
+        assert!(!tx.send_test(running_stats(id)), "telemetry is dropped");
         assert!(
-            !tx.send(UiUpdate::Event(RuntimeEvent::ChannelStopped(id))),
+            !tx.send_test(UiUpdate::Event(RuntimeEvent::ChannelStopped(id))),
             "an event is dropped"
         );
-        assert!(tx.send(UiUpdate::ChannelRemoved(id)));
-        assert!(tx.send(UiUpdate::ChannelError(id, "x".into())));
+        assert!(tx.send_test(UiUpdate::ChannelRemoved(id)));
+        assert!(tx.send_test(UiUpdate::ChannelError(id, "x".into())));
         assert!(matches!(rx.try_recv(), Ok(UiUpdate::ChannelRemoved(_))));
         assert!(matches!(rx.try_recv(), Ok(UiUpdate::ChannelError(..))));
         assert!(matches!(rx.try_recv(), Ok(UiUpdate::Stats(..))));
@@ -3546,7 +4637,7 @@ mod tests {
     async fn registering_a_profile_applies_its_defaults_to_the_channels() {
         let mut listener = Listener::with_default_capacities();
         let events = listener.take_events().unwrap();
-        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (_cmd_tx, cmd_rx) = command_lanes(16);
         let (upd_tx, mut upd_rx) = update_lanes(64);
         let mut driver = Driver::new(listener, events, cmd_rx, upd_tx, Box::new(|| {}));
 
@@ -3560,6 +4651,8 @@ mod tests {
         profile.channels = vec![inherits, own];
         profile.defaults.retention = Some(crate::config::RetentionConfig::with_byte_limit(4_096));
 
+        // As a Load does it: its command owns what it sends.
+        driver.owner = Some(driver.updates.outcome(None));
         let ids = driver.register_profile(profile, &[]);
         let limit = |id| driver.listener.config(id).unwrap().retention.byte_limit;
         assert_eq!(limit(ids[0]), Some(4_096));
@@ -3589,7 +4682,7 @@ mod tests {
         let mut listener = Listener::with_default_capacities();
         let events = listener.take_events().unwrap();
         listener.delay_opens_for_test(open_takes);
-        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(8);
+        let (_cmd_tx, cmd_rx) = command_lanes(8);
         let (upd_tx, _upd_rx) = update_lanes(256);
         Driver::new(listener, events, cmd_rx, upd_tx, Box::new(|| {}))
     }
@@ -3616,7 +4709,7 @@ mod tests {
         let ports: Vec<u16> = (0..4).map(|_| free_udp_port()).collect();
         open_linemon(&mut driver, ports[0]).await;
         let id = driver.linemon.as_ref().expect("registered").id;
-        assert!(driver.steps[&id].running, "the first open is in flight");
+        assert!(driver.steps[&id].running(), "the first open is in flight");
 
         for port in &ports[1..] {
             open_linemon(&mut driver, *port).await;
@@ -3687,14 +4780,10 @@ mod tests {
     }
 
     /// A driver run as the GUI runs it.
-    fn run_driver() -> (
-        Sender<UiCommand>,
-        UpdateReceiver,
-        tokio::task::JoinHandle<()>,
-    ) {
+    fn run_driver() -> (CommandSender, UpdateReceiver, tokio::task::JoinHandle<()>) {
         let mut listener = Listener::with_default_capacities();
         let events = listener.take_events().unwrap();
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+        let (cmd_tx, cmd_rx) = command_lanes(16);
         let (upd_tx, upd_rx) = update_lanes(4096);
         let handle =
             tokio::spawn(Driver::new(listener, events, cmd_rx, upd_tx, Box::new(|| {})).run());

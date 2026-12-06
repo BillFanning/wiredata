@@ -10,9 +10,7 @@
 //!
 //! `spawn_channel_tasks` is the lower-level primitive: it takes an externally
 //! supplied event sender (so many channels can share one event stream) and
-//! returns the raw `ChannelTasks`. A test-only `start_data_channel`/`RunningChannel` wrapper runs one standalone channel
-//! with its own event receiver, so the spawn/monitor/stop paths are testable
-//! without a `Listener` registry.
+//! returns the raw `ChannelTasks`.
 //!
 //! Two shutdown paths:
 //! - graceful (§110): stop reception first, then let the pipeline drain the
@@ -37,6 +35,7 @@ use crate::transport::{
     TransportOutcome,
 };
 
+use super::lifecycle::Run;
 use super::pipeline::{
     run_channel, ChannelPipeline, DisplayPause, DisplayRecordingSettings, PipelineCapacities,
     RawRecordingSettings,
@@ -234,6 +233,7 @@ pub(crate) fn spawn_channel_tasks<R: DataTransportRunner>(
     display_recorder: Option<(DisplayView, Recording<RenderedOutput>)>,
     match_setup: MatchSetup,
     caps: PipelineCapacities,
+    run: Run,
     events: Sender<RuntimeEvent>,
     notices_rx: Receiver<TransportNotice>,
     serial_stall_state: Option<SerialStallState>,
@@ -242,7 +242,7 @@ pub(crate) fn spawn_channel_tasks<R: DataTransportRunner>(
     // reader (§97.1, §99). No unbounded intermediate queue is introduced (§97.2).
     let (ingest_tx, ingest_rx) = mpsc::channel(caps.ingest);
 
-    let mut pipeline = ChannelPipeline::new(channel_id, caps)
+    let mut pipeline = ChannelPipeline::new(channel_id, caps, run)
         .with_event_sender(events)
         .with_recording_fault_tally(match_setup.recording_faults.clone());
     if let Some(name) = match_setup.channel_name {
@@ -310,9 +310,6 @@ pub(crate) fn spawn_channel_tasks<R: DataTransportRunner>(
 /// ends on a spontaneous fault (§94/§101) — so `stop`/`abort` synchronize on the
 /// pipeline draining rather than joining the transport directly.
 pub(crate) struct MonitoredChannel {
-    /// Read only by the test-only standalone wrapper (`RunningChannel`).
-    #[cfg_attr(not(test), allow(dead_code))]
-    channel_id: ChannelId,
     transport_cancel: CancellationToken,
     /// Cancels the pipeline half without draining — the §111 forced-stop path,
     /// reached only through the test-only [`abort`](Self::abort) today
@@ -473,6 +470,8 @@ pub(crate) fn spawn_monitored_channel<R: DataTransportRunner>(
     display_recorder: Option<(DisplayView, Recording<RenderedOutput>)>,
     match_setup: MatchSetup,
     caps: PipelineCapacities,
+    // What the Channel's open reserved; its recorders and checks hold it.
+    run: Run,
     events: Sender<RuntimeEvent>,
     faulted: Arc<AtomicBool>,
     serial_stall_state: Option<SerialStallState>,
@@ -502,6 +501,7 @@ pub(crate) fn spawn_monitored_channel<R: DataTransportRunner>(
         display_recorder,
         match_setup,
         caps,
+        run,
         events,
         notices_rx,
         serial_stall_state,
@@ -533,115 +533,12 @@ pub(crate) fn spawn_monitored_channel<R: DataTransportRunner>(
     });
 
     MonitoredChannel {
-        channel_id,
         transport_cancel,
         pipeline_cancel,
         pipeline_task,
         monitor,
         display_pause,
         requests,
-    }
-}
-
-/// A live, standalone Channel: its tasks plus its own event receiver. Returned
-/// by [`start_data_channel`].
-///
-/// Test-only: production channels are orchestrated through
-/// [`Listener`](super::Listener) (the CLI and the GUI driver both go through
-/// it); this standalone wrapper exists so the spawn/monitor/stop paths can be
-/// exercised directly, without a registry.
-#[cfg(test)]
-pub struct RunningChannel {
-    tasks: MonitoredChannel,
-    events: mpsc::Receiver<RuntimeEvent>,
-    faulted: Arc<AtomicBool>,
-}
-
-#[cfg(test)]
-impl RunningChannel {
-    pub fn channel_id(&self) -> ChannelId {
-        self.tasks.channel_id
-    }
-
-    /// Whether the transport has ended on a spontaneous fault (§94/§101). Set by
-    /// the fault monitor; the `ChannelFaulted` event fires at the same time.
-    pub fn is_faulted(&self) -> bool {
-        self.faulted.load(Ordering::Relaxed)
-    }
-
-    /// Request an on-demand snapshot of this Channel's pipeline state (§137,
-    /// ADR-006). `None` once the pipeline has ended.
-    pub async fn snapshot(&self) -> Option<ChannelSnapshot> {
-        self.tasks.snapshot().await
-    }
-
-    /// Cheap liveness stats (§91.1, ADR-006). `None` once the pipeline has ended.
-    pub async fn stats(&self) -> Option<ChannelStats> {
-        self.tasks.stats().await
-    }
-
-    /// Incremental stream bytes since `since` (§87, ADR-009). `None` once the
-    /// pipeline has ended.
-    pub async fn stream_delta(&self, since: u64) -> Option<StreamDelta> {
-        self.tasks.stream_delta(since).await
-    }
-
-    /// Begin/stop Raw recording live, without a restart (§50.2, ADR-012); `settings`
-    /// apply the on-screen recording config first. `false` once the pipeline has ended.
-    pub async fn set_recording(
-        &self,
-        enabled: bool,
-        settings: Option<RawRecordingSettings>,
-    ) -> bool {
-        self.tasks.set_recording(enabled, settings).await.is_ok()
-    }
-
-    /// The runtime→UI event stream for this Channel (§137).
-    pub fn events(&mut self) -> &mut mpsc::Receiver<RuntimeEvent> {
-        &mut self.events
-    }
-
-    /// Graceful stop (§110). `None` if the pipeline task panicked (its final
-    /// state is unrecoverable, but the stop still completes).
-    pub async fn stop(self) -> Option<ChannelPipeline> {
-        self.tasks.stop().await
-    }
-
-    /// Forced stop (§111, §113).
-    pub async fn abort(self) -> ChannelPipeline {
-        self.tasks.abort().await
-    }
-}
-
-/// Start a standalone data channel (test-only — see [`RunningChannel`]).
-#[cfg(test)]
-pub fn start_data_channel<R: DataTransportRunner>(
-    channel_id: ChannelId,
-    runner: R,
-    caps: PipelineCapacities,
-    raw_recorder: Option<Recording<Arc<ReceivedData>>>,
-) -> RunningChannel {
-    let (event_tx, event_rx) = mpsc::channel(caps.events);
-    let faulted = Arc::new(AtomicBool::new(false));
-    // A standalone channel has no serial loss reporter; the monitor still
-    // holds the sender for fault-cause notices.
-    let (notice_tx, notice_rx) = mpsc::channel(TRANSPORT_NOTICES);
-    let tasks = spawn_monitored_channel(
-        channel_id,
-        runner,
-        raw_recorder,
-        None,               // no display recording on a standalone channel
-        MatchSetup::none(), // no Match Rules on a standalone channel
-        caps,
-        event_tx,
-        faulted.clone(),
-        None,
-        (notice_tx, notice_rx),
-    );
-    RunningChannel {
-        tasks,
-        events: event_rx,
-        faulted,
     }
 }
 
@@ -653,6 +550,83 @@ mod tests {
     use crate::transport::{ReceivedData, TransportOutcome};
     use std::time::Duration;
     use tokio::net::UdpSocket;
+
+    /// A Channel spawned by `spawn_monitored_channel`, the production path the
+    /// Listener uses, with its own event receiver, so its spawn, monitor and stop
+    /// can be tested without a registry.
+    struct RunningChannel {
+        tasks: MonitoredChannel,
+        events: mpsc::Receiver<RuntimeEvent>,
+        faulted: Arc<AtomicBool>,
+    }
+
+    impl RunningChannel {
+        /// Whether the transport has ended on a spontaneous fault (§94/§101). Set by
+        /// the fault monitor; the `ChannelFaulted` event fires at the same time.
+        pub fn is_faulted(&self) -> bool {
+            self.faulted.load(Ordering::Relaxed)
+        }
+
+        /// Request an on-demand snapshot of this Channel's pipeline state (§137,
+        /// ADR-006). `None` once the pipeline has ended.
+        pub async fn snapshot(&self) -> Option<ChannelSnapshot> {
+            self.tasks.snapshot().await
+        }
+
+        /// Incremental stream bytes since `since` (§87, ADR-009). `None` once the
+        /// pipeline has ended.
+        pub async fn stream_delta(&self, since: u64) -> Option<StreamDelta> {
+            self.tasks.stream_delta(since).await
+        }
+
+        /// The runtime→UI event stream for this Channel (§137).
+        pub fn events(&mut self) -> &mut mpsc::Receiver<RuntimeEvent> {
+            &mut self.events
+        }
+
+        /// Graceful stop (§110). `None` if the pipeline task panicked (its final
+        /// state is unrecoverable, but the stop still completes).
+        pub async fn stop(self) -> Option<ChannelPipeline> {
+            self.tasks.stop().await
+        }
+
+        /// Forced stop (§111, §113).
+        pub async fn abort(self) -> ChannelPipeline {
+            self.tasks.abort().await
+        }
+    }
+
+    /// Spawn a standalone data channel through the production path.
+    fn start_data_channel<R: DataTransportRunner>(
+        channel_id: ChannelId,
+        runner: R,
+        caps: PipelineCapacities,
+        raw_recorder: Option<Recording<Arc<ReceivedData>>>,
+    ) -> RunningChannel {
+        let (event_tx, event_rx) = mpsc::channel(caps.events);
+        let faulted = Arc::new(AtomicBool::new(false));
+        // A standalone channel has no serial loss reporter; the monitor still
+        // holds the sender for fault-cause notices.
+        let (notice_tx, notice_rx) = mpsc::channel(TRANSPORT_NOTICES);
+        let tasks = spawn_monitored_channel(
+            channel_id,
+            runner,
+            raw_recorder,
+            None,               // no display recording on a standalone channel
+            MatchSetup::none(), // no Match Rules on a standalone channel
+            caps,
+            crate::record::physical::test_run(),
+            event_tx,
+            faulted.clone(),
+            None,
+            (notice_tx, notice_rx),
+        );
+        RunningChannel {
+            tasks,
+            events: event_rx,
+            faulted,
+        }
+    }
 
     /// A test transport that emits a fixed script of datagrams, then stays alive
     /// until cancelled. Lets shutdown tests control the accepted backlog.

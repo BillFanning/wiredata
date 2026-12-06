@@ -21,9 +21,11 @@ use std::time::SystemTime;
 use super::controller::{OpenError, OpenKind, OpenRequest, SegmentSource};
 use super::file::{lock_file, sidecar_path, DisplayFileRecorder, RawFileRecorder};
 use super::file_rotation::{ensure_rotation_dir, period_key, rotation_filename};
+use super::physical::{self, Keep};
 use super::{FileRotationPolicy, OverwritePolicy, RecorderWriter};
 use crate::core::{GapReason, RecordError};
 use crate::display::RenderedOutput;
+use crate::runtime::lifecycle::{Lane, Run};
 use crate::transport::ReceivedData;
 
 /// The marker a recording folder carries once a recording has started in it.
@@ -234,13 +236,28 @@ fn existing_numbers(base: &Path) -> std::io::Result<Vec<u32>> {
 /// choice of the next file.
 struct Planner {
     plan: SegmentPlan,
-    lock: Option<std::fs::File>,
+    /// The recording's lock, once taken, held with every file call on its
+    /// files until the last returns.
+    lock: Option<Keep>,
+}
+
+impl Planner {
+    fn new(plan: &SegmentPlan) -> Self {
+        Self {
+            plan: plan.clone(),
+            lock: None,
+        }
+    }
 }
 
 impl Planner {
     /// Check the destination, take the lock, write the marker, and choose the
     /// next file and how to open it. Blocking — run it off the async runtime.
-    fn prepare(&mut self, request: &OpenRequest) -> Result<(PathBuf, OverwritePolicy), OpenError> {
+    fn prepare(
+        &mut self,
+        request: &OpenRequest,
+        unlocked: &Keep,
+    ) -> Result<(PathBuf, OverwritePolicy, Keep), OpenError> {
         let folder = self.plan.folder();
         let first = request.kind == OpenKind::First;
         let retry = |reason, error| OpenError::Retry { reason, error };
@@ -269,8 +286,9 @@ impl Planner {
                 RecordError::DestinationInUse if first => OpenError::Terminal(error),
                 other => retry(GapReason::OpenFailed, other),
             })?;
-            self.lock = Some(lock);
+            self.lock = Some(unlocked.locked(lock));
         }
+        let keep = self.lock.clone().unwrap_or_else(|| unlocked.clone());
         let marker = folder.join(DESTINATION_MARKER);
         if !marker.is_file() {
             std::fs::write(&marker, MARKER_TEXT)
@@ -284,7 +302,7 @@ impl Planner {
             None => (base.clone(), OverwritePolicy::Refuse),
             Some(n) => (numbered(&base, n + 1), OverwritePolicy::Refuse),
         };
-        Ok(match (request.kind, self.plan.overwrite) {
+        let (path, mode) = match (request.kind, self.plan.overwrite) {
             (OpenKind::First, OverwritePolicy::Refuse) => (base.clone(), OverwritePolicy::Refuse),
             (OpenKind::First, OverwritePolicy::Overwrite) => {
                 (base.clone(), OverwritePolicy::Overwrite)
@@ -302,7 +320,8 @@ impl Planner {
                 }
             },
             _ => next(highest),
-        })
+        };
+        Ok((path, mode, keep))
     }
 
     /// Classify a failed open of the chosen file.
@@ -330,21 +349,21 @@ async fn prepare(
     planner: &mut Option<Planner>,
     plan: &SegmentPlan,
     request: &OpenRequest,
-) -> Result<(PathBuf, OverwritePolicy), OpenError> {
-    let mut taken = planner.take().unwrap_or_else(|| Planner {
-        plan: plan.clone(),
-        lock: None,
-    });
+    unlocked: &Keep,
+) -> Result<(PathBuf, OverwritePolicy, Keep), OpenError> {
+    let mut taken = planner.take().unwrap_or_else(|| Planner::new(plan));
     let request = request.clone();
-    let (taken, result) = tokio::task::spawn_blocking(move || {
-        let result = taken.prepare(&request);
-        (taken, result)
+    // One call on the recorder's lane like any other; the lock it takes is
+    // a handle of the same lane, and the planner carries it.
+    let (taken, result) = physical::run(unlocked, move |unlocked| {
+        let result = taken.prepare(&request, unlocked);
+        Ok((taken, result))
     })
     .await
-    .map_err(|join| OpenError::Retry {
+    .map_err(|error| OpenError::Retry {
         reason: GapReason::OpenFailed,
         error: RecordError::Io(std::io::Error::other(format!(
-            "preparing the next file failed: {join}"
+            "preparing the next file failed: {error}"
         ))),
     })?;
     *planner = Some(taken);
@@ -356,16 +375,18 @@ pub struct RawSegments {
     plan: SegmentPlan,
     /// `None` only while a blocking task has it, or after one lost it.
     planner: Option<Planner>,
+    /// The run's raw lane, where every call on these files runs.
+    lane: Keep,
     timestamps: bool,
 }
 
 impl RawSegments {
-    pub fn new(plan: SegmentPlan, timestamps: bool) -> Self {
+    /// The raw recording of `run`: its files open, are written and close as
+    /// calls on the run's raw lane.
+    pub fn new(plan: SegmentPlan, timestamps: bool, run: &Run) -> Self {
         Self {
-            planner: Some(Planner {
-                plan: plan.clone(),
-                lock: None,
-            }),
+            planner: Some(Planner::new(&plan)),
+            lane: Keep::for_run(run, Lane::Raw, None),
             plan,
             timestamps,
         }
@@ -386,11 +407,17 @@ impl SegmentSource<Arc<ReceivedData>> for RawSegments {
         &mut self,
         request: OpenRequest,
     ) -> Result<Box<dyn RecorderWriter<Arc<ReceivedData>>>, OpenError> {
-        let (path, mode) = prepare(&mut self.planner, &self.plan, &request).await?;
-        match RawFileRecorder::open(&path, mode, self.timestamps).await {
+        let (path, mode, keep) =
+            prepare(&mut self.planner, &self.plan, &request, &self.lane).await?;
+        match RawFileRecorder::open(&path, mode, self.timestamps, &keep).await {
             Ok(recorder) => Ok(Box::new(recorder)),
             Err(error) => Err(Planner::open_failed(request.kind, mode, error)),
         }
+    }
+
+    async fn release(&mut self) {
+        self.planner = None;
+        physical::closed(&self.lane).await;
     }
 }
 
@@ -399,6 +426,8 @@ pub struct DisplaySegments {
     plan: SegmentPlan,
     /// `None` only while a blocking task has it, or after one lost it.
     planner: Option<Planner>,
+    /// The run's display lane, where every call on these files runs.
+    lane: Keep,
     /// Whether each file carries `‹GAP …›` lines (see [`DisplayFileRecorder`]).
     mark_gaps: bool,
 }
@@ -410,13 +439,13 @@ impl DisplaySegments {
         self
     }
 
-    pub fn new(plan: SegmentPlan) -> Self {
+    /// The display recording of `run`: its files open, are written and close
+    /// as calls on the run's display lane.
+    pub fn new(plan: SegmentPlan, run: &Run) -> Self {
         Self {
             mark_gaps: false,
-            planner: Some(Planner {
-                plan: plan.clone(),
-                lock: None,
-            }),
+            planner: Some(Planner::new(&plan)),
+            lane: Keep::for_run(run, Lane::Display, None),
             plan,
         }
     }
@@ -436,11 +465,17 @@ impl SegmentSource<RenderedOutput> for DisplaySegments {
         &mut self,
         request: OpenRequest,
     ) -> Result<Box<dyn RecorderWriter<RenderedOutput>>, OpenError> {
-        let (path, mode) = prepare(&mut self.planner, &self.plan, &request).await?;
-        match DisplayFileRecorder::open(&path, mode).await {
+        let (path, mode, keep) =
+            prepare(&mut self.planner, &self.plan, &request, &self.lane).await?;
+        match DisplayFileRecorder::open(&path, mode, &keep).await {
             Ok(recorder) => Ok(Box::new(recorder.with_gap_marks(self.mark_gaps))),
             Err(error) => Err(Planner::open_failed(request.kind, mode, error)),
         }
+    }
+
+    async fn release(&mut self) {
+        self.planner = None;
+        physical::closed(&self.lane).await;
     }
 }
 
@@ -516,8 +551,11 @@ mod tests {
         // next open must build another, not panic the recorder task.
         let dir = temp_dir("lost-planner");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut source =
-            RawSegments::new(plan(&dir.join("run.raw"), FileRotationPolicy::None), false);
+        let mut source = RawSegments::new(
+            plan(&dir.join("run.raw"), FileRotationPolicy::None),
+            false,
+            &physical::test_run(),
+        );
         source.planner = None;
         let opened = source
             .open(OpenRequest {
@@ -527,6 +565,45 @@ mod tests {
             .await;
         assert!(opened.is_ok(), "{:?}", opened.err());
         assert!(dir.join("run.raw").is_file());
+        drop(opened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reservations, correction 4: opening a segment (planning it, taking
+    /// the destination lock, opening the file) waits for the run's raw lane
+    /// and takes it once. With the lane held elsewhere it does not start;
+    /// once free, it finishes on a lane of one, so no step inside takes the
+    /// lane again.
+    #[tokio::test]
+    async fn opening_a_segment_waits_for_its_lane_and_takes_it_once() {
+        use crate::runtime::lifecycle::{Lane, WorkPool};
+        let dir = temp_dir("lane");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = WorkPool::with_limit(4);
+        let run = pool.admit_run(1, None, 4).unwrap();
+        let mut source = RawSegments::new(
+            plan(&dir.join("run.raw"), FileRotationPolicy::None),
+            false,
+            &run,
+        );
+        let held = run.lane(Lane::Raw).await;
+        let opening = source.open(OpenRequest {
+            kind: OpenKind::First,
+            period: None,
+        });
+        tokio::pin!(opening);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut opening)
+                .await
+                .is_err(),
+            "the open started while another call held the lane"
+        );
+        assert!(!dir.join("run.raw").exists());
+        drop(held);
+        let opened = tokio::time::timeout(Duration::from_secs(5), opening)
+            .await
+            .expect("the open took the lane once and finished");
+        assert!(opened.is_ok(), "{:?}", opened.err());
         drop(opened);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -627,7 +704,11 @@ mod tests {
     async fn hourly_rotation_writes_one_file_per_period_with_a_marker_and_one_lock() {
         let dir = temp_dir("hourly");
         let mut recording = start_recording(
-            RawSegments::new(plan(&dir, FileRotationPolicy::Hourly), false),
+            RawSegments::new(
+                plan(&dir, FileRotationPolicy::Hourly),
+                false,
+                &physical::test_run(),
+            ),
             crate::record::DEFAULT_QUEUE_BUDGET,
             fast(),
         );
@@ -669,7 +750,11 @@ mod tests {
         // (and, under Overwrite, never truncates) a file already written.
         let dir = temp_dir("backwards");
         let mut recording = start_recording(
-            RawSegments::new(plan(&dir, FileRotationPolicy::Hourly), false),
+            RawSegments::new(
+                plan(&dir, FileRotationPolicy::Hourly),
+                false,
+                &physical::test_run(),
+            ),
             crate::record::DEFAULT_QUEUE_BUDGET,
             fast(),
         );
@@ -695,7 +780,7 @@ mod tests {
         let mut p = plan(&destination, FileRotationPolicy::None);
         p.size_cap = Some(4);
         let mut recording = start_recording(
-            RawSegments::new(p, true),
+            RawSegments::new(p, true, &physical::test_run()),
             crate::record::DEFAULT_QUEUE_BUDGET,
             fast(),
         );
@@ -720,7 +805,11 @@ mod tests {
         let started = period(SystemTime::now());
         for bytes in [b"ABCDE".as_slice(), b"FG"] {
             let mut recording = start_recording(
-                RawSegments::new(plan(&dir, FileRotationPolicy::Daily), true),
+                RawSegments::new(
+                    plan(&dir, FileRotationPolicy::Daily),
+                    true,
+                    &physical::test_run(),
+                ),
                 crate::record::DEFAULT_QUEUE_BUDGET,
                 fast(),
             );
@@ -752,7 +841,7 @@ mod tests {
         let mut p = plan(&destination, FileRotationPolicy::None);
         p.size_cap = Some(4);
         let mut recording = start_recording(
-            RawSegments::new(p, false),
+            RawSegments::new(p, false, &physical::test_run()),
             crate::record::DEFAULT_QUEUE_BUDGET,
             fast(),
         );
@@ -772,7 +861,7 @@ mod tests {
         let mut p = plan(&dir.join("run.raw"), FileRotationPolicy::None);
         p.overwrite = OverwritePolicy::Refuse;
         let recording = start_recording(
-            RawSegments::new(p, false),
+            RawSegments::new(p, false, &physical::test_run()),
             crate::record::DEFAULT_QUEUE_BUDGET,
             fast(),
         );
@@ -800,7 +889,7 @@ mod tests {
             period: Some("2026-06-03".to_owned()),
         };
         assert!(matches!(
-            planner.prepare(&recovery),
+            planner.prepare(&recovery, &Keep::for_test()),
             Err(OpenError::Retry {
                 reason: GapReason::DestinationMissing,
                 ..
@@ -810,7 +899,7 @@ mod tests {
 
         std::fs::create_dir_all(&dir).unwrap(); // the mount point, empty
         assert!(matches!(
-            planner.prepare(&recovery),
+            planner.prepare(&recovery, &Keep::for_test()),
             Err(OpenError::Retry {
                 reason: GapReason::DestinationMissing,
                 ..
@@ -818,7 +907,7 @@ mod tests {
         ));
 
         std::fs::write(dir.join(DESTINATION_MARKER), MARKER_TEXT).unwrap(); // the drive is back
-        let (path, mode) = planner.prepare(&recovery).unwrap();
+        let (path, mode, _) = planner.prepare(&recovery, &Keep::for_test()).unwrap();
         assert_eq!(path, dir.join("GPS_2026-06-03.raw"));
         assert_eq!(
             mode,
@@ -897,7 +986,7 @@ mod tests {
     fn display_source(dir: &Path, mark_gaps: bool) -> DisplaySegments {
         let mut plan = plan(&dir.join("run.disp"), FileRotationPolicy::None);
         plan.ext = ".disp".to_owned();
-        DisplaySegments::new(plan).with_gap_marks(mark_gaps)
+        DisplaySegments::new(plan, &physical::test_run()).with_gap_marks(mark_gaps)
     }
 
     #[tokio::test]
@@ -938,7 +1027,11 @@ mod tests {
     async fn a_raw_recording_never_gets_a_gap_line() {
         let dir = temp_dir("gap-mark-raw");
         std::fs::create_dir_all(&dir).unwrap();
-        let source = RawSegments::new(plan(&dir.join("run.raw"), FileRotationPolicy::None), false);
+        let source = RawSegments::new(
+            plan(&dir.join("run.raw"), FileRotationPolicy::None),
+            false,
+            &physical::test_run(),
+        );
         let (reports, files) = record_across_a_gap(source, raw_item, &dir, ".raw").await;
         assert!(reports
             .iter()

@@ -31,6 +31,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::core::{lock_recover, ChannelId, ChunkTime, RuntimeEvent};
+use crate::runtime::lifecycle::{Lane, LanePermit, Run};
 
 use super::{
     DataTransportRunner, ReceivedData, TransportJoinHandle, TransportNotice, TransportOutcome,
@@ -167,7 +168,7 @@ const STALL_POLL: Duration = Duration::from_millis(5);
 const CONTROL_LINE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// An unopened serial transport description (§14, §74). Call
-/// [`open`](Self::open) at Channel Start to acquire the port.
+/// [`open_on`](Self::open_on) at Channel Start to acquire the port.
 ///
 /// Parameters use `serialport`'s native enums. The profile schema's richer
 /// `Parity`/`StopBits` variants (§80.1: Mark/Space parity, 1.5 stop bits) that
@@ -257,8 +258,28 @@ impl SerialTransport {
 
     /// Open the port (§8.2). A bounded blocking op, run on `spawn_blocking`
     /// (§97.1). Fallible so the runtime can take Starting → Faulted (§9, §71).
-    pub async fn open(self) -> serialport::Result<OpenSerialTransport> {
-        match tokio::task::spawn_blocking(move || self.open_blocking()).await {
+    ///
+    /// `thread` is the run's thread lane, which the blocking worker holds, so
+    /// it is let go only when the OS call returns, even if whatever awaits
+    /// this is cancelled or its runtime shuts down first. An opened port
+    /// keeps the lane for its receive thread (see [`OpenSerialTransport`]).
+    pub async fn open_on(self, thread: LanePermit) -> serialport::Result<OpenSerialTransport> {
+        let open = move || match self.open_blocking(thread.run()) {
+            Ok((port, lines, channel_id)) => Ok(OpenSerialTransport {
+                channel_id,
+                port,
+                lines,
+                notices: None,
+                control: None,
+                stall_state: SerialStallState::default(),
+                thread,
+            }),
+            Err(error) => {
+                thread.finish();
+                Err(error)
+            }
+        };
+        match tokio::task::spawn_blocking(open).await {
             Ok(result) => result,
             // A panicked open task (e.g. a driver-provoked panic inside the
             // serial crate) becomes an open error like any other, so the
@@ -284,9 +305,9 @@ impl SerialTransport {
         )
     }
 
-    fn open_blocking(self) -> serialport::Result<OpenSerialTransport> {
+    fn open_blocking(self, run: &Run) -> serialport::Result<(Port, SerialControlLines, ChannelId)> {
         let lines = self.opened_lines();
-        let mut port = serialport::new(&self.port, self.baud_rate)
+        let port = serialport::new(&self.port, self.baud_rate)
             .data_bits(self.data_bits)
             .parity(self.parity)
             .stop_bits(self.stop_bits)
@@ -294,20 +315,15 @@ impl SerialTransport {
             .timeout(self.read_timeout)
             .open()
             .map_err(|e| Self::name_the_port(&self.port, e))?;
+        // A port is closed on the lane from here on, however it is let go.
+        let mut port = Port::new(port, run);
         if let Some(rts) = self.rts {
             port.write_request_to_send(rts)?;
         }
         if let Some(dtr) = self.dtr {
             port.write_data_terminal_ready(dtr)?;
         }
-        Ok(OpenSerialTransport {
-            channel_id: self.channel_id,
-            port,
-            lines,
-            notices: None,
-            control: None,
-            stall_state: SerialStallState::default(),
-        })
+        Ok((port, lines, self.channel_id))
     }
 }
 
@@ -325,10 +341,49 @@ pub(crate) fn open_error_prefix(port: &str) -> String {
     format!("opening serial port {port:?}: ")
 }
 
+/// An open serial port of a run. Closing one can block on a device that
+/// stopped answering, so it is closed as work on the run's thread lane, by
+/// whoever holds it or by a closer thread, never where it is let go.
+pub(crate) struct Port {
+    port: Option<Box<dyn SerialPort>>,
+    run: Run,
+}
+
+impl Port {
+    fn new(port: Box<dyn SerialPort>, run: &Run) -> Self {
+        Self {
+            port: Some(port),
+            run: run.clone(),
+        }
+    }
+}
+
+impl std::ops::Deref for Port {
+    type Target = Box<dyn SerialPort>;
+    fn deref(&self) -> &Self::Target {
+        self.port.as_ref().expect("a port is held until dropped")
+    }
+}
+
+impl std::ops::DerefMut for Port {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.port.as_mut().expect("a port is held until dropped")
+    }
+}
+
+impl Drop for Port {
+    fn drop(&mut self) {
+        if let Some(port) = self.port.take() {
+            self.run
+                .close_on(Lane::Thread, Box::new(move || drop(port)));
+        }
+    }
+}
+
 /// An opened serial port ready to receive. Implements [`DataTransportRunner`].
 pub struct OpenSerialTransport {
     channel_id: ChannelId,
-    port: Box<dyn SerialPort>,
+    port: Port,
     /// The control lines as open left them, which seed the shared state cell.
     lines: SerialControlLines,
     /// Optional sink for transport notices (§95, §101). When set, a sustained
@@ -342,6 +397,10 @@ pub struct OpenSerialTransport {
     /// Exact per-run Transport-to-Pipeline stall state. The reader owns updates;
     /// runtime snapshots hold a clone and read it directly.
     stall_state: SerialStallState,
+    /// The run's thread lane, held from the open to the receive thread with
+    /// no gap. Declared after `port`, so a transport dropped unrun queues its
+    /// port's close before the lane is let go to a closer.
+    thread: LanePermit,
 }
 
 impl OpenSerialTransport {
@@ -377,20 +436,36 @@ impl OpenSerialTransport {
 
 impl DataTransportRunner for OpenSerialTransport {
     fn run(self, out: Sender<ReceivedData>, cancel: CancellationToken) -> TransportJoinHandle {
-        let (done_tx, done_rx) = oneshot::channel();
         let channel_id = self.channel_id;
         let notices = self.notices;
         let control = self.control;
         let stall_state = self.stall_state;
         let reader = SerialReader { port: self.port };
+        let receive_hooks = SerialReceiveHooks {
+            notices,
+            control,
+            stall_state,
+        };
+        spawn_receive(channel_id, reader, self.thread, out, cancel, receive_hooks)
+    }
+}
+
+/// Start the receive loop on its own thread, which holds the run's `thread`
+/// lane until it exits: a read stuck on a device keeps the run's units and
+/// its port claim. The port closes on this thread, after the loop.
+fn spawn_receive(
+    channel_id: ChannelId,
+    reader: impl BlockingReader + 'static,
+    thread: LanePermit,
+    out: Sender<ReceivedData>,
+    cancel: CancellationToken,
+    receive_hooks: SerialReceiveHooks,
+) -> TransportJoinHandle {
+    {
+        let (done_tx, done_rx) = oneshot::channel();
         let spawned = std::thread::Builder::new()
             .name("serial-rx".to_string())
             .spawn(move || {
-                let receive_hooks = SerialReceiveHooks {
-                    notices,
-                    control,
-                    stall_state,
-                };
                 let outcome = run_blocking_receive_loop(
                     channel_id,
                     reader,
@@ -399,6 +474,9 @@ impl DataTransportRunner for OpenSerialTransport {
                     STALL_WARNING,
                     receive_hooks,
                 );
+                // The reader, and with it the port, went with the loop; its
+                // close waits on the lane, so close it here first.
+                thread.finish();
                 // Report the outcome to the async side (never blocks a worker).
                 let _ = done_tx.send(outcome);
             });
@@ -440,7 +518,7 @@ trait BlockingReader: Send {
 /// [`BlockingReader`] backed by a real serial port. Maps the port's `TimedOut`
 /// error (raised when the bounded read timeout elapses with no data) to `Ok(0)`.
 struct SerialReader {
-    port: Box<dyn SerialPort>,
+    port: Port,
 }
 
 impl BlockingReader for SerialReader {
@@ -914,6 +992,66 @@ mod tests {
             self.outputs.lock().unwrap().1 = on;
             Ok(())
         }
+    }
+
+    /// Reservations, correction 2: the receive thread holds what it is
+    /// given — the run's thread lane, and through it the run's units and
+    /// port claim — until it exits, so a read stuck past its Stop keeps the
+    /// port refused and the units taken.
+    #[tokio::test]
+    async fn a_stuck_receive_thread_holds_its_run_until_it_exits() {
+        use crate::runtime::lifecycle::{Lane, Resource, WorkPool};
+        struct StuckReader {
+            entered: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl BlockingReader for StuckReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                // A read the driver never returns from, until released.
+                let _ = self.entered.send(());
+                let _ = self.release.recv();
+                Err(io::Error::other("released"))
+            }
+        }
+        let pool = WorkPool::with_limit(4);
+        let port = || Some(Resource::serial("COM_STUCK"));
+        let run = pool.admit_run(1, port(), 4).unwrap();
+        let (release, stuck) = std::sync::mpsc::channel();
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (out, _rx) = tokio::sync::mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let handle = spawn_receive(
+            ChannelId::new(),
+            StuckReader {
+                entered: entered_tx,
+                release: stuck,
+            },
+            run.try_lane(Lane::Thread).unwrap(),
+            out,
+            cancel.clone(),
+            SerialReceiveHooks {
+                notices: None,
+                control: None,
+                stall_state: SerialStallState::default(),
+            },
+        );
+        tokio::task::spawn_blocking(move || entered.recv().unwrap())
+            .await
+            .unwrap();
+        // The Stop gives up on it: cancelled, and the coordinator lets go.
+        cancel.cancel();
+        let watch = run.claim_watch();
+        drop(run);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(pool.units_taken(), 4, "the stuck thread holds the run");
+        assert!(pool.admit_run(2, port(), 4).is_err(), "and the port");
+
+        release.send(()).unwrap();
+        let _ = handle.join().await;
+        tokio::time::timeout(Duration::from_secs(5), watch.released())
+            .await
+            .unwrap();
+        assert_eq!(pool.units_taken(), 0);
     }
 
     #[tokio::test]

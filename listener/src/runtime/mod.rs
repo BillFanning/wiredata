@@ -20,8 +20,10 @@
 //! - [`telemetry`] — fixed-size cumulative timing summaries (ADR-026).
 
 pub mod activity;
+pub mod batch;
 pub mod build;
 pub mod channel;
+pub mod lifecycle;
 pub mod listener;
 pub mod matchrule;
 pub mod pipeline;

@@ -11,6 +11,7 @@
 pub mod bind_scope;
 pub mod bridge;
 mod channels;
+pub mod command_lanes;
 mod detail;
 mod icon;
 mod linemon;
@@ -19,6 +20,7 @@ mod linemon_window;
 mod placement;
 mod popout;
 mod port_list;
+pub mod result_slots;
 
 pub mod state;
 mod view_prefs;

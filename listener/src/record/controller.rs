@@ -134,6 +134,12 @@ pub trait SegmentSource<I: RecordItem>: Send + 'static {
     /// Open the next segment.
     async fn open(&mut self, request: OpenRequest)
         -> Result<Box<dyn RecorderWriter<I>>, OpenError>;
+
+    /// Let go of what the source holds, such as its destination lock, and
+    /// wait until it is closed. Called once, after the last segment has
+    /// been dropped, before the recording reports its end, so a recording
+    /// begun next can lock the destination again.
+    async fn release(&mut self) {}
 }
 
 /// What a recording tells the pipeline, which turns each into a diagnostic and
@@ -475,29 +481,41 @@ impl<I: RecordItem, S: SegmentSource<I>> Controller<I, S> {
         mut commands: mpsc::UnboundedReceiver<Command>,
         mut terminate: oneshot::Receiver<()>,
     ) -> Option<String> {
+        let fault = self.drive(&mut items, &mut commands, &mut terminate).await;
+        drop(self.segment.take());
+        self.source.release().await;
+        fault
+    }
+
+    async fn drive(
+        &mut self,
+        items: &mut mpsc::UnboundedReceiver<Queued<I>>,
+        commands: &mut mpsc::UnboundedReceiver<Command>,
+        terminate: &mut oneshot::Receiver<()>,
+    ) -> Option<String> {
         loop {
             if gate_lock(&self.shared.gate).stopping() {
-                return self.stop(&mut items).await;
+                return self.stop(items).await;
             }
             if self.segment.is_none() && self.retry_at.is_some_and(|at| Instant::now() >= at) {
-                if let Flow::Stop(fault) = self.open_next(&mut items).await {
+                if let Flow::Stop(fault) = self.open_next(items).await {
                     return fault;
                 }
                 continue;
             }
             if self.segment.is_some() && Instant::now() >= self.flush_at {
-                self.flush(&mut items).await;
+                self.flush(items).await;
                 continue;
             }
             let retry_at = self.retry_at.filter(|_| self.segment.is_none());
             tokio::select! {
                 biased;
-                _ = &mut terminate => return self.stop(&mut items).await,
-                Some(command) = commands.recv() => self.on_command(command, &mut items).await,
+                _ = &mut *terminate => return self.stop(items).await,
+                Some(command) = commands.recv() => self.on_command(command, items).await,
                 _ = tokio::time::sleep_until(self.flush_at), if self.segment.is_some() => {},
                 maybe = items.recv() => match maybe {
-                    Some(queued) => self.on_item(queued, &mut items).await,
-                    None => return self.stop(&mut items).await,
+                    Some(queued) => self.on_item(queued, items).await,
+                    None => return self.stop(items).await,
                 },
                 _ = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now)), if retry_at.is_some() => {}
             }
@@ -842,7 +860,7 @@ impl<I: RecordItem, S: SegmentSource<I>> Controller<I, S> {
         }
     }
 
-    async fn stop(mut self, items: &mut mpsc::UnboundedReceiver<Queued<I>>) -> Option<String> {
+    async fn stop(&mut self, items: &mut mpsc::UnboundedReceiver<Queued<I>>) -> Option<String> {
         gate_lock(&self.shared.gate).request_stop();
         self.last_fault = None;
         self.retry_at = None;
@@ -864,7 +882,8 @@ impl<I: RecordItem, S: SegmentSource<I>> Controller<I, S> {
             });
         }
         gate.finish();
-        self.last_fault
+        drop(gate);
+        self.last_fault.take()
     }
 }
 

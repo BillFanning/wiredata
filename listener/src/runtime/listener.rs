@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::config::schema::InterfaceConfig;
 use crate::config::{check_channel, ChannelConfig, CheckedChannel, DefaultConfig};
@@ -36,6 +36,10 @@ use super::build::{build_display_view, build_serial, build_udp, BuildError};
 use super::channel::{
     hand_off, spawn_monitored_channel, HandOffError, MatchSetup, MonitoredChannel,
     RecordingFaultTally, TRANSPORT_NOTICES,
+};
+use super::lifecycle::{
+    new_instance, new_operation, ClaimWatch, Deadline, Lane, Refusal, Resource, Run, WorkPool,
+    SERIAL_RUN_UNITS, UDP_RUN_UNITS,
 };
 use super::pipeline::{
     DisplayExtra, DisplayPause, DisplayRecordingSettings, PipelineCapacities, RawExtra,
@@ -256,6 +260,8 @@ struct DataSpawnContext {
         mpsc::Sender<TransportNotice>,
         mpsc::Receiver<TransportNotice>,
     ),
+    /// What the Channel's open reserved.
+    reservation: Run,
 }
 
 /// Auto-reconnect backoff state for one faulted Channel (§9.1, §162). Created when
@@ -296,6 +302,9 @@ struct ActiveRun {
     id: RunId,
     started_at: SystemTime,
     started_monotonic: Instant,
+    /// The Channel's name and transport as admitted (§13), for its summary.
+    label: String,
+    transport: &'static str,
 }
 
 /// An interface built for a start but not yet opened or bound.
@@ -310,26 +319,34 @@ enum OpenedInterface {
     Udp(BoundUdpTransport),
 }
 
-/// A Channel's start, begun by [`Listener::begin_start`] (ADR-052). It owns
-/// what the slow part needs, so [`open`](Self::open) can run off the
-/// caller's loop; [`Listener::finish_start`] lands the result.
+/// A Channel's start, admitted by [`Listener::begin_start`] (ADR-052). Its
+/// open already runs as a task of its own, holding the run (units and claim)
+/// it was admitted with; this ticket only waits for the result. Dropping it
+/// changes who receives the result, not who owns the open: an open nobody
+/// waits for lands at the coordinator's next call.
 pub struct StartTicket {
     id: ChannelId,
-    run: ActiveRun,
-    /// The checked capacities and the built interface, or why the start
-    /// failed before anything opened.
-    prepared: Result<(PipelineCapacities, UnopenedInterface), OrchestratorError>,
-    /// Tests stand in for an interface that is slow to open.
-    #[cfg(test)]
-    open_delay: Option<Duration>,
+    instance: u64,
+    op: u64,
+    config: ChannelConfig,
+    landing: oneshot::Receiver<OpenedStart>,
 }
 
 /// A start whose interface opened, or failed to, for
-/// [`Listener::finish_start`].
+/// [`Listener::finish_start`]. Until it is landed or dropped it holds its
+/// Channel's run, and with it the claim, so the same Channel or port is not
+/// opened again while what this opened may still be open.
 pub struct OpenedStart {
     id: ChannelId,
+    instance: u64,
+    op: u64,
     run: ActiveRun,
+    /// The configuration the open was admitted with (§13). An edit landing
+    /// meanwhile changes what the next start uses, never this one.
+    config: ChannelConfig,
     opened: Result<(PipelineCapacities, OpenedInterface), OrchestratorError>,
+    /// What the open reserved; a landed run hands it to the pipeline.
+    reservation: Option<Run>,
 }
 
 impl StartTicket {
@@ -337,36 +354,35 @@ impl StartTicket {
         self.id
     }
 
-    /// Open or bind the interface (§8.2): the one part of a start that can
-    /// take a while, such as a serial port whose device is slow to answer.
+    /// The start's operation id, never reused; its result carries the same.
+    pub fn op(&self) -> u64 {
+        self.op
+    }
+
+    /// Wait for the open (§8.2): the one part of a start that can take a
+    /// while, such as a serial port whose device is slow to answer. The open
+    /// runs whether or not this is awaited.
     pub async fn open(self) -> OpenedStart {
-        #[cfg(test)]
-        if let Some(delay) = self.open_delay {
-            tokio::time::sleep(delay).await;
-        }
-        let opened = match self.prepared {
-            Err(err) => Err(err),
-            Ok((caps, interface)) => match interface {
-                UnopenedInterface::Serial(transport) => transport
-                    .open()
-                    .await
-                    .map(OpenedInterface::Serial)
-                    .map_err(OrchestratorError::SerialOpen),
-                UnopenedInterface::Udp(transport) => {
-                    let address = transport.bind_address();
-                    transport
-                        .bind()
-                        .await
-                        .map(OpenedInterface::Udp)
-                        .map_err(|source| OrchestratorError::Bind { address, source })
-                }
-            }
-            .map(|interface| (caps, interface)),
-        };
-        OpenedStart {
-            id: self.id,
-            run: self.run,
-            opened,
+        let Self {
+            id,
+            instance,
+            op,
+            config,
+            landing,
+        } = self;
+        match landing.await {
+            Ok(opened) => opened,
+            // The open's task ended without a result: it panicked (EH63,
+            // EH65), or a Stop withdrew it and it closed what it opened.
+            Err(_) => OpenedStart {
+                id,
+                instance,
+                op,
+                run: ActiveRun::begin(),
+                config,
+                opened: Err(OrchestratorError::OpenEnded),
+                reservation: None,
+            },
         }
     }
 }
@@ -375,21 +391,92 @@ impl OpenedStart {
     pub fn id(&self) -> ChannelId {
         self.id
     }
+
+    /// The operation id of the start this is the result of.
+    pub fn op(&self) -> u64 {
+        self.op
+    }
 }
 
-/// A Channel's stop, begun by [`Listener::begin_stop`] (ADR-052): its tasks,
-/// taken out of the runtime, so [`drain`](Self::drain) can run off the
-/// caller's loop; [`Listener::finish_stop`] lands the result.
+/// Open or bind a prepared interface (§8.2) as part of `run`. A serial open
+/// runs on a blocking thread holding the run's thread lane, which runs on
+/// even if this future is dropped; a UDP bind is async and ends with it.
+async fn open_interface(
+    prepared: Result<(PipelineCapacities, UnopenedInterface), OrchestratorError>,
+    run: &Run,
+) -> Result<(PipelineCapacities, OpenedInterface), OrchestratorError> {
+    let (caps, interface) = prepared?;
+    let opened = match interface {
+        UnopenedInterface::Serial(transport) => transport
+            .open_on(run.lane(Lane::Thread).await)
+            .await
+            .map(OpenedInterface::Serial)
+            .map_err(OrchestratorError::SerialOpen),
+        UnopenedInterface::Udp(transport) => {
+            let address = transport.bind_address();
+            transport
+                .bind()
+                .await
+                .map(OpenedInterface::Udp)
+                .map_err(|source| OrchestratorError::Bind { address, source })
+        }
+    };
+    opened.map(|interface| (caps, interface))
+}
+
+/// What an admitted Stop's drain came to, owned by the coordinator (in the
+/// Channel's Stopping phase) rather than by whoever waits for it, so a
+/// caller that stops waiting or drops its ticket loses nothing.
+struct StopOutcome {
+    /// The drain's result, once it has one.
+    drained: Mutex<Option<Drained>>,
+    /// Flips to `true` when `drained` is filled.
+    done: watch::Sender<bool>,
+}
+
+impl StopOutcome {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            drained: Mutex::new(None),
+            done: watch::channel(false).0,
+        })
+    }
+
+    fn finish(&self, drained: Drained) {
+        *lock_recover(&self.drained) = Some(drained);
+        self.done.send_replace(true);
+    }
+
+    fn is_done(&self) -> bool {
+        *self.done.borrow()
+    }
+
+    async fn wait(&self) {
+        let mut done = self.done.subscribe();
+        while !*done.borrow_and_update() {
+            if done.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// An admitted Stop, for a caller that wants to wait for it (ADR-052). The
+/// drain itself started when the Stop was admitted and runs whether or not
+/// this is awaited; the ticket only observes it.
 pub struct StopTicket {
     id: ChannelId,
-    handle: Option<MonitoredChannel>,
+    op: u64,
+    deadline: Deadline,
+    outcome: Arc<StopOutcome>,
 }
 
-/// A stop whose drain finished, or was abandoned at the grace period, for
-/// [`Listener::finish_stop`].
+/// A Stop whose drain finished, or whose deadline passed, for
+/// [`Listener::finish_stop`]. Dropping it loses nothing: the coordinator
+/// lands the Stop at its next call.
 pub struct DrainedStop {
     id: ChannelId,
-    drained: Option<Drained>,
+    op: u64,
 }
 
 impl StopTicket {
@@ -397,20 +484,14 @@ impl StopTicket {
         self.id
     }
 
-    /// Drain the Channel's tasks gracefully (§110), within
-    /// [`Listener::STOP_GRACE`].
+    /// Wait for the Stop's drain (§110) within what is left of its deadline.
+    /// Work still running at the deadline goes on, counted against the work
+    /// pool, until it actually ends.
     pub async fn drain(self) -> DrainedStop {
-        let drained = drain_all(
-            vec![(self.id, drain_handle(self.handle))],
-            Listener::STOP_GRACE,
-        )
-        .await
-        .into_iter()
-        .next()
-        .and_then(|(_, drained)| drained);
+        let _ = tokio::time::timeout(self.deadline.remaining(), self.outcome.wait()).await;
         DrainedStop {
             id: self.id,
-            drained,
+            op: self.op,
         }
     }
 }
@@ -421,8 +502,6 @@ impl DrainedStop {
     }
 }
 
-/// A reconnect attempt that is due (§9.1, ADR-052): run it as a stop then a
-/// start, and report how it went with [`Listener::finish_reconnect`].
 pub struct ReconnectAttempt {
     id: ChannelId,
     attempt: u32,
@@ -441,6 +520,8 @@ impl ActiveRun {
             id: RunId::mint(),
             started_at: SystemTime::now(),
             started_monotonic: Instant::now(),
+            label: String::new(),
+            transport: "",
         }
     }
 }
@@ -461,6 +542,63 @@ struct LastGood {
     stats: Option<(ChannelStats, tokio::time::Instant)>,
 }
 
+/// A faulted run a reconnect attempt drained before reopening, for
+/// `apply_settlements`.
+struct Settlement {
+    id: ChannelId,
+    instance: u64,
+    run: Option<ActiveRun>,
+    /// `None` when its drain did not finish within the stop grace.
+    drained: Option<Drained>,
+}
+
+/// Where a Channel's lifecycle stands, with what that stage owns (core
+/// redesign step 4). The public [`ChannelState`] is derived from it and never
+/// stored apart from it.
+enum Phase {
+    Stopped,
+    /// An open is out; only the result of operation `op` may land.
+    /// `withdrawn` tells the open a Stop no longer wants it; `open` sees it
+    /// let go of the Channel and its port.
+    Opening {
+        op: u64,
+        withdrawn: Arc<AtomicBool>,
+        open: ClaimWatch,
+        /// Whether an automatic reconnect began it, so turning reconnect off
+        /// withdraws it while leaving a manual Start alone.
+        reconnect: bool,
+    },
+    Running {
+        #[allow(dead_code)]
+        op: u64,
+    },
+    /// A stop is out: its drain's outcome, its deadline, and whether the run
+    /// being stopped had faulted.
+    Stopping {
+        op: u64,
+        outcome: Arc<StopOutcome>,
+        deadline: Deadline,
+        faulted: bool,
+    },
+    /// Faulted. `lingering` sees a reconnect open that turning reconnect off
+    /// withdrew let go; a Stop waits for it as for any withdrawn open.
+    Faulted {
+        lingering: Option<ClaimWatch>,
+    },
+}
+
+impl Phase {
+    fn projection(&self) -> ChannelState {
+        match self {
+            Self::Stopped => ChannelState::Stopped,
+            Self::Opening { .. } => ChannelState::Starting,
+            Self::Running { .. } => ChannelState::Running,
+            Self::Stopping { .. } => ChannelState::Stopping,
+            Self::Faulted { .. } => ChannelState::Faulted,
+        }
+    }
+}
+
 /// Registry entry: the configuration, any accepted-but-unapplied change (§13),
 /// the lifecycle state, and the live handle — usually present while Running, though a
 /// spontaneous fault can leave a handle attached (effective state Faulted) until a
@@ -468,7 +606,10 @@ struct LastGood {
 struct ManagedChannel {
     config: ChannelConfig,
     pending: Option<ChannelConfig>,
-    state: ChannelState,
+    phase: Phase,
+    /// Never reused, even by a Channel re-added from the same settings, so
+    /// late work of an earlier instance cannot match this one.
+    instance: u64,
     handle: Option<MonitoredChannel>,
     /// Pause handle for the running Channel's Display View (§11, §48); `None`
     /// while Stopped.
@@ -522,6 +663,9 @@ struct ManagedChannel {
     retained: RetainedTelemetry,
     /// Start anchors for the currently running Channel, if one opened successfully.
     active_run: Option<ActiveRun>,
+    /// The identity of the run last landed, which an automatic reconnect
+    /// takes over from (see `admit_open`).
+    run_id: Option<u64>,
     /// Newest completed run, retained across ordinary restarts.
     last_run_summary: Option<ListenerRunSummary>,
 }
@@ -553,11 +697,13 @@ impl ManagedChannel {
     /// The state a caller should see: a tripped fault flag overrides the stored
     /// lifecycle state, so a spontaneous transport fault reads as `Faulted`
     /// without waiting for a command to reconcile it (ADR-006).
+    /// The public state: the phase's, except that a Running Channel whose
+    /// monitor saw a fault reads Faulted. Only Running: a Stop already under
+    /// way owns the Channel until it lands, fault or not.
     fn effective_state(&self) -> ChannelState {
-        if self.faulted.load(Ordering::Relaxed) {
-            ChannelState::Faulted
-        } else {
-            self.state
+        match self.phase {
+            Phase::Running { .. } if self.faulted.load(Ordering::Relaxed) => ChannelState::Faulted,
+            _ => self.phase.projection(),
         }
     }
 
@@ -715,6 +861,23 @@ pub enum OrchestratorError {
     /// (§71); nothing was changed.
     #[error("{}", crate::config::describe_channel_errors(.0))]
     Invalid(Vec<crate::config::ChannelConfigError>),
+    /// An earlier open of this Channel, or of the same port, has not
+    /// finished, so the Channel or port may still be held. Names which.
+    #[error(
+        "{0} is still held by an earlier open that has not finished. No new open was started."
+    )]
+    StillHeld(String),
+    /// Too much earlier work has not finished (`lifecycle::BLOCKED_WORK_LIMIT`).
+    #[error("{outstanding} earlier opens and stops have not finished, which is as many as Listener allows at once. No new open was started.")]
+    BlockedWorkLimit { outstanding: usize },
+    /// The open's task ended without a result: it panicked, or a Stop
+    /// withdrew it.
+    #[error("the open ended without a result")]
+    OpenEnded,
+    /// A start or stop runs as a task; no async runtime was running, so
+    /// nothing was changed.
+    #[error("no async runtime is running to start or stop the channel on; nothing was changed")]
+    NoRuntime,
 }
 
 /// The runtime orchestrator (§97.1). Owns channels; drives their lifecycle.
@@ -725,10 +888,24 @@ pub struct Listener {
     caps: PipelineCapacities,
     /// The reconnect pace (§9.1). Always `crate::retry`'s, but tests shorten it.
     reconnect_backoff: crate::retry::Backoff,
+    /// The bound on potentially blocked work, and what it still holds. It
+    /// outlives the Channels, so removing one drops nothing its work holds.
+    pool: WorkPool,
+    /// Opens that finished after their waiter was gone, for `reconcile`.
+    orphans: Arc<Mutex<Vec<OpenedStart>>>,
+    /// Faulted runs that reconnect attempts finished draining.
+    settlements: Arc<Mutex<Vec<Settlement>>>,
+    /// Channels whose stop was incomplete earlier in the session, by name,
+    /// for the shutdown outcome: the end of those recordings may be missing
+    /// even though the channel stopped long before.
+    incomplete_stops: Vec<String>,
     /// Tests stand in for an interface that is slow to open, such as a
     /// Bluetooth serial port whose device is off.
     #[cfg(test)]
     open_delay: Option<Duration>,
+    /// Tests hold every open until a permit is added here.
+    #[cfg(test)]
+    open_hold: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Listener {
@@ -741,8 +918,19 @@ impl Listener {
             events_rx: Some(events_rx),
             caps,
             reconnect_backoff: crate::retry::Backoff::default(),
+            // Tests each get their own pool, so one test's counts are not
+            // another's; the process pool is otherwise the same type.
+            #[cfg(not(test))]
+            pool: WorkPool::process(),
+            #[cfg(test)]
+            pool: WorkPool::with_limit(super::lifecycle::BLOCKED_WORK_LIMIT),
+            orphans: Arc::new(Mutex::new(Vec::new())),
+            settlements: Arc::new(Mutex::new(Vec::new())),
+            incomplete_stops: Vec::new(),
             #[cfg(test)]
             open_delay: None,
+            #[cfg(test)]
+            open_hold: None,
         }
     }
 
@@ -750,6 +938,27 @@ impl Listener {
     #[cfg(test)]
     pub(crate) fn delay_opens_for_test(&mut self, delay: Duration) {
         self.open_delay = Some(delay);
+    }
+
+    /// Hold every open, as an OS call that does not return would, until a
+    /// permit is added to the returned semaphore (tests only).
+    #[cfg(test)]
+    pub(crate) fn hold_opens_for_test(&mut self) -> Arc<tokio::sync::Semaphore> {
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        self.open_hold = Some(Arc::clone(&hold));
+        hold
+    }
+
+    /// Bound blocked work at `limit` instead of the default (tests only).
+    #[cfg(test)]
+    pub(crate) fn limit_blocked_work_for_test(&mut self, limit: usize) {
+        self.pool = WorkPool::with_limit(limit);
+    }
+
+    /// The units runs hold now (tests only).
+    #[cfg(test)]
+    pub(crate) fn units_taken_for_test(&self) -> usize {
+        self.pool.units_taken()
     }
 
     /// Reconnect at `backoff`'s pace instead of `crate::retry`'s (tests only).
@@ -777,7 +986,8 @@ impl Listener {
             ManagedChannel {
                 config: config.into_inner(),
                 pending: None,
-                state: ChannelState::Stopped,
+                phase: Phase::Stopped,
+                instance: new_instance(),
                 handle: None,
                 display_pause: None,
                 faulted: Arc::new(AtomicBool::new(false)),
@@ -793,6 +1003,7 @@ impl Listener {
                 start_fault_log: None,
                 retained: RetainedTelemetry::default(),
                 active_run: None,
+                run_id: None,
                 last_run_summary: None,
             },
         );
@@ -812,6 +1023,20 @@ impl Listener {
             if !policy.enabled {
                 channel.reconnect_state = None;
                 channel.reconnect_carry = None;
+                // A reconnect open already out is withdrawn for good: turning
+                // reconnect back on later cannot let it land.
+                if let Phase::Opening {
+                    withdrawn,
+                    open,
+                    reconnect: true,
+                    ..
+                } = &channel.phase
+                {
+                    withdrawn.store(true, Ordering::Release);
+                    channel.phase = Phase::Faulted {
+                        lingering: Some(open.clone()),
+                    };
+                }
             }
             channel.config.reconnect = policy;
         }
@@ -1178,12 +1403,6 @@ impl Listener {
             .ok_or(OrchestratorError::NoRunningDisplay(channel))
     }
 
-    fn set_state(&mut self, id: ChannelId, state: ChannelState) {
-        if let Some(channel) = self.channels.get_mut(&id) {
-            channel.state = state;
-        }
-    }
-
     /// Start a Channel (§10.1): Stopped → Starting → Running, opening the
     /// interface. A resource failure takes Starting → Faulted (§8.2, §71).
     /// The three phases run back to back; a caller that must keep serving
@@ -1194,26 +1413,97 @@ impl Listener {
         self.finish_start(opened)
     }
 
-    /// Begin a start (ADR-052): check the transition, mark the Channel
-    /// Starting and build its interface. Nothing opens here:
-    /// [`StartTicket::open`] does that, and [`finish_start`](Self::finish_start)
-    /// lands it. A Channel that cannot be built still gets a ticket, whose open
-    /// fails, so every start fault lands the same way.
+    /// Admit a start (ADR-052): check the transition and the Channel's claim,
+    /// count the open against the work pool, mark the Channel Starting and
+    /// set its open running as a task of its own. Refused before any of that
+    /// when the Channel or its port is still held by an earlier open, or the
+    /// pool is full. [`StartTicket::open`] waits for the result, and
+    /// [`finish_start`](Self::finish_start) lands it. A Channel that cannot be
+    /// built still gets a ticket, whose open fails, so every start fault lands
+    /// the same way.
     pub fn begin_start(&mut self, id: ChannelId) -> Result<StartTicket, OrchestratorError> {
-        let config = {
+        self.reconcile();
+        let (config, instance) = {
             let channel = self
                 .channels
                 .get(&id)
                 .ok_or(OrchestratorError::UnknownChannel(id))?;
             let from = channel.effective_state();
-            if !from.can_transition_to(ChannelState::Starting) {
+            // A Faulted Channel goes back to Stopped first (§8.5); only an
+            // automatic reconnect opens straight from Faulted.
+            if from != ChannelState::Stopped {
                 return Err(OrchestratorError::IllegalTransition {
                     from,
                     to: ChannelState::Starting,
                 });
             }
-            channel.config.clone()
+            (channel.config.clone(), channel.instance)
         };
+        self.admit_open(id, instance, config, false)
+    }
+
+    /// Begin an automatic reconnect attempt's open (§9.1): straight from
+    /// Faulted to Starting, with no Stopped between. The attempt's task first
+    /// drains the faulted run, so its port is released before the reopen, and
+    /// hands its facts to be settled before the new run can land; a Stop that
+    /// withdraws the attempt still has them settled.
+    pub fn begin_reconnect(&mut self, id: ChannelId) -> Result<StartTicket, OrchestratorError> {
+        self.reconcile();
+        let channel = self
+            .channels
+            .get(&id)
+            .ok_or(OrchestratorError::UnknownChannel(id))?;
+        let from = channel.effective_state();
+        if from != ChannelState::Faulted {
+            return Err(OrchestratorError::IllegalTransition {
+                from,
+                to: ChannelState::Starting,
+            });
+        }
+        let (config, instance) = (channel.config.clone(), channel.instance);
+        self.admit_open(id, instance, config, true)
+    }
+
+    /// The part of a start shared with an automatic reconnect: admission,
+    /// Starting, and the open's task. `reopen` takes the faulted run along,
+    /// for the task to drain first.
+    fn admit_open(
+        &mut self,
+        id: ChannelId,
+        instance: u64,
+        config: ChannelConfig,
+        reopen: bool,
+    ) -> Result<StartTicket, OrchestratorError> {
+        // The open runs as a task, so check it can before changing anything.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Err(OrchestratorError::NoRuntime);
+        };
+        let (resource, units) = match &config.interface {
+            InterfaceConfig::Serial(serial) => {
+                (Some(Resource::serial(&serial.port)), SERIAL_RUN_UNITS)
+            }
+            InterfaceConfig::Udp(udp) => (
+                Resource::udp(&udp.bind_address, udp.port, udp.shared_port),
+                UDP_RUN_UNITS,
+            ),
+        };
+        // A reconnect drains the faulted run before it opens, so it does not
+        // count that run's claim against itself; a user's Start does.
+        let prior = self
+            .channels
+            .get(&id)
+            .and_then(|c| c.run_id)
+            .filter(|_| reopen);
+        let admitted = match prior {
+            Some(prior) => self.pool.admit_run_after(prior, instance, resource, units),
+            None => self.pool.admit_run(instance, resource, units),
+        };
+        let reservation = admitted.map_err(|refusal| match refusal {
+            Refusal::Exhausted { outstanding } => {
+                OrchestratorError::BlockedWorkLimit { outstanding }
+            }
+            Refusal::Claimed(what) => OrchestratorError::StillHeld(what),
+        })?;
 
         // Note: a recording-destination collision (§121, ADR-014) is **not** checked
         // here — it must not fault the *channel* (reception is fine; only recording can't
@@ -1222,12 +1512,26 @@ impl Listener {
         // earlier version faulted the whole channel here, which wrongly stopped reception
         // and showed the bind/port recourse.)
 
+        let op = new_operation();
+        let withdrawn = Arc::new(AtomicBool::new(false));
+        let prior = if reopen {
+            self.channels
+                .get_mut(&id)
+                .map(|c| (c.handle.take(), c.active_run.take()))
+        } else {
+            None
+        };
         // Install a fresh fault flag for this run (ADR-006); the monitor flips it
         // on a spontaneous fault and `state()`/validation read it back.
         if let Some(channel) = self.channels.get_mut(&id) {
             channel.faulted = Arc::new(AtomicBool::new(false));
             channel.run_name = Some(config.name.as_str().to_owned());
-            channel.state = ChannelState::Starting;
+            channel.phase = Phase::Opening {
+                op,
+                withdrawn: Arc::clone(&withdrawn),
+                open: reservation.claim_watch(),
+                reconnect: reopen,
+            };
             // `retained_diagnostics` is left in place: `spawn_data` reads it to seed the
             // new pipeline (§88). While Running, the live pipeline snapshot is served
             // instead (the handle exists), so this stale copy is never shown; the next
@@ -1236,35 +1540,104 @@ impl Listener {
         let prepared = self
             .channel_caps(&config)
             .and_then(|caps| Ok((caps, Self::build_interface(id, &config.interface)?)));
+        let (deliver, landing) = oneshot::channel();
+        let orphans = Arc::clone(&self.orphans);
+        let settlements = Arc::clone(&self.settlements);
+        #[cfg(test)]
+        let (delay, hold) = (self.open_delay, self.open_hold.clone());
+        let accepted = config.clone();
+        runtime.spawn(async move {
+            // `reservation` holds the run's units and claim until the last of
+            // its work ends, however its waiter fared: a serial open's worker
+            // holds the thread lane, and the landed run hands it on.
+            if let Some((handle, run)) = prior {
+                // The faulted run's tasks have ended, so this is quick; a
+                // finalize stuck on a drive is bounded like any stop's.
+                let drained = tokio::time::timeout(Listener::STOP_GRACE, drain_handle(handle))
+                    .await
+                    .ok();
+                lock_recover(&settlements).push(Settlement {
+                    id,
+                    instance,
+                    run,
+                    drained,
+                });
+            }
+            #[cfg(test)]
+            {
+                if let Some(hold) = hold {
+                    if let Ok(permit) = hold.acquire().await {
+                        permit.forget();
+                    }
+                }
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            let opened = OpenedStart {
+                id,
+                instance,
+                op,
+                run: ActiveRun::begin(),
+                config: accepted,
+                opened: open_interface(prepared, &reservation).await,
+                reservation: Some(reservation),
+            };
+            if withdrawn.load(Ordering::Acquire) {
+                // A Stop withdrew this open: close what it opened here.
+                return;
+            }
+            if let Err(opened) = deliver.send(opened) {
+                lock_recover(&orphans).push(opened);
+            }
+        });
         Ok(StartTicket {
             id,
-            run: ActiveRun::begin(),
-            prepared,
-            #[cfg(test)]
-            open_delay: self.open_delay,
+            instance,
+            op,
+            config,
+            landing,
         })
     }
 
     /// Land a start (ADR-052): wire the opened interface into its pipeline and
     /// take the Channel to Running, or take it to Faulted with the reason
-    /// retained (§8.2, §71). A Channel no longer Starting drops what opened.
+    /// retained (§8.2, §71). Only the open the Channel is waiting for may
+    /// land: a result for another operation, an earlier instance of the
+    /// Channel, or an open a Stop withdrew is dropped, closing what it opened.
     pub fn finish_start(&mut self, opened: OpenedStart) -> Result<(), OrchestratorError> {
-        let OpenedStart { id, run, opened } = opened;
+        let OpenedStart {
+            id,
+            instance,
+            op,
+            run,
+            config,
+            opened,
+            reservation,
+        } = opened;
+        self.apply_settlements();
         let channel = self
             .channels
             .get(&id)
             .ok_or(OrchestratorError::UnknownChannel(id))?;
-        if channel.state != ChannelState::Starting {
+        let current = channel.instance == instance
+            && matches!(channel.phase, Phase::Opening { op: o, .. } if o == op);
+        if !current {
             return Err(OrchestratorError::IllegalTransition {
                 from: channel.effective_state(),
                 to: ChannelState::Running,
             });
         }
-        let config = channel.config.clone();
         let faulted = channel.faulted.clone();
-        match opened {
-            Ok((caps, interface)) => {
-                let (handle, serial_control) = self.wire(id, &config, interface, caps, faulted);
+        match opened.and_then(|opened| {
+            reservation
+                .map(|run| (opened, run))
+                .ok_or(OrchestratorError::OpenEnded)
+        }) {
+            Ok(((caps, interface), reservation)) => {
+                let run_id = reservation.id();
+                let (handle, serial_control) =
+                    self.wire(id, &config, interface, caps, faulted, reservation);
                 let display_pause = Some(handle.display_pause().clone());
                 if let Some(channel) = self.channels.get_mut(&id) {
                     channel.start_worked();
@@ -1272,14 +1645,21 @@ impl Listener {
                     *lock_recover(&channel.last_good) = LastGood::default();
                     channel.display_pause = display_pause;
                     channel.serial_control = serial_control;
-                    channel.state = ChannelState::Running;
-                    channel.active_run = Some(run);
+                    channel.phase = Phase::Running { op };
+                    channel.run_id = Some(run_id);
+                    channel.active_run = Some(ActiveRun {
+                        label: config.name.as_str().to_owned(),
+                        transport: transport_name(&config.interface),
+                        ..run
+                    });
                 }
                 let _ = self.events_tx.try_send(RuntimeEvent::ChannelStarted(id));
                 Ok(())
             }
             Err(err) => {
-                self.set_state(id, ChannelState::Faulted);
+                if let Some(channel) = self.channels.get_mut(&id) {
+                    channel.phase = Phase::Faulted { lingering: None };
+                }
                 // Retain the start fault as an ERROR diagnostic (a bind conflict never
                 // ran a pipeline, so it isn't in any pipeline log) — so it shows in the
                 // diagnostics list and survives the next restart like the INFO entries.
@@ -1304,20 +1684,58 @@ impl Listener {
         }
     }
 
+    /// Settle what callers left behind: an open whose ticket was dropped
+    /// lands here, and a stop whose ticket and result were both dropped lands
+    /// as incomplete. So no Channel waits in Starting or Stopping for a
+    /// caller that has gone.
+    fn reconcile(&mut self) {
+        self.apply_settlements();
+        let orphans = std::mem::take(&mut *lock_recover(&self.orphans));
+        for opened in orphans {
+            let _ = self.finish_start(opened);
+        }
+        let due: Vec<ChannelId> = self
+            .channels
+            .iter()
+            .filter(|(_, c)| {
+                matches!(&c.phase, Phase::Stopping { outcome, deadline, .. }
+                    if outcome.is_done() || deadline.passed())
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in due {
+            self.land_stop(id);
+        }
+    }
+
+    /// Settle what callers left behind (see `reconcile`), for a caller with
+    /// no other reason to call in.
+    pub fn settle(&mut self) {
+        self.reconcile();
+    }
+
+    /// The units of potentially blocked work that runs hold now, including
+    /// runs whose Channel has stopped or gone but whose work has not ended.
+    pub fn blocked_work(&self) -> usize {
+        self.pool.units_taken()
+    }
+
     /// Stop a Channel (§10.2). A Running Channel is stopped gracefully (§110); a
-    /// Faulted Channel is returned to Stopped (§8.5). Other states are illegal.
+    /// Starting Channel's open is withdrawn, and whatever it opens is closed
+    /// rather than run; a Faulted Channel is returned to Stopped (§8.5). Other
+    /// states are illegal.
     ///
-    /// Split into three phases so a caller can bound only the *await* (the graceful
-    /// drain) without abandoning the bookkeeping: `begin_stop` marks Stopping and takes
-    /// the handle out (cheap, synchronous), `drain_handle` awaits the handle's
-    /// shutdown (the only part that can hang), and `finish_stop` lands the channel in
-    /// Stopped and announces it. `shutdown` uses the phases directly so a timed-out
-    /// drain still runs `finish_stop`; everyone else uses this convenience wrapper.
+    /// Split into three phases so a caller can bound only the *await* without
+    /// abandoning the bookkeeping: `begin_stop` marks Stopping and takes out
+    /// what must be waited for (cheap, synchronous), [`StopTicket::drain`]
+    /// waits for it, and `finish_stop` lands the Channel in Stopped.
     ///
-    /// Bounded by [`STOP_GRACE`](Self::STOP_GRACE): a stop stuck on a drive that
-    /// stopped answering is abandoned, logged as "finalization incomplete", and
-    /// the Channel still lands in Stopped — so no caller, the GUI's driver
-    /// included, waits on it indefinitely.
+    /// Bounded by one deadline, [`STOP_GRACE`](Self::STOP_GRACE) from the
+    /// Stop: work still running then (a drive that stopped answering, an open
+    /// stuck in the OS) is abandoned and logged as "finalization incomplete",
+    /// and the Channel still lands in Stopped, so no caller, the GUI's driver
+    /// included, waits on it indefinitely. The abandoned work stays counted,
+    /// and keeps the Channel and its port from opening again, until it ends.
     pub async fn stop(&mut self, id: ChannelId) -> Result<(), OrchestratorError> {
         let ticket = self.begin_stop(id)?;
         let drained = ticket.drain().await;
@@ -1325,29 +1743,124 @@ impl Listener {
         Ok(())
     }
 
-    /// Begin a stop (ADR-052): mark a Running Channel Stopping and take its
-    /// tasks out, so [`StopTicket::drain`] can run off the caller's loop.
-    /// Illegal from any state but Running or Faulted.
+    /// Admit a stop (ADR-052): mark the Channel Stopping, take out its tasks
+    /// or withdraw its open, and start the Stop's deadline. Illegal from
+    /// Stopped and Stopping.
     pub fn begin_stop(&mut self, id: ChannelId) -> Result<StopTicket, OrchestratorError> {
+        self.reconcile();
+        self.begin_stop_by(id, Deadline::after(Self::STOP_GRACE))
+    }
+
+    fn begin_stop_by(
+        &mut self,
+        id: ChannelId,
+        deadline: Deadline,
+    ) -> Result<StopTicket, OrchestratorError> {
+        let channel = self
+            .channels
+            .get_mut(&id)
+            .ok_or(OrchestratorError::UnknownChannel(id))?;
+        // The drain starts here, so check it can before changing anything.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Err(OrchestratorError::NoRuntime);
+        };
+        let state = channel.effective_state();
+        let (handle, open) = match &channel.phase {
+            // Running → graceful drain; Faulted → §8.5 recovery. Both consume the
+            // handle (a spontaneous fault leaves one whose tasks have already ended; a
+            // start-time fault leaves none).
+            Phase::Faulted { lingering } => (channel.handle.take(), lingering.clone()),
+            _ if state == ChannelState::Faulted => (channel.handle.take(), None),
+            Phase::Running { .. } => (channel.handle.take(), None),
+            // Withdraw the open: it may no longer land, and closes what it opens.
+            Phase::Opening {
+                withdrawn, open, ..
+            } => {
+                withdrawn.store(true, Ordering::Release);
+                (None, Some(open.clone()))
+            }
+            Phase::Stopped | Phase::Stopping { .. } => {
+                return Err(OrchestratorError::IllegalTransition {
+                    from: state,
+                    to: ChannelState::Stopped,
+                })
+            }
+        };
+        let op = new_operation();
+        let outcome = StopOutcome::new();
+        channel.phase = Phase::Stopping {
+            op,
+            outcome: Arc::clone(&outcome),
+            deadline,
+            faulted: state == ChannelState::Faulted,
+        };
+        // Drain the Channel's tasks, and wait for a withdrawn open to let go.
+        // The drain only waits, so it takes no units: the run's own work
+        // holds them until it ends.
+        let finished = Arc::clone(&outcome);
+        runtime.spawn(async move {
+            let drain = tokio::spawn(drain_handle(handle));
+            let drained = drain.await.unwrap_or_else(|_| Drained::pipeline_panicked());
+            if let Some(open) = open {
+                open.released().await;
+            }
+            finished.finish(drained);
+        });
         Ok(StopTicket {
             id,
-            handle: self.take_for_stop(id)?,
+            op,
+            deadline,
+            outcome,
         })
     }
 
-    /// Land a drained stop in Stopped (ADR-052). Returns the Channel's name
-    /// when its finalization is incomplete: the drain was abandoned at the
-    /// grace period, the pipeline's own close gave up, or the pipeline panicked.
+    /// Land a stop in Stopped (ADR-052). Returns the Channel's name when its
+    /// finalization is incomplete: the deadline passed with work still
+    /// running, the pipeline's own close gave up, or the pipeline panicked.
+    /// A result for a stop the Channel is no longer in changes nothing.
     pub fn finish_stop(&mut self, drained: DrainedStop) -> Option<String> {
-        self.finish_drained(drained.id, drained.drained)
+        let current = self
+            .channels
+            .get(&drained.id)
+            .is_some_and(|c| matches!(c.phase, Phase::Stopping { op, .. } if op == drained.op));
+        if !current {
+            return None;
+        }
+        self.land_stop(drained.id)
     }
 
-    /// Land a drained Channel in Stopped (see [`drain_all`]); `None` marks a
-    /// drain abandoned at the grace period, which is logged as "finalization
-    /// incomplete". Returns the Channel's name when its finalization is
-    /// incomplete: abandoned, given up by the pipeline, or a pipeline that
-    /// panicked (logged here, as it logged nothing itself).
+    /// Land a stopping Channel from its Stop's outcome: what the drain came
+    /// to, or incomplete if it has not finished.
+    fn land_stop(&mut self, id: ChannelId) -> Option<String> {
+        let drained = match self.channels.get(&id).map(|c| &c.phase) {
+            Some(Phase::Stopping { outcome, .. }) => lock_recover(&outcome.drained).take(),
+            _ => return None,
+        };
+        self.finish_drained(id, drained)
+    }
+
+    /// Land a stopping Channel in Stopped; `None` marks a stop whose deadline
+    /// passed, which is logged as "finalization incomplete". Returns the
+    /// Channel's name when its finalization is incomplete: abandoned, given up
+    /// by the pipeline, or a pipeline that panicked (logged here, as it logged
+    /// nothing itself).
     fn finish_drained(&mut self, id: ChannelId, drained: Option<Drained>) -> Option<String> {
+        let incomplete = self.land_drained(id, drained);
+        if let Some(name) = &incomplete {
+            self.record_incomplete_stop(name.clone());
+        }
+        incomplete
+    }
+
+    /// Keep `name` for the shutdown outcome, once.
+    fn record_incomplete_stop(&mut self, name: String) {
+        if !self.incomplete_stops.contains(&name) {
+            self.incomplete_stops.push(name);
+        }
+    }
+
+    fn land_drained(&mut self, id: ChannelId, drained: Option<Drained>) -> Option<String> {
+        self.apply_settlements();
         let Some(drained) = drained else {
             // A timed-out drain has no final snapshot, and nothing has said so.
             self.land_stopped(id, None, false);
@@ -1369,39 +1882,39 @@ impl Listener {
         }
     }
 
+    /// Admit a stop and hand back only the running Channel's handle, for a
+    /// test that drains and lands it by hand (tests only).
+    #[cfg(test)]
+    fn take_for_stop(
+        &mut self,
+        id: ChannelId,
+    ) -> Result<Option<MonitoredChannel>, OrchestratorError> {
+        let channel = self
+            .channels
+            .get_mut(&id)
+            .ok_or(OrchestratorError::UnknownChannel(id))?;
+        let state = channel.effective_state();
+        if !matches!(state, ChannelState::Running | ChannelState::Faulted) {
+            return Err(OrchestratorError::IllegalTransition {
+                from: state,
+                to: ChannelState::Stopped,
+            });
+        }
+        // Stopping with an outcome nothing fills: the test lands it by hand.
+        channel.phase = Phase::Stopping {
+            op: new_operation(),
+            outcome: StopOutcome::new(),
+            deadline: Deadline::after(Self::STOP_GRACE),
+            faulted: state == ChannelState::Faulted,
+        };
+        Ok(channel.handle.take())
+    }
+
     /// A Channel's name for output, or its id when it is not known.
     fn channel_name(&self, id: ChannelId) -> String {
         self.channels
             .get(&id)
             .map_or_else(|| id.to_string(), |c| c.config.name.as_str().to_owned())
-    }
-
-    /// Phase 1 of [`stop`](Self::stop): validate the transition, mark a Running
-    /// channel Stopping, and take its handle out (so the slow drain in `drain_handle`
-    /// owns no `&mut self`). Returns the handle to drain (or `None` if there was none,
-    /// e.g. a start-time fault). Illegal from any state but Running/Faulted.
-    fn take_for_stop(
-        &mut self,
-        id: ChannelId,
-    ) -> Result<Option<MonitoredChannel>, OrchestratorError> {
-        let state = self
-            .state(id)
-            .ok_or(OrchestratorError::UnknownChannel(id))?;
-        match state {
-            // Running → graceful drain; Faulted → §8.5 recovery. Both consume the
-            // handle (a spontaneous fault leaves one whose tasks have already ended; a
-            // start-time fault leaves none) and land in Stopped.
-            ChannelState::Running | ChannelState::Faulted => {
-                if state == ChannelState::Running {
-                    self.set_state(id, ChannelState::Stopping);
-                }
-                Ok(self.channels.get_mut(&id).and_then(|c| c.handle.take()))
-            }
-            other => Err(OrchestratorError::IllegalTransition {
-                from: other,
-                to: ChannelState::Stopped,
-            }),
-        }
     }
 
     /// Land a Channel in Stopped: clear its Display Views, reset the fault flag
@@ -1415,17 +1928,49 @@ impl Listener {
         final_snapshot: Option<ChannelSnapshot>,
         finalization_complete: bool,
     ) {
+        let Some(channel) = self.channels.get_mut(&id) else {
+            return;
+        };
+        let ended_by_fault = channel.faulted.load(Ordering::Relaxed)
+            || matches!(channel.phase, Phase::Stopping { faulted: true, .. });
+        let run = channel.active_run.take();
+        self.settle_run(
+            id,
+            run,
+            final_snapshot,
+            finalization_complete,
+            ended_by_fault,
+        );
         if let Some(channel) = self.channels.get_mut(&id) {
-            let ended_by_fault =
-                channel.faulted.load(Ordering::Relaxed) || channel.state == ChannelState::Faulted;
-            let ran = channel.active_run.is_some();
-            if let Some(run) = channel.active_run.take() {
+            channel.reconnect_state = None;
+            channel.reconnect_carry = None;
+            channel.phase = Phase::Stopped;
+            channel.faulted.store(false, Ordering::Relaxed);
+        }
+        let _ = self.events_tx.try_send(RuntimeEvent::ChannelStopped(id));
+    }
+
+    /// Settle a run that has ended, once (§110): its summary, and the final
+    /// snapshot's diagnostics and telemetry retained for the stopped Channel
+    /// and the next run. Shared by a Stop and by an automatic reconnect, which
+    /// settles the faulted run without announcing a stop.
+    fn settle_run(
+        &mut self,
+        id: ChannelId,
+        run: Option<ActiveRun>,
+        final_snapshot: Option<ChannelSnapshot>,
+        finalization_complete: bool,
+        ended_by_fault: bool,
+    ) {
+        if let Some(channel) = self.channels.get_mut(&id) {
+            let ran = run.is_some();
+            if let Some(run) = run {
                 let finished_at = SystemTime::now();
                 channel.last_run_summary = Some(ListenerRunSummary::completed(
                     run.id,
                     id,
-                    channel.config.name.as_str().to_owned(),
-                    transport_name(&channel.config.interface).to_owned(),
+                    run.label.clone(),
+                    run.transport.to_owned(),
                     run.started_at,
                     finished_at,
                     run.started_monotonic.elapsed(),
@@ -1440,10 +1985,6 @@ impl Listener {
             }
             channel.display_pause = None;
             channel.serial_control = None;
-            channel.reconnect_state = None;
-            channel.reconnect_carry = None;
-            channel.state = ChannelState::Stopped;
-            channel.faulted.store(false, Ordering::Relaxed);
             // Retain the final pipeline's diagnostics (its full log, including the
             // stop-time "Channel stopped"/"Raw recording stopped") so the GUI shows the
             // stopped channel's log and the next start carries it forward. The pipeline's
@@ -1465,7 +2006,43 @@ impl Listener {
                 channel.retained.latest_run_final = false;
             }
         }
-        let _ = self.events_tx.try_send(RuntimeEvent::ChannelStopped(id));
+    }
+
+    /// Settle the faulted runs reconnect attempts have finished draining
+    /// (see `admit_open`). Applied before any open lands or any stop lands, so
+    /// a run is settled before the next one can be published.
+    fn apply_settlements(&mut self) {
+        let settled = std::mem::take(&mut *lock_recover(&self.settlements));
+        for Settlement {
+            id,
+            instance,
+            run,
+            drained,
+        } in settled
+        {
+            if self
+                .channels
+                .get(&id)
+                .is_none_or(|c| c.instance != instance)
+            {
+                continue;
+            }
+            // An incomplete drain counts for the shutdown outcome as a timed-out
+            // Stop does; a pipeline whose close gave up has logged it already.
+            let incomplete = match drained {
+                Some(drained) => {
+                    self.settle_run(id, run, drained.snapshot, drained.finalized, true);
+                    (!drained.finalized).then(|| self.channel_name(id))
+                }
+                None => {
+                    self.settle_run(id, run, None, false, true);
+                    Some(self.note_finalization_incomplete(id))
+                }
+            };
+            if let Some(name) = incomplete {
+                self.record_incomplete_stop(name);
+            }
+        }
     }
 
     /// Accept a configuration change into pending state without applying it
@@ -1517,7 +2094,10 @@ impl Listener {
         let state = self
             .state(id)
             .ok_or(OrchestratorError::UnknownChannel(id))?;
-        if matches!(state, ChannelState::Running | ChannelState::Faulted) {
+        if matches!(
+            state,
+            ChannelState::Running | ChannelState::Faulted | ChannelState::Starting
+        ) {
             self.stop(id).await?;
             Ok(true)
         } else {
@@ -1631,8 +2211,13 @@ impl Listener {
         let state = self
             .state(id)
             .ok_or(OrchestratorError::UnknownChannel(id))?;
-        if matches!(state, ChannelState::Running | ChannelState::Faulted) {
-            // Release the interface/tasks; ignore a stop error — we're discarding it.
+        if matches!(
+            state,
+            ChannelState::Running | ChannelState::Faulted | ChannelState::Starting
+        ) {
+            // Release the interface/tasks, or withdraw the open; ignore a stop
+            // error — we're discarding it. Work still running after the Stop's
+            // deadline stays counted in the pool, which outlives the Channel.
             let _ = self.stop(id).await;
         }
         self.channels.remove(&id);
@@ -1647,46 +2232,74 @@ impl Listener {
     pub const STOP_GRACE: Duration = Duration::from_secs(3);
 
     /// Stop every live Channel (§113, application exit), each independently and
-    /// all at once, within [`STOP_GRACE`](Self::STOP_GRACE). Includes
-    /// spontaneously faulted channels so their tasks and Display Views are
-    /// cleaned up too.
+    /// all at once, under one deadline [`STOP_GRACE`](Self::STOP_GRACE) away.
+    /// Includes spontaneously faulted channels, so their tasks and Display
+    /// Views are cleaned up too, and Starting ones, whose opens are withdrawn.
     ///
-    /// A blocked file operation cannot be cancelled, so a Channel whose stop has
-    /// not finished when the grace expires is abandoned: it is logged as
+    /// A blocked operation cannot be cancelled, so a Channel whose stop has
+    /// not finished at the deadline is abandoned: it is logged as
     /// "finalization incomplete" (§118) and named in the outcome.
     pub async fn shutdown(&mut self) -> ShutdownOutcome {
+        self.shutdown_by(Deadline::after(Self::STOP_GRACE)).await
+    }
+
+    /// [`shutdown`](Self::shutdown) under a `deadline` the caller started
+    /// earlier, so waits it made first share it rather than add to it.
+    pub async fn shutdown_by(&mut self, deadline: Deadline) -> ShutdownOutcome {
+        self.reconcile();
         let live: Vec<ChannelId> = self
             .channels
             .iter()
             .filter(|(_, c)| {
                 matches!(
                     c.effective_state(),
-                    ChannelState::Running | ChannelState::Faulted
+                    ChannelState::Running | ChannelState::Faulted | ChannelState::Starting
                 )
             })
             .map(|(id, _)| *id)
             .collect();
         // Graceful stop (§110) preserves the accepted backlog — it drains the
         // bounded ingest queue into recordings before finalizing — so we prefer
-        // it over a forced abort, which would abandon up to `caps.ingest`
-        // buffered chunks. But it is *bounded*: should a recorder's finalize
-        // hang, the timeout abandons the *wait* so process exit can't deadlock.
-        //
-        // Crucially we time out only the drain, not the bookkeeping: `begin_stop`
-        // takes the handle out (cancelling the transport, so detached tasks wind
-        // down on their own), and `finish_stop` always runs afterward — so even
-        // a timed-out channel lands in Stopped, clears its handles, and emits
-        // ChannelStopped, rather than being abandoned mid-`Stopping`.
-        let drains = live
-            .into_iter()
-            // Not stoppable shouldn't happen — we filtered to live.
-            .filter_map(|id| Some((id, drain_handle(self.take_for_stop(id).ok()?))))
-            .collect();
-        let mut outcome = ShutdownOutcome::default();
-        for (id, drained) in drain_all(drains, Self::STOP_GRACE).await {
-            outcome.incomplete.extend(self.finish_drained(id, drained));
+        // it over a forced abort. It is bounded by the one deadline: a stuck
+        // drain is abandoned, still counted, and its Channel lands in Stopped.
+        let mut drains = tokio::task::JoinSet::new();
+        // A Stop already under way is waited for too, within whichever
+        // deadline comes first, so its outcome is in this one.
+        for (id, channel) in &self.channels {
+            if let Phase::Stopping {
+                op,
+                outcome,
+                deadline: its,
+                ..
+            } = &channel.phase
+            {
+                drains.spawn(
+                    StopTicket {
+                        id: *id,
+                        op: *op,
+                        deadline: its.earlier(deadline),
+                        outcome: Arc::clone(outcome),
+                    }
+                    .drain(),
+                );
+            }
         }
-        outcome
+        for id in live {
+            if let Ok(ticket) = self.begin_stop_by(id, deadline) {
+                drains.spawn(ticket.drain());
+            }
+        }
+        while let Some(joined) = drains.join_next().await {
+            // A drain that panicked dropped its ticket: `reconcile` lands it.
+            if let Ok(drained) = joined {
+                self.finish_stop(drained);
+            }
+        }
+        self.reconcile();
+        // Every stop of the session that was incomplete, this one's included.
+        ShutdownOutcome {
+            incomplete: std::mem::take(&mut self.incomplete_stops),
+        }
     }
 
     /// Log that `id`'s stop did not finish within the grace period (§113,
@@ -1723,16 +2336,20 @@ impl Listener {
     /// hold them up (ADR-052); this serves a caller that can wait.
     ///
     /// For each Channel that is effectively Faulted with reconnect enabled, the
-    /// first call arms a backoff timer; once the backoff elapses, this performs
-    /// a Stop+Start reconnect
-    /// (emitting `ChannelReconnecting`/`ChannelReconnected`), backing off on
-    /// failure at the pace in `crate::retry` until it works. Stop+Start reuses
-    /// the tested lifecycle (Faulted → Stopped → Starting → Running), so the
-    /// events also include the intermediate `ChannelStopped`/`ChannelStarted`.
+    /// first call arms a backoff timer; once the backoff elapses, this reopens
+    /// it straight from Faulted (§9.1: Faulted → Starting → Running), backing
+    /// off on failure at the pace in `crate::retry` until it works. The events
+    /// are `ChannelReconnecting`, then `ChannelStarted` and
+    /// `ChannelReconnected` on success, with no `ChannelStopped` between.
     pub async fn reconnect_tick(&mut self) {
         for attempt in self.reconnects_due(Instant::now(), |_| false) {
-            let _ = self.stop(attempt.id).await;
-            let started = self.start(attempt.id).await.is_ok();
+            let started = match self.begin_reconnect(attempt.id) {
+                Ok(ticket) => {
+                    let opened = ticket.open().await;
+                    self.finish_start(opened).is_ok()
+                }
+                Err(_) => false,
+            };
             self.finish_reconnect(attempt, started, Instant::now());
         }
     }
@@ -1747,6 +2364,9 @@ impl Listener {
         now: Instant,
         busy: impl Fn(ChannelId) -> bool,
     ) -> Vec<ReconnectAttempt> {
+        // Called every tick by the CLI and the GUI, so what callers left
+        // behind is settled within one tick.
+        self.reconcile();
         let candidates: Vec<ChannelId> = self
             .channels
             .iter()
@@ -1826,6 +2446,9 @@ impl Listener {
             return;
         };
         let backoff = self.reconnect_backoff.after(previous.backoff);
+        if let Some(channel) = self.channels.get_mut(&id) {
+            channel.reconnect_state = None;
+        }
         if started {
             let _ = self
                 .events_tx
@@ -1841,7 +2464,9 @@ impl Listener {
             }
             return;
         }
-        if !enabled {
+        // Only a Channel still Faulted retries: a Stop may have withdrawn the
+        // attempt, and a stopped Channel is not waiting to reconnect.
+        if !enabled || self.state(id) != Some(ChannelState::Faulted) {
             return;
         }
         self.set_reconnect_state(
@@ -1902,6 +2527,7 @@ impl Listener {
         interface: OpenedInterface,
         caps: PipelineCapacities,
         faulted: Arc<AtomicBool>,
+        reservation: Run,
     ) -> (MonitoredChannel, Option<SerialControl>) {
         match interface {
             OpenedInterface::Serial(opened) => {
@@ -1931,6 +2557,7 @@ impl Listener {
                         faulted,
                         serial_stall_state: Some(serial_stall_state),
                         notices: (notice_tx, notice_rx),
+                        reservation,
                     },
                 );
                 (
@@ -1956,6 +2583,7 @@ impl Listener {
                         faulted,
                         serial_stall_state: None,
                         notices: (notice_tx, notice_rx),
+                        reservation,
                     },
                 );
                 (handle, None)
@@ -1975,6 +2603,7 @@ impl Listener {
             faulted,
             serial_stall_state,
             notices,
+            reservation,
         } = context;
         spawn_monitored_channel(
             id,
@@ -2013,6 +2642,7 @@ impl Listener {
                 channel_name: Some(config.name.as_str().to_owned()),
             },
             caps,
+            reservation,
             self.events_tx.clone(),
             faulted,
             serial_stall_state,
@@ -2133,33 +2763,6 @@ impl Drained {
     }
 }
 
-/// Drain every Channel at once, each bounded by `grace` (§113: each Channel
-/// shuts down independently). `None` marks a drain that did not finish in
-/// time; it is abandoned. A drain that panicked finished without a final
-/// snapshot and without a confirmed close.
-async fn drain_all<F>(
-    drains: Vec<(ChannelId, F)>,
-    grace: Duration,
-) -> Vec<(ChannelId, Option<Drained>)>
-where
-    F: std::future::Future<Output = Drained> + Send + 'static,
-{
-    let mut set = tokio::task::JoinSet::new();
-    let mut ids = HashMap::new();
-    for (id, drain) in drains {
-        let task = set.spawn(async move { tokio::time::timeout(grace, drain).await.ok() });
-        ids.insert(task.id(), id);
-    }
-    let mut drained = Vec::new();
-    while let Some(joined) = set.join_next_with_id().await {
-        match joined {
-            Ok((task, result)) => drained.push((ids[&task], result)),
-            Err(error) => drained.push((ids[&error.id()], Some(Drained::pipeline_panicked()))),
-        }
-    }
-    drained
-}
-
 /// The renderer a Channel's `.disp` records with (§54): its stored display
 /// view (kept current by `set_view_config`).
 fn display_renderer(config: &ChannelConfig) -> DisplayView {
@@ -2264,12 +2867,18 @@ mod tests {
             None,
             MatchSetup::none(),
             PipelineCapacities::default(),
+            crate::record::physical::test_run(),
             listener.events_tx.clone(),
             faulted.clone(),
             None,
             (notice_tx, notice_rx),
         );
-        listener.channels.get_mut(&id).unwrap().handle = Some(handle);
+        {
+            // Running, as a real start leaves it, until the monitor sees the fault.
+            let channel = listener.channels.get_mut(&id).unwrap();
+            channel.handle = Some(handle);
+            channel.phase = Phase::Running { op: 0 };
+        }
         while !faulted.load(Ordering::Relaxed) {
             tokio::task::yield_now().await;
         }
@@ -2320,12 +2929,18 @@ mod tests {
             None,
             MatchSetup::none(),
             PipelineCapacities::default(),
+            crate::record::physical::test_run(),
             listener.events_tx.clone(),
             faulted.clone(),
             None,
             (notice_tx, notice_rx),
         );
-        listener.channels.get_mut(&id).unwrap().handle = Some(handle);
+        {
+            // Running, as a real start leaves it, until the monitor sees the fault.
+            let channel = listener.channels.get_mut(&id).unwrap();
+            channel.handle = Some(handle);
+            channel.phase = Phase::Running { op: 0 };
+        }
         while !faulted.load(Ordering::Relaxed) {
             tokio::task::yield_now().await;
         }
@@ -2414,7 +3029,10 @@ mod tests {
             .await
             .expect("the pipeline task had already ended");
         assert_eq!(outcome.incomplete, vec![name]);
-        assert_eq!(listener.channels[&id].state, ChannelState::Stopped);
+        assert_eq!(
+            listener.channels[&id].phase.projection(),
+            ChannelState::Stopped
+        );
         let reported = listener.channels[&id]
             .retained_diagnostics
             .iter()
@@ -2424,6 +3042,177 @@ mod tests {
             reported, 1,
             "said once, by the pipeline, not again at shutdown"
         );
+    }
+
+    /// A faulted Channel being stopped reads Stopping, and a second Stop is
+    /// refused: it would replace the first Stop's outcome with a drain of
+    /// nothing and land clean while the first close is still stuck.
+    #[tokio::test]
+    async fn a_faulted_channel_being_stopped_reads_stopping_and_refuses_a_second_stop() {
+        let mut listener = Listener::with_default_capacities();
+        let _ = listener.take_events();
+        let id = fault_with_a_stuck_close(&mut listener).await;
+        assert_eq!(listener.state(id), Some(ChannelState::Faulted));
+        let first = listener.begin_stop(id).unwrap();
+        assert_eq!(listener.state(id), Some(ChannelState::Stopping));
+        assert!(matches!(
+            listener.begin_stop(id),
+            Err(OrchestratorError::IllegalTransition { .. })
+        ));
+        let drained = first.drain().await;
+        assert!(
+            listener.finish_stop(drained).is_some(),
+            "the first Stop's stuck close is reported"
+        );
+    }
+
+    /// Shutdown waits, within its deadline, for a Stop already under way when
+    /// it began, and reports how that Stop ended: here, incomplete.
+    #[tokio::test]
+    async fn shutdown_waits_for_a_stop_already_under_way() {
+        let mut listener = Listener::with_default_capacities();
+        let _ = listener.take_events();
+        let id = fault_with_a_stuck_close(&mut listener).await;
+        let name = listener.channels[&id].config.name.as_str().to_owned();
+        let ticket = listener.begin_stop(id).unwrap();
+
+        let outcome = listener.shutdown().await;
+        assert_eq!(listener.state(id), Some(ChannelState::Stopped));
+        assert_eq!(outcome.incomplete, vec![name]);
+        drop(ticket);
+    }
+
+    /// A Stop whose recording close gave up is reported incomplete, and the
+    /// Channel can still be started again: the recorder's own destination
+    /// lock, not a lifecycle lockout, keeps a new run off a file an old
+    /// writer may still hold.
+    #[tokio::test]
+    async fn an_incomplete_stop_does_not_lock_the_channel_out() {
+        let mut listener = Listener::with_default_capacities();
+        let _ = listener.take_events();
+        let id = fault_with_a_stuck_close(&mut listener).await;
+        tokio::time::sleep(Listener::STOP_GRACE + Duration::from_millis(500)).await;
+        assert!(listener.stop(id).await.is_ok());
+        assert_eq!(listener.state(id), Some(ChannelState::Stopped));
+
+        listener.commit_config(id, checked(udp_channel())).unwrap();
+        listener.start(id).await.unwrap();
+        assert_eq!(listener.state(id), Some(ChannelState::Running));
+        listener.stop(id).await.unwrap();
+    }
+
+    /// A reconnect that could not finish draining the faulted run counts as
+    /// an incomplete stop at shutdown, as a user Stop that timed out does:
+    /// that recording's end may be missing however well the reconnect went.
+    #[tokio::test]
+    async fn an_incomplete_reconnect_drain_reaches_the_shutdown_outcome() {
+        let mut listener = Listener::with_default_capacities();
+        let id = listener.add_channel(checked(udp_channel()));
+        let name = listener.channels[&id].config.name.as_str().to_owned();
+        let instance = listener.channels[&id].instance;
+        lock_recover(&listener.settlements).push(Settlement {
+            id,
+            instance,
+            run: Some(ActiveRun::begin()),
+            drained: None,
+        });
+        listener.settle();
+
+        let outcome = listener.shutdown().await;
+        assert_eq!(outcome.incomplete, vec![name]);
+    }
+
+    /// A Start with no async runtime to run its open on is refused before it
+    /// changes anything: no state, no claim, no counted work.
+    #[test]
+    fn a_start_without_a_runtime_changes_nothing() {
+        let mut listener = Listener::with_default_capacities();
+        let id = listener.add_channel(checked(udp_channel()));
+        assert!(matches!(
+            listener.begin_start(id),
+            Err(OrchestratorError::NoRuntime)
+        ));
+        assert_eq!(listener.state(id), Some(ChannelState::Stopped));
+        assert_eq!(listener.blocked_work(), 0);
+    }
+
+    /// Put a Channel in Faulted with no run, as a start fault leaves it.
+    fn faulted_without_a_run(listener: &mut Listener, id: ChannelId) {
+        listener.channels.get_mut(&id).unwrap().phase = Phase::Faulted { lingering: None };
+    }
+
+    /// Turning reconnect off withdraws a reconnect open for good: turning it
+    /// back on cannot let that open land. (Ported from A.)
+    #[tokio::test]
+    async fn disabling_reconnect_withdraws_an_admitted_open() {
+        use crate::config::ReconnectPolicy;
+        let mut listener = Listener::with_default_capacities();
+        let mut events = listener.take_events().unwrap();
+        let id = listener.add_channel(checked(udp_channel()));
+        listener.set_reconnect_policy(id, ReconnectPolicy { enabled: true });
+        faulted_without_a_run(&mut listener, id);
+        let opened = listener.begin_reconnect(id).unwrap().open().await;
+        listener.set_reconnect_policy(id, ReconnectPolicy { enabled: false });
+        listener.set_reconnect_policy(id, ReconnectPolicy { enabled: true });
+        assert!(listener.finish_start(opened).is_err());
+        assert_eq!(listener.state(id), Some(ChannelState::Faulted));
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, RuntimeEvent::ChannelStarted(_)));
+        }
+        listener.stop(id).await.unwrap();
+        listener.start(id).await.unwrap();
+        listener.stop(id).await.unwrap();
+    }
+
+    /// A revoked reconnect's output that is still held keeps the Channel and
+    /// its port, and a Stop meanwhile is incomplete. (Ported from A.)
+    #[tokio::test(start_paused = true)]
+    async fn revoked_reconnect_output_remains_a_stop_obligation() {
+        use crate::config::ReconnectPolicy;
+        let mut listener = Listener::with_default_capacities();
+        let _events = listener.take_events();
+        let id = listener.add_channel(checked(udp_channel()));
+        faulted_without_a_run(&mut listener, id);
+        let opened = listener.begin_reconnect(id).unwrap().open().await;
+        listener.set_reconnect_policy(id, ReconnectPolicy { enabled: false });
+        listener.stop(id).await.unwrap();
+        assert!(!listener.shutdown().await.is_complete());
+        assert!(listener.begin_start(id).is_err());
+        drop(opened);
+        listener.start(id).await.unwrap();
+        listener.stop(id).await.unwrap();
+    }
+
+    /// Reconnect policy never withdraws a manual Start. (Ported from A.)
+    #[tokio::test]
+    async fn reconnect_policy_does_not_withdraw_a_manual_start() {
+        use crate::config::ReconnectPolicy;
+        let mut listener = Listener::with_default_capacities();
+        let _events = listener.take_events();
+        let id = listener.add_channel(checked(udp_channel()));
+        let opened = listener.begin_start(id).unwrap().open().await;
+        listener.set_reconnect_policy(id, ReconnectPolicy { enabled: false });
+        listener.finish_start(opened).unwrap();
+        listener.stop(id).await.unwrap();
+    }
+
+    /// A Stop's deadline is fixed when it is admitted: a caller that comes
+    /// to wait late gets only what is left of it. (Ported from A.)
+    #[tokio::test(start_paused = true)]
+    async fn a_late_waiter_gets_only_what_is_left_of_the_stop_deadline() {
+        let mut listener = Listener::with_default_capacities();
+        let gate = listener.hold_opens_for_test();
+        let id = listener.add_channel(checked(udp_channel()));
+        let opening = listener.begin_start(id).unwrap();
+        let ticket = listener.begin_stop(id).unwrap();
+        tokio::time::advance(Duration::from_secs(2)).await;
+
+        let resumed = tokio::time::Instant::now();
+        let drained = ticket.drain().await;
+        assert!(resumed.elapsed() <= Duration::from_secs(1));
+        assert!(listener.finish_stop(drained).is_some());
+        gate.add_permits(1);
+        drop(opening);
     }
 
     /// A Running Channel that answers once (three bytes), then faults into a
@@ -2486,6 +3275,7 @@ mod tests {
             None,
             MatchSetup::none(),
             PipelineCapacities::default(),
+            crate::record::physical::test_run(),
             listener.events_tx.clone(),
             faulted.clone(),
             None,
@@ -2494,7 +3284,7 @@ mod tests {
         {
             let channel = listener.channels.get_mut(&id).unwrap();
             channel.handle = Some(handle);
-            channel.state = ChannelState::Running;
+            channel.phase = Phase::Running { op: 0 };
         }
 
         let answered = tokio::time::timeout(Duration::from_secs(5), async {
@@ -2676,28 +3466,28 @@ mod tests {
         assert!(age >= Duration::from_secs(12));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn shutdown_drains_every_channel_at_once_and_abandons_a_stuck_one() {
-        // §113: each Channel shuts down independently, and a drain that cannot
-        // finish is abandoned at the grace period instead of holding up exit.
-        type Drain = std::pin::Pin<Box<dyn std::future::Future<Output = Drained> + Send>>;
-        let (stuck, quick) = (ChannelId::new(), ChannelId::new());
-        let drains: Vec<(ChannelId, Drain)> = vec![
-            (stuck, Box::pin(std::future::pending())),
-            (quick, Box::pin(async { Drained::default() })),
-        ];
-        let started = std::time::Instant::now();
-        let mut finished: Vec<(ChannelId, bool)> = drain_all(drains, Duration::from_millis(200))
-            .await
-            .into_iter()
-            .map(|(id, drained)| (id, drained.is_some()))
-            .collect();
-        finished.sort_by_key(|(id, _)| *id != stuck);
-        assert_eq!(finished, vec![(stuck, false), (quick, true)]);
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "the grace bounds the whole shutdown, not each channel in turn"
+        // §113: each Channel shuts down independently, under one deadline,
+        // and work that cannot finish is abandoned instead of holding up exit.
+        let mut listener = Listener::with_default_capacities();
+        let _ = listener.take_events();
+        let quick = listener.add_channel(checked(udp_channel()));
+        listener.start(quick).await.unwrap();
+        let _hold = listener.hold_opens_for_test();
+        let stuck = listener.add_channel(checked(udp_channel()));
+        let _ticket = listener.begin_start(stuck).unwrap();
+
+        let started = tokio::time::Instant::now();
+        let outcome = listener.shutdown().await;
+        assert_eq!(outcome.incomplete, vec![listener.channel_name(stuck)]);
+        assert_eq!(
+            started.elapsed(),
+            Listener::STOP_GRACE,
+            "one deadline for all"
         );
+        assert_eq!(listener.state(quick), Some(ChannelState::Stopped));
+        assert_eq!(listener.state(stuck), Some(ChannelState::Stopped));
     }
 
     #[test]
@@ -3663,6 +4453,37 @@ mod tests {
         assert!(!stats.reconnect_pending, "the row reads Faulted");
     }
 
+    /// A Stop that withdrew a reconnect attempt ends the retry: the attempt
+    /// lands as failed after the Channel is Stopped, and must not arm another,
+    /// or a stopped Channel would show a reconnect counting down for ever.
+    #[tokio::test]
+    async fn a_reconnect_attempt_a_stop_withdrew_arms_no_retry() {
+        let mut listener = Listener::with_default_capacities();
+        let _events = listener.take_events();
+        let mut config = udp_channel();
+        if let InterfaceConfig::Udp(udp) = &mut config.interface {
+            udp.bind_address = UNBINDABLE.to_string(); // start always fails
+        }
+        config.reconnect = reconnect_on();
+        let id = listener.add_channel(checked(config));
+        assert!(listener.start(id).await.is_err());
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        assert!(listener.reconnects_due(at(0), |_| false).is_empty());
+        let due = listener.reconnects_due(at(10), |_| false).pop().unwrap();
+
+        // The attempt is out; the user stops the Channel; the attempt lands.
+        let attempt = listener.begin_reconnect(id).unwrap();
+        listener.stop(id).await.unwrap();
+        assert!(listener.finish_start(attempt.open().await).is_err());
+        listener.finish_reconnect(due, false, at(11));
+
+        assert_eq!(listener.state(id), Some(ChannelState::Stopped));
+        let stats = listener.channel_stats(id).await.unwrap();
+        assert_eq!(stats.reconnect, None, "no retry is shown");
+        assert!(!stats.reconnect_pending, "the row reads Stopped");
+    }
+
     #[tokio::test]
     async fn turning_reconnect_off_during_a_successful_attempt_keeps_no_sequence() {
         // A success that lands after reconnect was turned off must not leave
@@ -4100,10 +4921,8 @@ mod tests {
         let handle = listener.take_for_stop(id).unwrap();
         drop(handle);
 
-        type Drain = std::pin::Pin<Box<dyn std::future::Future<Output = Drained> + Send>>;
-        let panicking: Drain = Box::pin(async { panic!("the drain task failed") });
-        let mut results = drain_all(vec![(id, panicking)], Duration::from_secs(5)).await;
-        let (_, drained) = results.pop().unwrap();
+        // What `StopTicket::drain` makes of a drain task that panicked.
+        let drained = Some(Drained::pipeline_panicked());
 
         let expected = listener.channel_name(id);
         let named = listener.finish_drained(id, drained);
@@ -4201,6 +5020,652 @@ mod tests {
         let snapshot = listener.snapshot(id).await.unwrap();
         assert_eq!(snapshot.provenance, Provenance::Retained);
         assert_eq!(snapshot.activity.total_bytes, 0);
+    }
+
+    // ---- Step 4: who owns an open, a stop and what they hold ----
+
+    fn named_udp(name: &str) -> ChannelConfig {
+        let mut config = udp_channel();
+        config.name = crate::core::ChannelName::new(name);
+        config
+    }
+
+    fn serial_on(name: &str, port: &str) -> ChannelConfig {
+        let mut config = templates::serial_template();
+        config.name = crate::core::ChannelName::new(name);
+        if let InterfaceConfig::Serial(serial) = &mut config.interface {
+            serial.port = port.to_owned();
+        }
+        config
+    }
+
+    fn started_events(events: &mut mpsc::Receiver<RuntimeEvent>, id: ChannelId) -> usize {
+        let mut started = 0;
+        while let Ok(event) = events.try_recv() {
+            started += usize::from(event == RuntimeEvent::ChannelStarted(id));
+        }
+        started
+    }
+
+    /// Let the open and drain tasks run until `ready`, in paused time.
+    async fn until(listener: &mut Listener, mut ready: impl FnMut(&mut Listener) -> bool) {
+        for _ in 0..10_000 {
+            listener.settle();
+            if ready(listener) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("never reached");
+    }
+
+    /// Acceptance 2: an open a Stop withdrew never produces Running, whether it
+    /// then works or fails, and closes what it opened. The Stop is clean when
+    /// the open lets go within the deadline.
+    async fn stop_during_an_open_that_then(config: ChannelConfig) {
+        let mut listener = Listener::with_default_capacities();
+        let mut events = listener.take_events().unwrap();
+        let hold = listener.hold_opens_for_test();
+        let id = listener.add_channel(checked(config));
+        let start = listener.begin_start(id).unwrap();
+        assert_eq!(listener.state(id), Some(ChannelState::Starting));
+
+        let stop = listener.begin_stop(id).unwrap();
+        assert_eq!(listener.state(id), Some(ChannelState::Stopping));
+        hold.add_permits(1);
+        let drained = stop.drain().await;
+        assert_eq!(listener.finish_stop(drained), None, "a clean stop");
+        assert_eq!(listener.state(id), Some(ChannelState::Stopped));
+
+        let opened = start.open().await;
+        assert!(
+            listener.finish_start(opened).is_err(),
+            "a withdrawn open never lands"
+        );
+        assert_eq!(listener.state(id), Some(ChannelState::Stopped));
+        assert_eq!(started_events(&mut events, id), 0);
+        until(&mut listener, |l| l.blocked_work() == 0).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_during_an_open_that_then_works_never_runs_it() {
+        stop_during_an_open_that_then(udp_channel()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_during_an_open_that_then_fails_never_runs_it() {
+        let mut config = udp_channel();
+        if let InterfaceConfig::Udp(udp) = &mut config.interface {
+            udp.bind_address = UNBINDABLE.to_string();
+        }
+        stop_during_an_open_that_then(config).await;
+    }
+
+    /// Acceptance 2 and 3: an open still stuck at the Stop's deadline makes the
+    /// Stop incomplete, never clean. The Channel is logically Stopped, but its
+    /// open stays counted and keeps the Channel from opening again, with
+    /// spare capacity, until the open actually ends.
+    #[tokio::test(start_paused = true)]
+    async fn an_open_stuck_past_the_deadline_is_incomplete_and_still_held() {
+        let mut listener = Listener::with_default_capacities();
+        let _ = listener.take_events();
+        let hold = listener.hold_opens_for_test();
+        let id = listener.add_channel(checked(named_udp("GPS")));
+        let start = listener.begin_start(id).unwrap();
+
+        let asked = tokio::time::Instant::now();
+        let stop = listener.begin_stop(id).unwrap();
+        let drained = stop.drain().await;
+        assert_eq!(asked.elapsed(), Listener::STOP_GRACE);
+        assert_eq!(listener.finish_stop(drained), Some("GPS".to_owned()));
+        assert_eq!(listener.state(id), Some(ChannelState::Stopped));
+        assert_eq!(count_finalization_incomplete(&listener, id), 1);
+        assert_eq!(
+            listener.blocked_work(),
+            super::super::lifecycle::UDP_RUN_UNITS as usize,
+            "the open's run, and nothing for the stop's wait"
+        );
+
+        assert!(matches!(
+            listener.begin_start(id),
+            Err(OrchestratorError::StillHeld(what)) if what == "this channel"
+        ));
+        assert_eq!(
+            listener.state(id),
+            Some(ChannelState::Stopped),
+            "refused without effect"
+        );
+
+        // One permit for the stuck open, one for the next.
+        hold.add_permits(2);
+        drop(start);
+        until(&mut listener, |l| l.blocked_work() == 0).await;
+        listener
+            .start(id)
+            .await
+            .expect("free once the open has ended");
+        listener.stop(id).await.unwrap();
+    }
+
+    /// The same serial port cannot be opened by a second Channel while an
+    /// earlier open of it is still out.
+    #[tokio::test(start_paused = true)]
+    async fn a_port_held_by_an_earlier_open_is_refused_to_another_channel() {
+        let mut listener = Listener::with_default_capacities();
+        let _ = listener.take_events();
+        let hold = listener.hold_opens_for_test();
+        let first = listener.add_channel(checked(serial_on("First", "COM_STEP4_TEST")));
+        let other = listener.add_channel(checked(serial_on("Other", "COM_STEP4_TEST")));
+        let _start = listener.begin_start(first).unwrap();
+        assert!(matches!(
+            listener.begin_start(other),
+            Err(OrchestratorError::StillHeld(what)) if what.contains("COM_STEP4_TEST")
+        ));
+        assert_eq!(listener.state(other), Some(ChannelState::Stopped));
+        hold.add_permits(1);
+    }
+
+    /// Acceptance 4: a full pool refuses an open before anything is spawned;
+    /// a Stop still runs; capacity returns only when blocked work ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_pool_refuses_opens_but_never_stops() {
+        let udp = super::super::lifecycle::UDP_RUN_UNITS as usize;
+        let mut listener = Listener::with_default_capacities();
+        let _ = listener.take_events();
+        listener.limit_blocked_work_for_test(2 * udp);
+        let hold = listener.hold_opens_for_test();
+        let a = listener.add_channel(checked(named_udp("A")));
+        let b = listener.add_channel(checked(named_udp("B")));
+        let c = listener.add_channel(checked(named_udp("C")));
+        let _a = listener.begin_start(a).unwrap();
+        let _b = listener.begin_start(b).unwrap();
+        assert!(matches!(
+            listener.begin_start(c),
+            Err(OrchestratorError::BlockedWorkLimit { outstanding }) if outstanding == 2 * udp
+        ));
+        assert_eq!(listener.state(c), Some(ChannelState::Stopped));
+
+        // The Stop is admitted with the pool full, and lands at its deadline.
+        listener.stop(a).await.unwrap();
+        assert_eq!(listener.state(a), Some(ChannelState::Stopped));
+        assert!(listener.begin_start(c).is_err(), "A's open is still out");
+
+        hold.add_permits(2);
+        // B's open has ended too, but its result is unread, and holds B's run.
+        until(&mut listener, |l| l.blocked_work() == udp).await;
+        let _c = listener
+            .begin_start(c)
+            .expect("capacity returned when A's open ended");
+    }
+
+    /// Start `id` and land it Running.
+    async fn start_running(listener: &mut Listener, id: ChannelId) {
+        let opened = listener.begin_start(id).unwrap().open().await;
+        listener.finish_start(opened).unwrap();
+        assert_eq!(listener.state(id), Some(ChannelState::Running));
+    }
+
+    /// Reservations: a run holds its interface's units for as long as it
+    /// runs, not only while it opens. A start past the limit is refused with
+    /// the reason, a Stop is admitted with the pool full and takes nothing,
+    /// and the units return when the run's work has ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_running_channel_keeps_its_units_and_a_stop_takes_none() {
+        use super::super::lifecycle::UDP_RUN_UNITS;
+        let udp = UDP_RUN_UNITS as usize;
+        let mut listener = Listener::with_default_capacities();
+        let _ = listener.take_events();
+        listener.limit_blocked_work_for_test(2 * udp + 1);
+        let a = listener.add_channel(checked(named_udp("A")));
+        let b = listener.add_channel(checked(named_udp("B")));
+        let c = listener.add_channel(checked(named_udp("C")));
+        start_running(&mut listener, a).await;
+        start_running(&mut listener, b).await;
+        assert_eq!(
+            listener.units_taken_for_test(),
+            2 * udp,
+            "both runs hold theirs"
+        );
+        assert!(matches!(
+            listener.begin_start(c),
+            Err(OrchestratorError::BlockedWorkLimit { .. })
+        ));
+        assert_eq!(listener.state(c), Some(ChannelState::Stopped));
+
+        let stop = listener.begin_stop(a).unwrap();
+        assert_eq!(
+            listener.units_taken_for_test(),
+            2 * udp,
+            "a Stop takes nothing from the pool"
+        );
+        let drained = stop.drain().await;
+        listener.finish_stop(drained);
+        until(&mut listener, |l| l.units_taken_for_test() == udp).await;
+        start_running(&mut listener, c).await;
+        listener.stop(b).await.unwrap();
+        listener.stop(c).await.unwrap();
+    }
+
+    /// Reservations: a stuck open keeps its run's units through its
+    /// Channel's Stop, removal and replacement, so remove-and-recreate cycles
+    /// can never take more than the limit. Twenty cycles are tried; only
+    /// those the free units allow are admitted, and the units come back when
+    /// the stuck opens finally return.
+    #[tokio::test(start_paused = true)]
+    async fn stuck_runs_keep_their_units_through_remove_and_recreate() {
+        use super::super::lifecycle::UDP_RUN_UNITS;
+        let udp = UDP_RUN_UNITS as usize;
+        let limit = 2 * udp + 1;
+        let mut listener = Listener::with_default_capacities();
+        let _ = listener.take_events();
+        listener.limit_blocked_work_for_test(limit);
+        let hold = listener.hold_opens_for_test();
+        let mut admitted = 0;
+        for n in 0..20 {
+            let id = listener.add_channel(checked(named_udp(&format!("C{n}"))));
+            match listener.begin_start(id) {
+                Ok(_ticket) => admitted += 1,
+                Err(OrchestratorError::BlockedWorkLimit { .. }) => {}
+                Err(other) => panic!("cycle {n}: {other}"),
+            }
+            assert!(listener.units_taken_for_test() <= limit, "cycle {n}");
+            if listener.state(id) == Some(ChannelState::Starting) {
+                listener.stop(id).await.unwrap();
+            }
+            listener.remove_channel(id).await.unwrap();
+        }
+        assert_eq!(admitted, 2, "only the free units' worth of runs");
+        assert_eq!(listener.units_taken_for_test(), 2 * udp);
+
+        // One permit for each stuck open, and one for the start after.
+        hold.add_permits(admitted + 1);
+        until(&mut listener, |l| l.units_taken_for_test() == 0).await;
+        let id = listener.add_channel(checked(named_udp("After")));
+        start_running(&mut listener, id).await;
+        listener.stop(id).await.unwrap();
+    }
+
+    /// Acceptance 4: a Channel removed while opening, then added again from
+    /// the same settings, is a new instance; the old open cannot land on it.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_open_of_a_removed_channel_cannot_land_on_its_replacement() {
+        let mut listener = Listener::with_default_capacities();
+        let mut events = listener.take_events().unwrap();
+        let hold = listener.hold_opens_for_test();
+        let old = listener.add_channel(checked(named_udp("GPS")));
+        let late = listener.begin_start(old).unwrap();
+        listener.remove_channel(old).await.unwrap();
+        assert_eq!(listener.state(old), None);
+
+        let new = listener.add_channel(checked(named_udp("GPS")));
+        let start = listener.begin_start(new).unwrap();
+        hold.add_permits(2);
+        let opened = start.open().await;
+        listener.finish_start(opened).unwrap();
+        let late = late.open().await;
+        assert!(listener.finish_start(late).is_err());
+        assert_eq!(listener.state(new), Some(ChannelState::Running));
+        assert_eq!(started_events(&mut events, new), 1);
+        listener.stop(new).await.unwrap();
+    }
+
+    /// An open whose ticket was dropped still lands: the coordinator owns it,
+    /// not the caller that stopped waiting.
+    #[tokio::test(start_paused = true)]
+    async fn an_open_nobody_waits_for_still_lands() {
+        let mut listener = Listener::with_default_capacities();
+        let _ = listener.take_events();
+        let id = listener.add_channel(checked(udp_channel()));
+        drop(listener.begin_start(id).unwrap());
+        until(&mut listener, |l| {
+            l.state(id) == Some(ChannelState::Running)
+        })
+        .await;
+        listener.stop(id).await.unwrap();
+    }
+
+    /// A stop whose ticket was dropped still lands, with what its drain
+    /// actually did, rather than leaving its Channel Stopping for good.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_nobody_waits_for_still_lands_what_its_drain_did() {
+        let mut listener = Listener::with_default_capacities();
+        let _ = listener.take_events();
+        let id = listener.add_channel(checked(udp_channel()));
+        listener.start(id).await.unwrap();
+        drop(listener.begin_stop(id).unwrap());
+        assert_eq!(
+            listener.blocked_work(),
+            super::super::lifecycle::UDP_RUN_UNITS as usize,
+            "the run is held until its tasks have drained"
+        );
+        until(&mut listener, |l| {
+            l.state(id) == Some(ChannelState::Stopped)
+        })
+        .await;
+        // Losing the observer loses nothing: the drain finished cleanly.
+        assert_eq!(count_finalization_incomplete(&listener, id), 0);
+        let summary = listener.channels[&id].last_run_summary.clone().unwrap();
+        assert!(summary.finalization_complete);
+        until(&mut listener, |l| l.blocked_work() == 0).await;
+    }
+
+    /// A Stop admitted after the result arrived but before it landed wins:
+    /// the result is stale and changes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_result_landed_after_a_stop_is_stale() {
+        let mut listener = Listener::with_default_capacities();
+        let mut events = listener.take_events().unwrap();
+        let id = listener.add_channel(checked(udp_channel()));
+        let opened = listener.begin_start(id).unwrap().open().await;
+        let stop = listener.begin_stop(id).unwrap();
+        assert!(listener.finish_start(opened).is_err());
+        let drained = stop.drain().await;
+        assert_eq!(listener.finish_stop(drained), None);
+        assert_eq!(listener.state(id), Some(ChannelState::Stopped));
+        assert_eq!(started_events(&mut events, id), 0);
+    }
+
+    /// A Running Channel whose transport has just faulted, with reconnect on.
+    async fn faulted_with_reconnect(listener: &mut Listener) -> ChannelId {
+        listener.reconnect_backoff = crate::retry::Backoff {
+            first: Duration::from_millis(1),
+            max: Duration::from_millis(10),
+        };
+        let mut config = named_udp("GPS");
+        config.reconnect = crate::config::ReconnectPolicy { enabled: true };
+        let id = listener.add_channel(checked(config));
+        listener.start(id).await.unwrap();
+        listener.channels[&id]
+            .faulted
+            .store(true, Ordering::Relaxed);
+        assert_eq!(listener.state(id), Some(ChannelState::Faulted));
+        id
+    }
+
+    /// Acceptance 5: a reconnect opens straight from Faulted. Its events are
+    /// Reconnecting, Started, Reconnected, with no Stopped between, and the
+    /// faulted run is settled once, as ended by its fault, before the new run.
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_opens_straight_from_faulted_and_settles_the_old_run_once() {
+        let mut listener = Listener::with_default_capacities();
+        let mut events = listener.take_events().unwrap();
+        let id = faulted_with_reconnect(&mut listener).await;
+        let first_run = listener.channels[&id].active_run.as_ref().unwrap().id;
+        while events.try_recv().is_ok() {}
+
+        assert!(
+            matches!(
+                listener.begin_start(id),
+                Err(OrchestratorError::IllegalTransition {
+                    from: ChannelState::Faulted,
+                    ..
+                })
+            ),
+            "a user's Start from Faulted goes through Stopped (§8.5)"
+        );
+        listener.reconnect_tick().await;
+        // The backoff runs on the real clock, which paused time does not move.
+        let due = listener.reconnects_due(Instant::now() + Duration::from_secs(1), |_| false);
+        assert_eq!(due.len(), 1);
+        let opened = listener.begin_reconnect(id).unwrap().open().await;
+        let landed = listener.finish_start(opened);
+        assert!(landed.is_ok(), "{landed:?}");
+        for attempt in due {
+            listener.finish_reconnect(attempt, true, Instant::now());
+        }
+        assert_eq!(listener.state(id), Some(ChannelState::Running));
+
+        let mut seen = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            seen.push(match event {
+                RuntimeEvent::ChannelReconnecting(_, _) => "reconnecting",
+                RuntimeEvent::ChannelStarted(_) => "started",
+                RuntimeEvent::ChannelReconnected(_) => "reconnected",
+                RuntimeEvent::ChannelStopped(_) => "stopped",
+                _ => continue,
+            });
+        }
+        assert_eq!(seen, ["reconnecting", "started", "reconnected"]);
+        let summary = listener.channels[&id].last_run_summary.clone().unwrap();
+        assert_eq!(summary.run_id, first_run);
+        assert_eq!(summary.end_reason, RunEndReason::TransportFault);
+        assert_ne!(
+            listener.channels[&id].active_run.as_ref().unwrap().id,
+            first_run
+        );
+        listener.stop(id).await.unwrap();
+    }
+
+    /// A Stop during a reconnect attempt's open withdraws it, and the faulted
+    /// run it took along is still settled.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_a_reconnect_still_settles_the_faulted_run() {
+        let mut listener = Listener::with_default_capacities();
+        let mut events = listener.take_events().unwrap();
+        let id = faulted_with_reconnect(&mut listener).await;
+        let first_run = listener.channels[&id].active_run.as_ref().unwrap().id;
+        let hold = listener.hold_opens_for_test();
+        let reopen = listener.begin_reconnect(id).unwrap();
+        assert_eq!(listener.state(id), Some(ChannelState::Starting));
+        while events.try_recv().is_ok() {}
+
+        let stop = listener.begin_stop(id).unwrap();
+        hold.add_permits(1);
+        let drained = stop.drain().await;
+        assert_eq!(listener.finish_stop(drained), None);
+        assert!(listener.finish_start(reopen.open().await).is_err());
+        assert_eq!(listener.state(id), Some(ChannelState::Stopped));
+        assert_eq!(started_events(&mut events, id), 0);
+        let summary = listener.channels[&id].last_run_summary.clone().unwrap();
+        assert_eq!(summary.run_id, first_run);
+        assert_eq!(summary.end_reason, RunEndReason::TransportFault);
+    }
+
+    /// A command for the lifecycle model test.
+    #[derive(Clone, Debug)]
+    enum Step4Command {
+        Start(usize),
+        Stop(usize),
+        /// Let this many held opens go.
+        Release(usize),
+        /// Let opens and drains run a little, then settle.
+        Settle,
+        /// Wait out every stop admitted so far and land it.
+        Drain,
+    }
+
+    fn step4_command() -> impl proptest::strategy::Strategy<Value = Step4Command> {
+        use proptest::prelude::*;
+        prop_oneof![
+            (0..2usize).prop_map(Step4Command::Start),
+            (0..2usize).prop_map(Step4Command::Stop),
+            (1..3usize).prop_map(Step4Command::Release),
+            Just(Step4Command::Settle),
+            Just(Step4Command::Drain),
+        ]
+    }
+
+    /// Acceptance 1, as a model test: random interleavings of Start, Stop,
+    /// stuck opens let go, dropped waiters and settling. Each step keeps the
+    /// invariants (no handle unless Running or a faulted run; a refused
+    /// command changes nothing), and once everything is let go and settled,
+    /// each Channel is where its last admitted command put it and no blocked
+    /// work is left counted.
+    #[test]
+    fn step4_random_lifecycles_end_where_their_last_command_put_them() {
+        use proptest::prelude::*;
+        let config = ProptestConfig {
+            cases: 48,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        };
+        proptest!(config, |(commands in proptest::collection::vec(step4_command(), 1..24))| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut listener = Listener::with_default_capacities();
+                let _ = listener.take_events();
+                let hold = listener.hold_opens_for_test();
+                let ids = [
+                    listener.add_channel(checked(named_udp("A"))),
+                    listener.add_channel(checked(named_udp("B"))),
+                ];
+                let mut wanted = [ChannelState::Stopped; 2];
+                let mut stops: Vec<StopTicket> = Vec::new();
+                for command in commands {
+                    match command {
+                        Step4Command::Start(i) => {
+                            // Any call first lands what earlier work finished;
+                            // settle now so `before` is what the command meets.
+                            listener.settle();
+                            let before = listener.state(ids[i]);
+                            match listener.begin_start(ids[i]) {
+                                // Nobody waits: the coordinator lands it.
+                                Ok(ticket) => {
+                                    prop_assert_eq!(before, Some(ChannelState::Stopped));
+                                    wanted[i] = ChannelState::Running;
+                                    drop(ticket);
+                                }
+                                Err(OrchestratorError::IllegalTransition { .. })
+                                | Err(OrchestratorError::StillHeld(_)) => {
+                                    prop_assert_eq!(listener.state(ids[i]), before);
+                                }
+                                Err(other) => prop_assert!(false, "unexpected refusal: {other}"),
+                            }
+                        }
+                        Step4Command::Stop(i) => {
+                            // Any call first lands what earlier work finished;
+                            // settle now so `before` is what the command meets.
+                            listener.settle();
+                            let before = listener.state(ids[i]);
+                            match listener.begin_stop(ids[i]) {
+                                Ok(ticket) => {
+                                    wanted[i] = ChannelState::Stopped;
+                                    stops.push(ticket);
+                                }
+                                Err(_) => prop_assert_eq!(listener.state(ids[i]), before),
+                            }
+                        }
+                        Step4Command::Release(n) => hold.add_permits(n),
+                        Step4Command::Settle => {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                            listener.settle();
+                        }
+                        Step4Command::Drain => {
+                            for ticket in std::mem::take(&mut stops) {
+                                let drained = ticket.drain().await;
+                                listener.finish_stop(drained);
+                            }
+                        }
+                    }
+                    for id in ids {
+                        let channel = &listener.channels[&id];
+                        let state = channel.effective_state();
+                        prop_assert!(
+                            channel.handle.is_none()
+                                || matches!(state, ChannelState::Running | ChannelState::Faulted),
+                            "a handle in {:?}",
+                            state
+                        );
+                    }
+                }
+                // Let everything go, land every stop, and settle.
+                hold.add_permits(64);
+                for ticket in stops {
+                    let drained = ticket.drain().await;
+                    listener.finish_stop(drained);
+                }
+                for _ in 0..200 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    listener.settle();
+                }
+                for (i, id) in ids.iter().enumerate() {
+                    prop_assert_eq!(listener.state(*id), Some(wanted[i]), "channel {}", i);
+                }
+                for id in ids {
+                    if listener.state(id) == Some(ChannelState::Running) {
+                        listener.stop(id).await.unwrap();
+                    }
+                }
+                prop_assert_eq!(listener.blocked_work(), 0);
+                Ok(())
+            })?;
+        });
+    }
+
+    // ---- Step 4 cases ported from Codex's entry A ----
+
+    /// From A: an open lands with the configuration it was admitted with,
+    /// not one committed while it was opening.
+    #[tokio::test]
+    async fn an_open_uses_its_accepted_config_when_the_stored_config_changes() {
+        use crate::config::schema::RawRecordingConfig;
+        use crate::record::OverwritePolicy;
+
+        let mut listener = Listener::with_default_capacities();
+        let original = udp_channel();
+        let id = listener.add_channel(checked(original.clone()));
+        let opening = listener.begin_start(id).unwrap();
+
+        let destination =
+            std::env::temp_dir().join(format!("accepted-{}.raw", uuid::Uuid::new_v4()));
+        let mut newer = original;
+        newer.raw_recording = RawRecordingConfig {
+            enabled: true,
+            destination: Some(destination.clone()),
+            timestamp_enabled: false,
+            overwrite_policy: OverwritePolicy::Overwrite,
+            file_rotation: FileRotationPolicy::None,
+            size_cap: None,
+        };
+        listener.commit_config(id, checked(newer)).unwrap();
+
+        listener.finish_start(opening.open().await).unwrap();
+        assert!(
+            listener.snapshot(id).await.unwrap().raw_recording.is_none(),
+            "the newer stored config leaked into an already accepted start"
+        );
+        listener.stop(id).await.unwrap();
+        let _ = tokio::fs::remove_file(&destination).await;
+        let _ = tokio::fs::remove_file(format!("{}.lock", destination.display())).await;
+    }
+
+    /// From A: a successful open's result held across a Stop keeps the
+    /// Channel claimed until the result is landed (and refused) or dropped.
+    #[tokio::test(start_paused = true)]
+    async fn a_successful_open_held_across_stop_keeps_its_resource_claim() {
+        let mut listener = Listener::with_default_capacities();
+        let _ = listener.take_events();
+        let id = listener.add_channel(checked(udp_channel()));
+        let opened = listener.begin_start(id).unwrap().open().await;
+        listener.stop(id).await.unwrap();
+        assert!(matches!(
+            listener.begin_start(id),
+            Err(OrchestratorError::StillHeld(_))
+        ));
+        assert!(listener.finish_start(opened).is_err());
+        drop(listener.begin_start(id).unwrap());
+    }
+
+    /// From A: a Stop that was incomplete earlier in the session is still in
+    /// the shutdown outcome, so the CLI's exit code reports it. (In C an open
+    /// that a Stop withdrew closes what it opened itself, so here the open is
+    /// held, as a stuck OS call, to make that Stop incomplete.)
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_keeps_an_earlier_incomplete_open_stop_visible() {
+        let mut listener = Listener::with_default_capacities();
+        let _ = listener.take_events();
+        let _hold = listener.hold_opens_for_test();
+        let id = listener.add_channel(checked(udp_channel()));
+        let opening = listener.begin_start(id).unwrap();
+        listener.stop(id).await.unwrap();
+        let outcome = listener.shutdown().await;
+        assert!(!outcome.is_complete());
+        assert_eq!(outcome.incomplete.len(), 1);
+        drop(opening);
     }
 
     #[tokio::test]
