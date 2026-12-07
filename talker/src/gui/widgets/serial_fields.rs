@@ -87,7 +87,7 @@ pub(in crate::gui) fn show_serial_fields(
 ) -> InterfaceEdit {
     let mut settings = conn.serial_settings();
     let first = ui
-        .horizontal_wrapped(|ui| shared::settings_line(ui, id, &mut settings, ports))
+        .horizontal_wrapped(|ui| shared::settings_line(ui, id, &mut settings, ports, false))
         .inner;
     let second = ui
         .horizontal_wrapped(|ui| {

@@ -46,10 +46,14 @@ fn recording_file_fields(
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
-        if ui
-            .add(egui::TextEdit::singleline(&mut path).desired_width(180.0))
-            .changed()
-        {
+        let response = ui.add(egui::TextEdit::singleline(&mut path).desired_width(180.0));
+        // A long path is cut off by the box; hovering shows all of it.
+        let response = if path.is_empty() {
+            response
+        } else {
+            response.on_hover_text(path.as_str())
+        };
+        if response.changed() {
             // Stored as typed: trimmed at each keystroke, a space typed at the
             // end of "My " vanished before the next key (LP-2). The channel
             // check trims it once, when the setting is committed.

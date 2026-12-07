@@ -184,8 +184,8 @@ Ten crates in a Cargo workspace:
   apps (talker ADR-016 / listener ADR-019): the bundled font stack + assets, the named
   color palette (`LIGHT`/`DARK`), the base widget visuals for both themes, shared style
   tweaks, identical decision-card chrome (talker ADR-041 / listener ADR-033), the
-  hover-text format (talker ADR-065), the window's saved placement (talker
-  ADR-084), pure formatting helpers, and the serial
+  hover-text format (talker ADR-065), the invalid-field outline, the window's
+  saved placement (talker ADR-084), pure formatting helpers, and the serial
   port's two settings lines, over neutral values each app maps its own types to
   (talker ADR-071 / listener ADR-074). Depends **only on `egui`** — never on `talker`, `listener`,
   `eframe`, or any runtime crate. A piece belongs here only if it is purely

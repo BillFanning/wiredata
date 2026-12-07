@@ -14,10 +14,10 @@ use crate::transport::serial::open_error_prefix;
 use super::bridge::{self, UiCommand};
 use super::state::{ChannelStatus, ReconnectPrompt};
 use super::widgets::{
-    config_needs_restart, edit_display_recording, edit_interface, edit_match_rules,
-    edit_raw_recording, human_bytes, paint_glyph, recording_facts, recording_glyph_size,
-    recording_indicator, rename_problem, rts_by_flow, start_button, status_color, status_glyph,
-    status_words, stop_enabled, LineClick, Refresh,
+    config_incomplete, config_needs_restart, edit_display_recording, edit_interface,
+    edit_match_rules, edit_raw_recording, human_bytes, paint_glyph, recording_facts,
+    recording_glyph_size, recording_indicator, rename_problem, rts_by_flow, start_button,
+    status_color, status_glyph, status_words, stop_enabled, LineClick, LivePort, Refresh,
 };
 use super::ListenerApp;
 use wiredata_ui::fonts::bold;
@@ -274,6 +274,15 @@ impl ListenerApp {
         let (lines, by_flow) = self.state.channel(id).map_or((None, None), |v| {
             (v.control_lines, rts_by_flow(&v.config.interface))
         });
+        // The port is outlined once a start has needed it, until one is set.
+        if self
+            .edit_draft
+            .as_ref()
+            .is_some_and(|(_, config)| !config_incomplete(config))
+        {
+            self.port_wanted.remove(&id);
+        }
+        let port_wanted = self.port_wanted.contains(&id);
         // Configure is edit-only: there's no Apply button here. Edits commit via the
         // Start / Apply & Restart button at the top, which applies the pending draft.
         if let Some((_, config)) = &mut self.edit_draft {
@@ -297,8 +306,11 @@ impl ListenerApp {
                                 config,
                                 ports.as_deref(),
                                 &addresses,
-                                lines,
-                                by_flow,
+                                LivePort {
+                                    lines,
+                                    rts_by_flow: by_flow,
+                                },
+                                port_wanted,
                             )
                         })
                         .inner;
@@ -997,10 +1009,20 @@ fn show_recording_facts(ui: &mut egui::Ui, status: Option<&crate::runtime::Recor
         return;
     };
     let line = recording_facts(status, std::time::SystemTime::now());
-    let label = ui.label(egui::RichText::new(line).weak());
+    let label = ui.label(egui::RichText::new(unbroken_facts(&line)).weak());
     if let Some(path) = &status.current_file {
         label.on_hover_text(path.display().to_string());
     }
+}
+
+/// A facts line that wraps only between facts: each fact's own spaces become
+/// non-breaking, so "next file in 24 min" never leaves "24 min" on a line of
+/// its own.
+fn unbroken_facts(line: &str) -> String {
+    line.split(" · ")
+        .map(|fact| fact.replace(' ', "\u{a0}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// A collapsible "Setup" section for one recording (collapsed by default): the
@@ -1103,11 +1125,21 @@ fn port_problem_changed(seen: &mut Option<(ChannelId, bool)>, id: ChannelId, sho
 #[cfg(test)]
 mod tests {
     use super::{
-        headline_phrase, port_problem_changed, problem_text, udp_bind_hint, FINAL_SNAPSHOT_TOOLTIP,
-        THROUGHPUT_TOOLTIP,
+        headline_phrase, port_problem_changed, problem_text, udp_bind_hint, unbroken_facts,
+        FINAL_SNAPSHOT_TOOLTIP, THROUGHPUT_TOOLTIP,
     };
     use crate::core::ChannelId;
     use crate::transport::serial::open_error_prefix;
+
+    /// The facts line wraps only at its separators: within a fact every
+    /// space is non-breaking, and the separators keep their plain spaces.
+    #[test]
+    fn a_facts_line_breaks_only_between_facts() {
+        assert_eq!(
+            unbroken_facts("0 B in this file · next file in 24 min"),
+            "0\u{a0}B\u{a0}in\u{a0}this\u{a0}file · next\u{a0}file\u{a0}in\u{a0}24\u{a0}min"
+        );
+    }
 
     #[test]
     fn the_port_list_is_read_again_as_a_port_problem_comes_and_goes() {

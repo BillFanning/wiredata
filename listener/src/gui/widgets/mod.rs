@@ -239,8 +239,9 @@ fn serial_editor_id(channel_id: ChannelId) -> egui::Id {
 
 /// An incrementing port box (talker-style): `[−] [text] [+]`, no drag-to-increment
 /// or resize cursor. The text field parses on change; the buttons step by one. A
-/// port of 0 shows empty (a fresh channel has no port yet, #3).
-fn port_field(ui: &mut egui::Ui, id: &str, port: &mut u16) {
+/// port of 0 shows empty (a fresh channel has no port yet, #3). `wanted`
+/// outlines an empty box as invalid, once a start has needed a port.
+fn port_field(ui: &mut egui::Ui, id: &str, port: &mut u16, wanted: bool) {
     ui.horizontal(|ui| {
         if ui.small_button("\u{2212}").clicked() {
             *port = port.saturating_sub(1);
@@ -250,14 +251,20 @@ fn port_field(ui: &mut egui::Ui, id: &str, port: &mut u16) {
         } else {
             port.to_string()
         };
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut text)
-                    .id_salt(id)
-                    .desired_width(64.0),
-            )
-            .changed()
-        {
+        let missing = wanted && *port == 0;
+        let field = wiredata_ui::field::red_bordered(
+            ui,
+            missing,
+            "Set a port before starting this channel.",
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut text)
+                        .id_salt(id)
+                        .desired_width(64.0),
+                )
+            },
+        );
+        if field.changed() {
             if let Ok(value) = text.trim().parse::<u16>() {
                 *port = value;
             }
@@ -337,18 +344,18 @@ pub(super) enum Refresh {
 /// A serial port is the two lines Linemon shows (listener ADR-074), each
 /// wrapping to fit the detail pane: the port with its baud rate and framing,
 /// then Flow with the control lines. The control lines are live, not part of
-/// the draft: `lines` is the running port's last reading (`None` while it is
-/// not running), and `rts_by_flow` says whether the open port's flow control
-/// sets RTS.
+/// the draft (see [`LivePort`]). `port_wanted` outlines a missing port as
+/// invalid, once a start has needed one.
 pub(super) fn edit_interface(
     ui: &mut egui::Ui,
     channel_id: ChannelId,
     config: &mut ChannelConfig,
     serial_ports: Option<&[String]>,
     local_addresses: &LocalAddresses,
-    lines: Option<SerialControlLines>,
-    rts_by_flow: Option<shared::RtsByFlow>,
+    live: LivePort,
+    port_wanted: bool,
 ) -> (Option<Refresh>, Option<LineClick>) {
+    let LivePort { lines, rts_by_flow } = live;
     let mut refresh = None;
     let mut click = None;
 
@@ -356,13 +363,15 @@ pub(super) fn edit_interface(
 
     match &mut config.interface {
         InterfaceConfig::Udp(udp) => {
-            edit_udp(ui, udp, local_addresses, &mut refresh);
+            edit_udp(ui, udp, local_addresses, &mut refresh, port_wanted);
         }
         InterfaceConfig::Serial(serial) => {
             let id = serial_editor_id(channel_id);
             let mut settings = serial_settings(serial);
             let first = ui
-                .horizontal_wrapped(|ui| shared::settings_line(ui, id, &mut settings, serial_ports))
+                .horizontal_wrapped(|ui| {
+                    shared::settings_line(ui, id, &mut settings, serial_ports, port_wanted)
+                })
                 .inner;
             if first.refresh_ports {
                 refresh = Some(Refresh::SerialPorts);
@@ -388,6 +397,15 @@ pub(super) fn edit_interface(
     (refresh, click)
 }
 
+/// What a running serial port reports, beside the draft: `lines` is its last
+/// reading of the control lines, and `rts_by_flow` whether the flow control
+/// it was opened with sets RTS. Both are `None` while it is not running.
+#[derive(Clone, Copy, Default)]
+pub(super) struct LivePort {
+    pub(super) lines: Option<SerialControlLines>,
+    pub(super) rts_by_flow: Option<shared::RtsByFlow>,
+}
+
 /// A UDP channel's settings: the port line, the mode line and the arrival
 /// timing, in a 2-column grid (label | controls) that keeps the controls
 /// aligned, so they don't shift left or right when the mode changes. The port
@@ -398,6 +416,7 @@ fn edit_udp(
     udp: &mut UdpConfig,
     local_addresses: &LocalAddresses,
     refresh: &mut Option<Refresh>,
+    port_wanted: bool,
 ) -> (egui::Rect, egui::Rect) {
     egui::Grid::new("udp_grid")
         .num_columns(2)
@@ -408,7 +427,7 @@ fn edit_udp(
             ui.label("Port").on_hover(&UDP_PORT_HOVER);
             let port = ui
                 .horizontal_wrapped(|ui| {
-                    port_field(ui, "udp_port", &mut udp.port);
+                    port_field(ui, "udp_port", &mut udp.port, port_wanted);
                     udp_bind_choice(ui, udp, local_addresses, refresh);
                 })
                 .response
@@ -1180,7 +1199,7 @@ mod tests {
             let InterfaceConfig::Udp(udp) = &mut config.interface else {
                 unreachable!("the config is UDP");
             };
-            let (port, mode) = edit_udp(ui, udp, &listed_addresses(), &mut None);
+            let (port, mode) = edit_udp(ui, udp, &listed_addresses(), &mut None, false);
             drawn = Some((room, port, mode, ui.min_rect()));
         });
         drawn.expect("the frame ran")
@@ -1212,8 +1231,8 @@ mod tests {
                 &mut config,
                 None,
                 &listed_addresses(),
-                None,
-                None,
+                LivePort::default(),
+                false,
             );
             edge = Some((ui.min_rect().right(), room));
         });
@@ -1241,8 +1260,8 @@ mod tests {
                 &mut config,
                 Some(&ports),
                 &LocalAddresses::NotListed,
-                None,
-                None,
+                LivePort::default(),
+                false,
             );
             edge = Some((ui.min_rect().right(), room));
         });

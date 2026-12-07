@@ -144,11 +144,14 @@ pub struct LinesResponse {
 /// The first line: Port (with its refresh button), Baud, Data bits, Parity and
 /// Stop bits. `ports` is the port list, `None` until one has been read. `id`
 /// keeps this instance's drop-downs and typed text apart from any other's.
+/// `port_wanted` outlines the Port drop-down as invalid while no port is
+/// chosen: the app sets it once a start has needed one.
 pub fn settings_line(
     ui: &mut egui::Ui,
     id: egui::Id,
     settings: &mut SerialSettings,
     ports: Option<&[String]>,
+    port_wanted: bool,
 ) -> SettingsResponse {
     let before = settings.clone();
     let mut refresh_ports = false;
@@ -216,6 +219,9 @@ pub fn settings_line(
             }
         });
     ui.data_mut(|d| d.insert_temp(text_id, typed));
+    if port_wanted && settings.port.is_empty() {
+        crate::field::outline_invalid(ui, combo.response.rect);
+    }
     // Listed again as the drop-down opens: a port may have come or gone.
     refresh_ports |= combo.response.on_hover(&PORT_HOVER).clicked();
     refresh_ports |= ui
@@ -828,7 +834,7 @@ mod tests {
                 }
             };
             let first = line(ui, &mut |ui| {
-                settings_line(ui, id, &mut s, Some(&ports));
+                settings_line(ui, id, &mut s, Some(&ports), false);
             });
             let mut flow = s.flow;
             let second = line(ui, &mut |ui| {
@@ -882,7 +888,7 @@ mod tests {
                     ..settings()
                 };
                 width = ui
-                    .horizontal(|ui| settings_line(ui, egui::Id::new("w"), &mut s, ports))
+                    .horizontal(|ui| settings_line(ui, egui::Id::new("w"), &mut s, ports, false))
                     .response
                     .rect
                     .width();

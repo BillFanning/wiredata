@@ -88,6 +88,10 @@ pub struct ChannelView {
     /// reading Enabled) clears the message; the other lane starting must not.
     /// `None` when `last_error` is absent or a non-recording (command) error.
     pub recording_fault: Option<RecordingTap>,
+    /// Whether a poll has shown the faulted lane on (in a gap, faulted or
+    /// writing) since the fault. Only then does that lane reading Disabled mean
+    /// the user stopped it; a poll taken before the fault reads Disabled too.
+    pub recording_fault_seen_on: bool,
     /// The most recent snapshot, for detail panes (diagnostics, match firings,
     /// view pause, recording state). The stream bytes are *not* here — they
     /// accumulate separately in `stream_bytes` from incremental deltas. `None` until
@@ -180,6 +184,7 @@ impl ChannelView {
             errors: 0,
             last_error: None,
             recording_fault: None,
+            recording_fault_seen_on: false,
             snapshot: None,
             sorted_diagnostics: Rc::new(Vec::new()),
             control_lines: None,
@@ -771,6 +776,7 @@ impl AppState {
                     );
                     view.last_error = Some(msg);
                     view.recording_fault = Some(tap);
+                    view.recording_fault_seen_on = false;
                 }
             }
             RuntimeEvent::RecordingStarted(id, tap) => {
@@ -831,7 +837,9 @@ fn reconcile_status(view: &mut ChannelView, state: ChannelState, reconnect_pendi
 }
 
 /// Clear a recording-fault `last_error` once the snapshot/stats poll shows **the
-/// faulted lane's** recording is actually enabled. The `RecordingStarted` event
+/// faulted lane's** recording is actually enabled, or stopped by the user after
+/// being seen on since the fault (the Diagnostics entry stays as the record).
+/// The `RecordingStarted` event
 /// already clears it, but events use `try_send` and can drop under load; the poll
 /// always runs, so this guarantees a stale recording error doesn't outlive a
 /// recording that's now working. Tap-aware: a Display fault is cleared only by the
@@ -839,12 +847,22 @@ fn reconcile_status(view: &mut ChannelView, state: ChannelState, reconnect_pendi
 /// says nothing about a broken Display recording. A non-recording `last_error`
 /// (`recording_fault == None`, e.g. a command error) is never cleared here.
 fn clear_error_if_recording_ok(view: &mut ChannelView) {
-    let lane_ok = match view.recording_fault {
-        Some(RecordingTap::Raw) => view.recording == Some(RecordingState::Enabled),
-        Some(RecordingTap::Display) => view.display_recording == Some(RecordingState::Enabled),
-        None => false,
+    let lane = match view.recording_fault {
+        Some(RecordingTap::Raw) => view.recording,
+        Some(RecordingTap::Display) => view.display_recording,
+        None => return,
     };
-    if lane_ok {
+    let done = match lane {
+        Some(RecordingState::Enabled) => true,
+        // A stopped recording reads as None (no recorder); Disabled is kept
+        // for completeness.
+        None | Some(RecordingState::Disabled) => view.recording_fault_seen_on,
+        Some(RecordingState::Gap(_) | RecordingState::Faulted) => {
+            view.recording_fault_seen_on = true;
+            false
+        }
+    };
+    if done {
         view.last_error = None;
         view.recording_fault = None;
     }
@@ -1421,6 +1439,43 @@ mod tests {
             RecordingTap::Display,
         )));
         assert!(state.channel(id).unwrap().last_error.is_none());
+    }
+
+    #[test]
+    fn stopping_a_faulted_recording_clears_its_message() {
+        // The user stops a recording stuck in a gap: the tab's message goes.
+        // A poll taken before the fault reads Disabled as well, so Disabled
+        // clears only after a poll has shown the lane on since the fault.
+        let mut state = AppState::default();
+        let id = ChannelId::new();
+        state.apply(added(id, "udp", "UDP · test"));
+        state.apply(UiUpdate::Event(RuntimeEvent::RecordingFaulted(
+            id,
+            RecordingTap::Raw,
+        )));
+        // The runtime reports a stopped recording as no state at all.
+        let poll = |state: &mut AppState, raw| {
+            let mut snap = snapshot_with(id, 0, 0.0, 0);
+            snap.raw_recording = raw;
+            state.apply(UiUpdate::Snapshot(id, Box::new(snap)));
+        };
+
+        poll(&mut state, None);
+        assert!(
+            state.channel(id).unwrap().last_error.is_some(),
+            "a poll from before the fault must not clear it"
+        );
+
+        poll(
+            &mut state,
+            Some(RecordingState::Gap(crate::core::GapReason::OpenFailed)),
+        );
+        assert!(state.channel(id).unwrap().last_error.is_some());
+        poll(&mut state, None);
+        assert!(
+            state.channel(id).unwrap().last_error.is_none(),
+            "stopping the faulted recording clears its message"
+        );
     }
 
     #[test]

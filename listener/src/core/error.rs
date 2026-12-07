@@ -39,4 +39,15 @@ pub enum RecordError {
          (no .wiredata-destination marker) — waiting for it to return"
     )]
     DestinationMissing(String),
+    /// A first open failed inside a folder that Windows' Controlled folder
+    /// access protects by default (Documents, Desktop, Pictures, Music,
+    /// Videos). The protection refuses unlisted programs with an error that
+    /// reads like a typo ("cannot find the file"), so this says what may be
+    /// happening, and what to do about it.
+    #[error(
+        "Windows may be blocking Listener here: Controlled folder access protects this folder. \
+         Allow Listener in Windows Security, or choose a folder outside it. \
+         The system said: {0}"
+    )]
+    MaybeBlocked(Box<RecordError>),
 }

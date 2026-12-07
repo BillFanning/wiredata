@@ -289,11 +289,12 @@ pub fn effective_size_cap(configured: Option<u64>) -> u64 {
 }
 
 /// The default recording destination for a **new** channel: a `listener` folder
-/// in the user's home area (`%USERPROFILE%\Documents\listener` on Windows,
-/// `$HOME/listener` elsewhere) — writable without elevation, and created on the
-/// first recording begin (the first file's open creates its folder).
-/// `None` only if the home environment variable is unset (rare; the user then
-/// picks a destination by hand, exactly as before).
+/// in the user's home area (`Documents\listener` on Windows, wherever the
+/// system says Documents is, even if it has been moved; `$HOME/listener`
+/// elsewhere) — writable without elevation, and created on the first recording
+/// begin (the first file's open creates its folder). `None` only if the system
+/// cannot say (rare; the user then picks a destination by hand, exactly as
+/// before).
 ///
 /// This is the **struct-`Default`** (new channels / templates) only — the
 /// per-field `#[serde(default)]`s are untouched, so a loaded profile keeps
@@ -301,7 +302,7 @@ pub fn effective_size_cap(configured: Option<u64>) -> u64 {
 fn default_recording_destination() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Documents/listener"))
+        dirs::document_dir().map(|documents| documents.join("listener"))
     }
     #[cfg(not(windows))]
     {

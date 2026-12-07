@@ -1015,6 +1015,7 @@ impl Linemon {
             egui::Id::new("linemon_serial"),
             &mut settings,
             self.serial_ports.as_deref(),
+            false,
         );
         if response.changed {
             apply_serial_settings(&mut self.settings.serial, &settings);

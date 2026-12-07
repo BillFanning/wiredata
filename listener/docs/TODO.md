@@ -20,31 +20,6 @@ again. Remove an item when it is done: the commit says what changed.
 - [ ] **RS-422 and RS-485 (§14.5).** They follow RS-232; nothing is specific to
   them yet beyond the RTS line of §14.3.
 
-## GUI
-
-- [ ] **Typed settings are lost when switching channels (`sync_edit_draft`).**
-  The editor keeps one working copy, for the selected channel, and selecting
-  another channel discards it. A port typed but not yet started with is gone.
-  Seen by hand on 2026-12-06. Options: a working copy per channel, kept until
-  it starts or is removed; or let a stopped channel's settings take effect as
-  they are typed. Either way, decide whether Save writes typed settings.
-- [ ] **A missing port does not outline the port box (`port_field`).** Some
-  incorrect entries are drawn with an error outline; starting a UDP channel
-  with no port (`config_incomplete`) leaves the port box unmarked. Find what
-  draws the outline on the others, then mark a missing port the same way, or
-  say why it should not be. Seen by hand on 2026-12-06.
-- [ ] **A recording blocked by Windows Controlled folder access says the
-  folder is missing (`GapReason::DestinationMissing`).** The default folder is
-  in Documents, which that protection guards. When creating the folder or a
-  file there fails, say that Windows may be blocking Listener and how to allow
-  it, or default to a folder it does not guard. Seen by hand on 2026-12-06
-  (Defender event 1123).
-- [ ] **A recording's facts line wraps mid-fact (`recording_facts`).** The
-  line "Writing UDP_Channel1_2026-12-06_22.raw · 0 B in this file · 46.531 kB
-  in all its files · 594.854 GB free · next file in 24 min" put "24 min" on a
-  line of its own. Wrap only at the " · " separators, so a fact such as "next
-  file in 24 min" stays whole. Seen by hand on 2026-12-06.
-
 ## UDP modes
 
 - [ ] **Simplify the UDP receive modes (§15, ADR-047).** On receive, Broadcast

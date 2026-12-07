@@ -164,6 +164,36 @@ impl SegmentPlan {
     }
 }
 
+/// `error`, with the Controlled folder access hint when `folder` is inside a
+/// folder that Windows protects by default. Elsewhere, and on other systems,
+/// `error` as it is.
+fn maybe_blocked(folder: &Path, error: RecordError) -> RecordError {
+    let protected = [
+        dirs::document_dir(),
+        dirs::desktop_dir(),
+        dirs::picture_dir(),
+        dirs::audio_dir(),
+        dirs::video_dir(),
+    ];
+    if cfg!(windows) && protected.iter().flatten().any(|root| within(folder, root)) {
+        RecordError::MaybeBlocked(Box::new(error))
+    } else {
+        error
+    }
+}
+
+/// Whether `path` is `root` or inside it, comparing names as Windows does,
+/// without regard to case or to which slash separates them.
+fn within(path: &Path, root: &Path) -> bool {
+    let names = |p: &Path| -> Vec<String> {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    let (path, root) = (names(path), names(root));
+    path.len() >= root.len() && path[..root.len()] == root[..]
+}
+
 /// A period key and optional segment number: `YYYY-MM-DD`, then at most two
 /// `_<digits>` groups (an hour, a segment number). The date's fixed shape is what
 /// keeps channel `GPS_2`'s files out of channel `GPS`'s.
@@ -267,6 +297,15 @@ impl Planner {
                 RecordError::DestinationMissing(folder.display().to_string()),
             )
         };
+        // A first open makes the folder and its first files, which is where
+        // a protected folder refuses Listener.
+        let hinted = |error| {
+            if first {
+                maybe_blocked(&folder, error)
+            } else {
+                error
+            }
+        };
         if first {
             if self.plan.rotation == FileRotationPolicy::None {
                 if !folder.is_dir() {
@@ -275,7 +314,7 @@ impl Planner {
             } else {
                 ensure_rotation_dir(&folder).map_err(|error| match error {
                     RecordError::RotationDestinationIsFile(_) => OpenError::Terminal(error),
-                    other => retry(GapReason::DestinationMissing, other),
+                    other => retry(GapReason::DestinationMissing, hinted(other)),
                 })?;
             }
         } else if !folder.is_dir() || !folder.join(DESTINATION_MARKER).is_file() {
@@ -284,7 +323,7 @@ impl Planner {
         if self.lock.is_none() {
             let lock = lock_file(&self.plan.lock_path()).map_err(|error| match error {
                 RecordError::DestinationInUse if first => OpenError::Terminal(error),
-                other => retry(GapReason::OpenFailed, other),
+                other => retry(GapReason::OpenFailed, hinted(other)),
             })?;
             self.lock = Some(unlocked.locked(lock));
         }
@@ -292,7 +331,7 @@ impl Planner {
         let marker = folder.join(DESTINATION_MARKER);
         if !marker.is_file() {
             std::fs::write(&marker, MARKER_TEXT)
-                .map_err(|error| retry(GapReason::OpenFailed, error.into()))?;
+                .map_err(|error| retry(GapReason::OpenFailed, hinted(error.into())))?;
         }
         let base = self.plan.base(request.period.as_deref());
         let numbers =
@@ -485,6 +524,39 @@ mod tests {
     use crate::core::{ChannelId, ChunkTime, RecordingState};
     use crate::record::controller::{start_recording, StreamPos, Timings};
     use std::time::{Duration, Instant};
+
+    /// A folder is inside a protected one however its names are written:
+    /// either slash, any case. A sibling whose name only starts the same is
+    /// not inside it.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_inside_a_protected_one_is_found_as_windows_names_it() {
+        let root = Path::new(r"C:\Users\Me\Documents");
+        assert!(within(Path::new(r"C:\Users\Me\Documents"), root));
+        assert!(within(Path::new(r"C:\Users\Me\Documents/listener"), root));
+        assert!(within(
+            Path::new(r"c:\users\me\DOCUMENTS\listener\raw"),
+            root
+        ));
+        assert!(!within(Path::new(r"C:\Users\Me\Documents2\listener"), root));
+        assert!(!within(Path::new(r"D:\logs"), root));
+    }
+
+    /// The hint is added inside a protected folder, and only there.
+    #[cfg(windows)]
+    #[test]
+    fn a_first_open_in_documents_says_windows_may_be_blocking_it() {
+        let Some(documents) = dirs::document_dir() else {
+            return;
+        };
+        let inside = maybe_blocked(&documents.join("listener"), RecordError::QueueOverflow);
+        assert!(matches!(inside, RecordError::MaybeBlocked(_)));
+        let message = inside.to_string();
+        assert!(message.contains("Controlled folder access"));
+        assert!(!message.contains("  "), "no run of spaces: {message}");
+        let outside = maybe_blocked(Path::new(r"Q:\nowhere"), RecordError::QueueOverflow);
+        assert!(matches!(outside, RecordError::QueueOverflow));
+    }
 
     fn local(y: i16, mo: i8, d: i8, h: i8, mi: i8) -> SystemTime {
         let zoned = jiff::civil::date(y, mo, d)

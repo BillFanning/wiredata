@@ -37,7 +37,9 @@ use bridge::{BridgeHandle, UiCommand};
 
 use port_list::PortList;
 use state::{AppState, ChannelStatus, ResumeState};
-use widgets::{config_incomplete, status_color, status_glyph, template_for, AddKind};
+use widgets::{
+    config_incomplete, config_needs_restart, status_color, status_glyph, template_for, AddKind,
+};
 
 /// Whether `config` opens a serial port. Starting one reads the port list again:
 /// a start is often a port plugged back in after a failure, and the list should
@@ -206,8 +208,14 @@ struct ListenerApp {
     /// driver full-snapshots only the selected channel (the rest get cheap stats).
     last_selected_sent: Option<ChannelId>,
     /// A working copy of the selected channel's config, edited in the Configure
-    /// section and sent on Apply. Re-seeded when the selection changes.
+    /// section and sent on Apply.
     edit_draft: Option<(ChannelId, ChannelConfig)>,
+    /// Drafts of channels that are not selected, kept while they hold edits
+    /// that are not yet applied, so switching channels loses nothing typed.
+    parked_drafts: std::collections::HashMap<ChannelId, ChannelConfig>,
+    /// Channels a start found without a port: their port is outlined as
+    /// invalid until one is set.
+    port_wanted: std::collections::HashSet<ChannelId>,
     /// A pending "remove this channel?" confirmation (#1); `Some` while the dialog
     /// is up.
     confirm_remove: Option<ChannelId>,
@@ -397,6 +405,8 @@ impl ListenerApp {
             selected: None,
             last_selected_sent: None,
             edit_draft: None,
+            parked_drafts: std::collections::HashMap::new(),
+            port_wanted: std::collections::HashSet::new(),
             confirm_remove: None,
             force_config_open: false,
             name_problem: None,
@@ -459,8 +469,11 @@ impl ListenerApp {
                 bridge::UiUpdate::ChannelAdded(id, ..) => self.selected = Some(*id),
                 // When the selected channel goes away, fall back to the one above it
                 // (or below, if it was the first) instead of clearing focus (#2).
-                bridge::UiUpdate::ChannelRemoved(id) if self.selected == Some(*id) => {
-                    self.selected = self.state.neighbor(*id);
+                bridge::UiUpdate::ChannelRemoved(id) => {
+                    self.parked_drafts.remove(id);
+                    if self.selected == Some(*id) {
+                        self.selected = self.state.neighbor(*id);
+                    }
                 }
                 _ => {}
             }
@@ -690,12 +703,19 @@ impl ListenerApp {
     pub(super) fn sync_edit_draft(&mut self, id: ChannelId) {
         if self.edit_draft.as_ref().map(|(eid, _)| *eid) != Some(id) {
             if let Some(view) = self.state.channel(id) {
+                // Put the old channel's draft aside if it holds unapplied edits.
+                if let Some((old, draft)) = self.edit_draft.take() {
+                    if let Some(stored) = self.state.channel(old).map(|v| &v.config) {
+                        park_draft(&mut self.parked_drafts, old, draft, stored);
+                    }
+                }
+                let draft = draft_for(self.parked_drafts.remove(&id), &view.config);
                 // Pop the Configure section open when focus lands on a channel that
                 // still needs setup (missing port) or is faulted (e.g. a bind
                 // conflict) — so the fix is right there, not hidden behind a header.
                 self.force_config_open =
-                    config_incomplete(&view.config) || view.status == ChannelStatus::Faulted;
-                self.edit_draft = Some((id, view.config.clone()));
+                    config_incomplete(&draft) || view.status == ChannelStatus::Faulted;
+                self.edit_draft = Some((id, draft));
                 self.name_problem = None; // clear any stale rename warning on switch
             }
         }
@@ -736,8 +756,9 @@ impl ListenerApp {
     /// same draft-preference and validation rule.
     fn start_config(&mut self, id: ChannelId) -> Option<ChannelConfig> {
         let stored = &self.state.channel(id)?.config;
-        let config = match &self.edit_draft {
-            Some((eid, cfg)) if *eid == id => with_live_view(cfg.clone(), stored),
+        let config = match (&self.edit_draft, self.parked_drafts.get(&id)) {
+            (Some((eid, cfg)), _) if *eid == id => with_live_view(cfg.clone(), stored),
+            (_, Some(parked)) => with_live_fields(parked.clone(), stored),
             _ => stored.clone(),
         };
         if config_incomplete(&config) {
@@ -769,6 +790,7 @@ impl ListenerApp {
     /// Surface an "unconfigured" complaint for a channel inline (red ⚠ line) and open
     /// its Configure section if it's the one in view.
     fn complain_unconfigured(&mut self, id: ChannelId) {
+        self.port_wanted.insert(id);
         self.state.apply(bridge::UiUpdate::ChannelError(
             id,
             "Not configured — set a port before starting.".to_string(),
@@ -968,9 +990,95 @@ fn with_live_view(mut draft: ChannelConfig, stored: &ChannelConfig) -> ChannelCo
     draft
 }
 
+/// A parked draft brought up to date: every field that applies live (the
+/// ones `config_needs_restart` sets aside) is taken from the stored config,
+/// which those edits reached while the draft was parked.
+fn with_live_fields(mut draft: ChannelConfig, stored: &ChannelConfig) -> ChannelConfig {
+    draft.name.clone_from(&stored.name);
+    draft.raw_recording.clone_from(&stored.raw_recording);
+    draft
+        .display_recording
+        .clone_from(&stored.display_recording);
+    draft.reconnect = stored.reconnect;
+    with_live_view(draft, stored)
+}
+
+/// Keep `draft` for channel `id` while it holds edits that are not applied;
+/// one that matches the stored config needs no keeping.
+fn park_draft(
+    parked: &mut std::collections::HashMap<ChannelId, ChannelConfig>,
+    id: ChannelId,
+    draft: ChannelConfig,
+    stored: &ChannelConfig,
+) {
+    if config_needs_restart(&draft, stored) {
+        parked.insert(id, draft);
+    } else {
+        parked.remove(&id);
+    }
+}
+
+/// What a channel's editor starts from when it is selected: its parked draft,
+/// brought up to date, or else its stored config.
+fn draft_for(parked: Option<ChannelConfig>, stored: &ChannelConfig) -> ChannelConfig {
+    match parked {
+        Some(draft) => with_live_fields(draft, stored),
+        None => stored.clone(),
+    }
+}
+
 #[cfg(test)]
 mod start_config_tests {
     use super::*;
+
+    fn with_port(port: u16) -> ChannelConfig {
+        let mut config = crate::config::templates::udp_template();
+        if let crate::config::InterfaceConfig::Udp(udp) = &mut config.interface {
+            udp.port = port;
+        }
+        config
+    }
+
+    /// A draft is kept while it holds an edit that is not applied, such as a
+    /// typed port, and not when it differs only in fields that apply live.
+    #[test]
+    fn only_a_draft_with_unapplied_edits_is_kept() {
+        let id = ChannelId::new();
+        let stored = with_port(0);
+        let mut parked = std::collections::HashMap::new();
+
+        let mut live_only = stored.clone();
+        live_only.display.view.mode = crate::display::DisplayMode::Hex;
+        park_draft(&mut parked, id, live_only, &stored);
+        assert!(
+            parked.is_empty(),
+            "a live edit has already reached the channel"
+        );
+
+        park_draft(&mut parked, id, with_port(5005), &stored);
+        assert!(parked.contains_key(&id), "a typed port is kept");
+
+        park_draft(&mut parked, id, stored.clone(), &stored);
+        assert!(parked.is_empty(), "a draft put back as it was is dropped");
+    }
+
+    /// Coming back to a channel brings back its typed port, with the fields
+    /// that applied live meanwhile taken from the channel as it is now.
+    #[test]
+    fn a_parked_draft_comes_back_with_the_live_fields_of_now() {
+        let mut stored = with_port(0);
+        stored.name = crate::core::ids::ChannelName::new("renamed since");
+        stored.display.view.mode = crate::display::DisplayMode::Hex;
+        let draft = draft_for(Some(with_port(5005)), &stored);
+        assert!(!config_incomplete(&draft), "the typed port is back");
+        assert_eq!(draft.name.as_str(), "renamed since");
+        assert_eq!(draft.display, stored.display);
+        assert_eq!(
+            draft_for(None, &stored),
+            stored,
+            "no draft: the stored config"
+        );
+    }
 
     /// LG-1: the view chosen after selecting a channel survives its Start.
     #[test]
