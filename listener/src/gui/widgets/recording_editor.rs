@@ -26,17 +26,6 @@ const DISPLAY_FILE: FileKind = FileKind {
     extension: "disp",
 };
 
-/// `path` with `extension` added when it names none, so a name typed in the
-/// save dialog without one still gets its recording's type. A name with an
-/// extension of its own is kept as given.
-fn with_default_extension(path: PathBuf, extension: &str) -> PathBuf {
-    if path.extension().is_some() {
-        path
-    } else {
-        path.with_extension(extension)
-    }
-}
-
 /// The shared destination / overwrite / rotation controls for a recording (§55–§59),
 /// used by both the Raw and Display editors (their config structs carry the same
 /// fields; ADR-013).
@@ -75,10 +64,13 @@ fn recording_file_fields(
             let picked = if rotating {
                 rfd::FileDialog::new().pick_folder()
             } else {
+                // The first type is the default: on Windows the dialog adds its
+                // extension to a name typed without one. "All files" lets a
+                // name be saved without an extension.
                 rfd::FileDialog::new()
                     .add_filter(kind.label, &[kind.extension])
+                    .add_filter("All files", &["*"])
                     .save_file()
-                    .map(|path| with_default_extension(path, kind.extension))
             };
             if let Some(p) = picked {
                 *destination = Some(p);
@@ -261,27 +253,4 @@ pub(crate) fn edit_display_recording(ui: &mut egui::Ui, config: &mut ChannelConf
     // Display only: a `.raw` is exactly the bytes received, so it never gets one.
     ui.checkbox(&mut rec.mark_gaps, "Mark gaps")
         .on_hover(&MARK_GAPS_HOVER);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A name chosen without an extension gets its recording's; one with an
-    /// extension of its own keeps it.
-    #[test]
-    fn a_chosen_name_without_an_extension_gets_the_recordings() {
-        assert_eq!(
-            with_default_extension(PathBuf::from("check4"), RAW_FILE.extension),
-            PathBuf::from("check4.raw")
-        );
-        assert_eq!(
-            with_default_extension(PathBuf::from("check4"), DISPLAY_FILE.extension),
-            PathBuf::from("check4.disp")
-        );
-        assert_eq!(
-            with_default_extension(PathBuf::from("log.bin"), RAW_FILE.extension),
-            PathBuf::from("log.bin")
-        );
-    }
 }
