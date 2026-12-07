@@ -59,6 +59,10 @@ pub fn listen() -> StopRequests {
             match $listener {
                 Ok(mut listener) => {
                     let tx = tx.clone();
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "the stream owns it: it ends when the stream is dropped, and only forwards"
+                    )]
                     tokio::spawn(async move {
                         while listener.recv().await.is_some() {
                             if tx.send($request).is_err() {
