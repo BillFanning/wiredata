@@ -850,6 +850,13 @@ impl ListenerApp {
             ui.checkbox(flag, "Record on start").on_hover(hover);
         }
         if status != ChannelStatus::Running {
+            // The button is taller than the checkbox: keep its space while
+            // stopped, so the row does not grow when the channel starts.
+            ui.scope_builder(egui::UiBuilder::new().invisible(), |ui| {
+                ui.add(
+                    egui::Button::new("Record").min_size(egui::vec2(CONTROL_BUTTON_SIZE.x, 0.0)),
+                );
+            });
             return;
         }
         let draft = self

@@ -598,7 +598,21 @@ pub(super) fn udp_mode_and_sharing(ui: &mut egui::Ui, udp: &mut UdpConfig) {
     let group_width = ui.spacing().item_spacing.x * 4.0
         + text_width(ui, "Group", egui::TextStyle::Body)
         + GROUP_BOX_WIDTH;
-    if ui.layout().main_wrap && room(ui) < group_width {
+    let wraps = ui.layout().main_wrap && room(ui) < group_width;
+    if wraps && !multicast {
+        // A hidden group that does not fit would take an invisible line of
+        // its own, so the mode line's height would depend on the pane's
+        // width. Keep only its height, on this line.
+        ui.scope_builder(egui::UiBuilder::new().invisible(), |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut String::new())
+                    .id_salt("udp_group_height")
+                    .desired_width(0.0),
+            );
+        });
+        return;
+    }
+    if wraps {
         ui.end_row();
     }
     ui.scope_builder(group_ui, |ui| {

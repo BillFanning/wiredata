@@ -909,11 +909,17 @@ impl eframe::App for ListenerApp {
                     let mut selected_tab_rect = None;
                     for (cid, status, name) in mini {
                         let selected = self.selected == Some(cid);
+                        // The glyph is painted over an empty tab, so a larger
+                        // glyph (the running dot) does not make the tab taller.
                         let (glyph, scale) = status_glyph(status);
-                        let dot = egui::RichText::new(glyph)
-                            .size(base * scale)
-                            .color(status_color(status, wiredata_ui::palette::active(ui)));
-                        let response = selection::mini_tab(ui, selected, dot).on_hover_text(name);
+                        let response = selection::mini_tab(ui, selected, "").on_hover_text(name);
+                        ui.painter().text(
+                            response.rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            glyph,
+                            egui::FontId::proportional(base * scale),
+                            status_color(status, wiredata_ui::palette::active(ui)),
+                        );
                         if selected {
                             selected_tab_rect = Some(response.rect);
                         }

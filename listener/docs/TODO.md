@@ -22,18 +22,17 @@ again. Remove an item when it is done: the commit says what changed.
 
 ## GUI
 
-- [ ] **The channel tab's layout shifts when a channel starts (`gui::detail`).**
-  Seen by hand on 2026-12-06 with a UDP channel, after clicking Start channel:
-  extra space appears above the channel name, moving all the text below it
-  down; extra space appears above and below the Mode line; and, to a lesser
-  extent, the Record button's change of appearance moves the same lines.
-  Running and stopped should lay out the same, so nothing jumps.
 - [ ] **Typed settings are lost when switching channels (`sync_edit_draft`).**
   The editor keeps one working copy, for the selected channel, and selecting
   another channel discards it. A port typed but not yet started with is gone.
   Seen by hand on 2026-12-06. Options: a working copy per channel, kept until
   it starts or is removed; or let a stopped channel's settings take effect as
   they are typed. Either way, decide whether Save writes typed settings.
+- [ ] **A missing port does not outline the port box (`port_field`).** Some
+  incorrect entries are drawn with an error outline; starting a UDP channel
+  with no port (`config_incomplete`) leaves the port box unmarked. Find what
+  draws the outline on the others, then mark a missing port the same way, or
+  say why it should not be. Seen by hand on 2026-12-06.
 
 ## UDP modes
 

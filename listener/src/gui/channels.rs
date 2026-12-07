@@ -7,7 +7,7 @@ use wiredata_ui::selection;
 
 use super::bridge::UiCommand;
 use super::state::ChannelStatus;
-use super::widgets::{human_bytes, status_color, status_glyph, AddKind};
+use super::widgets::{human_bytes, paint_glyph, status_color, status_glyph, AddKind};
 use super::ListenerApp;
 
 /// One channel's row data, snapshotted before rendering so the list isn't borrowing
@@ -204,31 +204,24 @@ impl ListenerApp {
                 // selected, #4).
                 let visible_selected_rect = ui.push_id(id, |ui| {
                     let inner = selection::channel_card(ui, selected, |ui| {
-                        // Line 1: status glyph + name.
+                        // Line 1: status glyph + name. The glyph is painted into
+                        // a fixed cell, so a larger glyph (the running dot) does
+                        // not make the line, and the card, taller.
                         let emphasis = selection::channel_row_emphasis(ui, selected);
-                        let mut line1 = egui::text::LayoutJob::default();
-                        let (glyph, scale) = status_glyph(row.status);
-                        line1.append(
-                            glyph,
-                            0.0,
-                            egui::TextFormat {
-                                font_id: egui::FontId::proportional(base * scale),
-                                color: status_color(row.status, wiredata_ui::palette::active(ui)),
-                                valign: egui::Align::Center,
-                                ..Default::default()
-                            },
-                        );
-                        line1.append(
-                            &format!("  {}", row.name),
-                            0.0,
-                            egui::TextFormat {
-                                font_id: egui::FontId::proportional(base * 1.1),
-                                color: emphasis.name,
-                                valign: egui::Align::Center,
-                                ..Default::default()
-                            },
-                        );
-                        ui.label(line1);
+                        ui.horizontal(|ui| {
+                            let (glyph, scale) = status_glyph(row.status);
+                            paint_glyph(
+                                ui,
+                                glyph,
+                                scale,
+                                status_color(row.status, wiredata_ui::palette::active(ui)),
+                            );
+                            ui.label(
+                                egui::RichText::new(&row.name)
+                                    .size(base * 1.1)
+                                    .color(emphasis.name),
+                            );
+                        });
                         // Line 2: connection details.
                         ui.label(egui::RichText::new(&row.details).weak());
                         // Line 3: live stats.
