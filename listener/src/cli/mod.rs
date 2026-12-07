@@ -605,6 +605,10 @@ impl Serving {
             match self.listener.begin_reconnect(id) {
                 Ok(ticket) => {
                     opening_ids.insert(id);
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "the run loop joins it; a panic ends the run, as it would here"
+                    )]
                     opening.spawn(async move { (attempt, ticket.open().await) });
                 }
                 Err(_) => self

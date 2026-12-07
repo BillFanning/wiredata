@@ -3653,6 +3653,53 @@ closer still releasing the old run can leave insufficient capacity; the
 normal retry policy handles the refusal. A reconnect refusal now arrives
 after the drain, as a failed attempt, rather than when the reconnect begins.
 
+## ADR-100 — A start's result is never lost, and every task names its owner
+
+**Status:** Proposed 2026-12-07. Core redesign step 9 (tasks), after Codex's
+reviews of the step 9 plan.
+
+**Context:** A start's open runs as a task of its own. Its result reached the
+waiter through a channel, and a result nobody received was queued for the
+coordinator only when the send itself failed. A waiter dropped after a
+successful send dropped the result with it, and the Channel stayed Starting,
+which broke the ticket's promise that an open nobody waits for still lands.
+Separately, the GUI driver's step tasks (an open's waiter, a stop's waiter,
+profile file work) were detached: a panic in one was lost, leaving its
+operation unsettled.
+
+**Decision:**
+
+- **A start's result travels in a `Landing` until it is landed.** Dropped
+  untaken (a failed send, a ticket dropped while the result waits, a waiter
+  cancelled, a driver gone), it queues the result for the coordinator, which
+  lands it under the same operation check as any other. A current open runs,
+  a withdrawn one is closed, and a newer one is untouched.
+- **The driver never reports a start failure of its own.** It only forwards
+  the `Landing`, so it cannot report a failure the core later contradicts.
+- **A failed stop waiter does not end the Stop.** The driver keeps a second
+  observer of the same Stop and goes on waiting, within the Stop's own
+  deadline, before landing it.
+- **Lost profile work lands as that turn's failure**, and the queue moves on.
+- **Every Tokio spawn names its owner.** `clippy.toml` disallows the spawn
+  calls; each production site carries an `expect` saying what settles its
+  work if it fails. Tests are exempt, as for threads.
+
+**Boundary:** Settlement is promised while the driver lives. The driver keeps
+no handle to abort these tasks, so they end early only at runtime teardown,
+where resources are released by the core's own close and the run's lanes
+(ADR-098), not by any GUI task. Public signatures are unchanged:
+`StartTicket::open` still returns the result, and once it has, its caller
+owns it as before.
+
+**Alternatives:** A supervisor that reported a failed open itself was
+rejected: the core's queued result could still land the same operation as
+Running. Resending a "drain finished" result after a failed stop waiter was
+rejected: it would land the Stop before its work had ended.
+
+**Consequences:** A Start abandoned at any point after admission is settled by
+the coordinator's next call. A new task cannot be started without the lint
+asking who owns it.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_

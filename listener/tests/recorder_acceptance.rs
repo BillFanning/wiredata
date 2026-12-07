@@ -12,6 +12,8 @@
 //! Time is Tokio's paused clock: `sleep(d)` in a case lets exactly `d` of
 //! recorder time pass, and waiting for the recorder otherwise lets none pass.
 
+#![allow(clippy::disallowed_methods)] // a test spawns tasks freely
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

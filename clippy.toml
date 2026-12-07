@@ -3,7 +3,16 @@
 # outcome is handled. A join that dropped a panic with `let _` reported a
 # dead channel as healthy (TG-5). Each join site carries an `expect` naming
 # how its panic is reported; tests are exempt at each crate's root.
+#
+# A Tokio task likewise has an owner that settles what it leaves if it
+# fails. Each spawn site carries an `expect` naming that owner.
 disallowed-methods = [
     { path = "std::thread::spawn", reason = "start a named thread with std::thread::Builder, whose failure is an error" },
     { path = "std::thread::JoinHandle::join", reason = "a join must report a panic; mark the site with how it does" },
+    { path = "tokio::task::spawn", reason = "a task needs an owner that settles what it leaves if it fails; mark the site with it" },
+    { path = "tokio::task::spawn_blocking", reason = "a task needs an owner that settles what it leaves if it fails; mark the site with it" },
+    { path = "tokio::runtime::Handle::spawn", reason = "a task needs an owner that settles what it leaves if it fails; mark the site with it" },
+    { path = "tokio::runtime::Handle::spawn_blocking", reason = "a task needs an owner that settles what it leaves if it fails; mark the site with it" },
+    { path = "tokio::runtime::Runtime::spawn", reason = "a task needs an owner that settles what it leaves if it fails; mark the site with it" },
+    { path = "tokio::task::JoinSet::spawn", reason = "a task needs an owner that settles what it leaves if it fails; mark the site with it" },
 ]

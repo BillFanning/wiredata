@@ -286,6 +286,10 @@ pub(crate) fn spawn_channel_tasks<R: DataTransportRunner>(
     let (requests, request_rx) = mpsc::channel(SNAPSHOT_REQUESTS);
 
     let transport = runner.run(ingest_tx, transport_cancel.clone());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "MonitoredChannel::stop joins it and logs a panic"
+    )]
     let pipeline_task = tokio::spawn(run_channel(
         ingest_rx,
         request_rx,
@@ -433,7 +437,9 @@ impl MonitoredChannel {
                 None
             }
         };
-        let _ = self.monitor.await;
+        if let Err(join_err) = self.monitor.await {
+            tracing::error!("channel fault monitor failed during stop: {join_err}");
+        }
         pipeline
     }
 
@@ -508,6 +514,10 @@ pub(crate) fn spawn_monitored_channel<R: DataTransportRunner>(
     );
 
     let monitor_cancel = transport_cancel.clone();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "MonitoredChannel::stop joins it and logs a panic"
+    )]
     let monitor = tokio::spawn(async move {
         // A spontaneous fault surfaces as ChannelFaulted. `Cancelled` is a normal
         // stop, and so is `Completed` once `transport_cancel` has fired: `stop`

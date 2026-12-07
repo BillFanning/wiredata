@@ -39,6 +39,11 @@ again. Remove an item when it is done: the commit says what changed.
   file there fails, say that Windows may be blocking Listener and how to allow
   it, or default to a folder it does not guard. Seen by hand on 2026-12-06
   (Defender event 1123).
+- [ ] **A recording's facts line wraps mid-fact (`recording_facts`).** The
+  line "Writing UDP_Channel1_2026-12-06_22.raw · 0 B in this file · 46.531 kB
+  in all its files · 594.854 GB free · next file in 24 min" put "24 min" on a
+  line of its own. Wrap only at the " · " separators, so a fact such as "next
+  file in 24 min" stays whole. Seen by hand on 2026-12-06.
 
 ## UDP modes
 

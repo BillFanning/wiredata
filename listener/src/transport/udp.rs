@@ -369,6 +369,10 @@ impl DataTransportRunner for BoundUdpTransport {
             shared_port,
             receive_buffer,
         } = self;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the channel's monitor joins it; a panic is a transport fault there"
+        )]
         let handle = tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_DATAGRAM];
             let mut last_kernel_drops = 0u32;

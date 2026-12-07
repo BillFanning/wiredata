@@ -1642,6 +1642,10 @@ impl ChannelPipeline {
         if let Some(recorder) = self.take_raw_recorder() {
             let generation = Arc::clone(&self.raw.generation);
             let seen = self.raw.episodes_seen;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the retiring set is joined at the end of the run, and each result noted"
+            )]
             self.retiring.spawn(async move {
                 let finalized = recorder.finalize().await;
                 (RecordingTap::Raw, finalized, true, generation, seen)
@@ -1843,6 +1847,10 @@ impl ChannelPipeline {
             let end = self.stream_pos_now();
             let generation = Arc::clone(&self.display.generation);
             let seen = self.display.episodes_seen;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the retiring set is joined at the end of the run, and each result noted"
+            )]
             self.retiring.spawn(async move {
                 let finalized = finalize_view_recorder(channel_id, rec, end).await;
                 (RecordingTap::Display, finalized, true, generation, seen)
@@ -2518,6 +2526,10 @@ impl DiskWatch {
             .filter(|others| Some(&others.current) == current.as_ref());
         #[cfg(test)]
         let before = self.before.clone();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the destination check awaits it; a panic is a failed check"
+        )]
         let handle = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             if let Some(before) = before {

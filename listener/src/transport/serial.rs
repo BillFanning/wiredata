@@ -279,7 +279,12 @@ impl SerialTransport {
                 Err(error)
             }
         };
-        match tokio::task::spawn_blocking(open).await {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "awaited here; a panic becomes an open error"
+        )]
+        let opening = tokio::task::spawn_blocking(open);
+        match opening.await {
             Ok(result) => result,
             // A panicked open task (e.g. a driver-provoked panic inside the
             // serial crate) becomes an open error like any other, so the

@@ -329,7 +329,44 @@ pub struct StartTicket {
     instance: u64,
     op: u64,
     config: ChannelConfig,
-    landing: oneshot::Receiver<OpenedStart>,
+    landing: oneshot::Receiver<Landing>,
+    orphans: Orphans,
+}
+
+/// Start results nobody landed, for the coordinator's next call.
+type Orphans = Arc<Mutex<Vec<OpenedStart>>>;
+
+/// A start's result on its way to whoever lands it. Dropped before it is
+/// taken (a ticket dropped while the result waits in its channel, a waiter
+/// cancelled, a driver gone), it puts the result on the orphan queue, so the
+/// coordinator still lands it and no Channel waits in Starting for a caller
+/// that has gone.
+pub(crate) struct Landing {
+    opened: Option<OpenedStart>,
+    orphans: Orphans,
+}
+
+impl Landing {
+    fn new(opened: OpenedStart, orphans: Orphans) -> Self {
+        Self {
+            opened: Some(opened),
+            orphans,
+        }
+    }
+
+    /// Take the result to land it. `None` only if it was already taken,
+    /// which this type's consuming methods make impossible.
+    pub(crate) fn take(mut self) -> Option<OpenedStart> {
+        self.opened.take()
+    }
+}
+
+impl Drop for Landing {
+    fn drop(&mut self) {
+        if let Some(opened) = self.opened.take() {
+            lock_recover(&self.orphans).push(opened);
+        }
+    }
 }
 
 /// A start whose interface opened, or failed to, for
@@ -363,26 +400,41 @@ impl StartTicket {
     /// while, such as a serial port whose device is slow to answer. The open
     /// runs whether or not this is awaited.
     pub async fn open(self) -> OpenedStart {
+        let ended = OpenedStart::ended(self.id, self.instance, self.op, self.config.clone());
+        self.landing().await.take().unwrap_or(ended)
+    }
+
+    /// Wait for the open, keeping the result in its [`Landing`] until it is
+    /// landed, so a caller that may be dropped on the way loses nothing.
+    pub(crate) async fn landing(self) -> Landing {
         let Self {
             id,
             instance,
             op,
             config,
             landing,
+            orphans,
         } = self;
         match landing.await {
-            Ok(opened) => opened,
+            Ok(landing) => landing,
             // The open's task ended without a result: it panicked (EH63,
             // EH65), or a Stop withdrew it and it closed what it opened.
-            Err(_) => OpenedStart {
-                id,
-                instance,
-                op,
-                run: ActiveRun::begin(),
-                config,
-                opened: Err(OrchestratorError::OpenEnded),
-                reservation: None,
-            },
+            Err(_) => Landing::new(OpenedStart::ended(id, instance, op, config), orphans),
+        }
+    }
+}
+
+impl OpenedStart {
+    /// A start whose open ended without a result.
+    fn ended(id: ChannelId, instance: u64, op: u64, config: ChannelConfig) -> Self {
+        Self {
+            id,
+            instance,
+            op,
+            run: ActiveRun::begin(),
+            config,
+            opened: Err(OrchestratorError::OpenEnded),
+            reservation: None,
         }
     }
 }
@@ -500,6 +552,17 @@ pub struct DrainedStop {
 impl StopTicket {
     pub fn id(&self) -> ChannelId {
         self.id
+    }
+
+    /// A second observer of the same Stop: the same outcome, within the
+    /// same deadline, for a waiter that must outlive a failed first one.
+    pub(crate) fn observer(&self) -> Self {
+        Self {
+            id: self.id,
+            op: self.op,
+            deadline: self.deadline,
+            outcome: Arc::clone(&self.outcome),
+        }
     }
 
     /// Wait for the Stop's drain (§110) within what is left of its deadline.
@@ -909,7 +972,7 @@ pub struct Listener {
     /// outlives the Channels, so removing one drops nothing its work holds.
     pool: WorkPool,
     /// Opens that finished after their waiter was gone, for `reconcile`.
-    orphans: Arc<Mutex<Vec<OpenedStart>>>,
+    orphans: Orphans,
     /// Faulted runs that reconnect attempts finished draining.
     settlements: Arc<Mutex<Vec<Settlement>>>,
     /// Channels whose stop was incomplete earlier in the session, by name,
@@ -1568,6 +1631,10 @@ impl Listener {
         #[cfg(test)]
         let (delay, hold) = (self.open_delay, self.open_hold.clone());
         let accepted = config.clone();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "its result travels in a Landing; a panic ends the landing, and the ticket reports OpenEnded"
+        )]
         runtime.spawn(async move {
             // The reservation holds the run's units and claim until the last
             // of its work ends, however its waiter fared: a serial open's
@@ -1619,9 +1686,9 @@ impl Listener {
                 // A Stop withdrew this open: close what it opened here.
                 return;
             }
-            if let Err(opened) = deliver.send(opened) {
-                lock_recover(&orphans).push(opened);
-            }
+            // Delivered or not, the landing owns the result: if nobody
+            // takes it, its drop queues it for the coordinator.
+            let _ = deliver.send(Landing::new(opened, Arc::clone(&orphans)));
         });
         Ok(StartTicket {
             id,
@@ -1629,6 +1696,7 @@ impl Listener {
             op,
             config,
             landing,
+            orphans: Arc::clone(&self.orphans),
         })
     }
 
@@ -1830,7 +1898,15 @@ impl Listener {
         // The drain only waits, so it takes no units: the run's own work
         // holds them until it ends.
         let finished = Arc::clone(&outcome);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the Stop's outcome: a panic leaves it unfinished, and the Stop lands incomplete at its deadline"
+        )]
         runtime.spawn(async move {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "awaited below; a panic is Drained::pipeline_panicked"
+            )]
             let drain = tokio::spawn(drain_handle(handle));
             let drained = drain.await.unwrap_or_else(|_| Drained::pipeline_panicked());
             if let Some(open) = open {
@@ -2305,6 +2381,10 @@ impl Listener {
                 ..
             } = &channel.phase
             {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "joined below; a panicked drain's Stop is landed by reconcile"
+                )]
                 drains.spawn(
                     StopTicket {
                         id: *id,
@@ -2318,6 +2398,10 @@ impl Listener {
         }
         for id in live {
             if let Ok(ticket) = self.begin_stop_by(id, deadline) {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "joined below; a panicked drain's Stop is landed by reconcile"
+                )]
                 drains.spawn(ticket.drain());
             }
         }
@@ -5354,6 +5438,95 @@ mod tests {
         })
         .await;
         listener.stop(id).await.unwrap();
+    }
+
+    /// Wait until the open's result is waiting in `start`, unread.
+    async fn until_delivered(start: &StartTicket) {
+        for _ in 0..10_000 {
+            if !start.landing.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("never delivered");
+    }
+
+    /// A ticket dropped after its result was delivered, and before it was
+    /// read, still lands: the result goes to the coordinator, not down with
+    /// the ticket. The core's send succeeded here, so the failed-send path
+    /// plays no part.
+    #[tokio::test(start_paused = true)]
+    async fn an_open_delivered_but_never_read_still_lands() {
+        let mut listener = Listener::with_default_capacities();
+        let mut events = listener.take_events().unwrap();
+        let id = listener.add_channel(checked(udp_channel()));
+        let start = listener.begin_start(id).unwrap();
+        until_delivered(&start).await;
+        drop(start);
+        listener.settle();
+        assert_eq!(listener.state(id), Some(ChannelState::Running));
+        assert_eq!(started_events(&mut events, id), 1);
+        listener.stop(id).await.unwrap();
+    }
+
+    /// A result delivered, then withdrawn by a Stop while it waits unread,
+    /// then dropped: it is closed, never run, and its run's units stay
+    /// taken until the coordinator has closed it.
+    #[tokio::test(start_paused = true)]
+    async fn a_withdrawn_open_delivered_but_never_read_is_closed() {
+        let mut listener = Listener::with_default_capacities();
+        let mut events = listener.take_events().unwrap();
+        let id = listener.add_channel(checked(udp_channel()));
+        let start = listener.begin_start(id).unwrap();
+        until_delivered(&start).await;
+        let stop = listener.begin_stop(id).unwrap();
+        assert_eq!(listener.state(id), Some(ChannelState::Stopping));
+        drop(start);
+        assert_eq!(
+            listener.blocked_work(),
+            super::super::lifecycle::UDP_RUN_UNITS as usize,
+            "the dropped result still holds its run"
+        );
+        listener.settle();
+        let drained = stop.drain().await;
+        assert_eq!(listener.finish_stop(drained), None, "a clean stop");
+        assert_eq!(listener.state(id), Some(ChannelState::Stopped));
+        assert_eq!(started_events(&mut events, id), 0);
+        until(&mut listener, |l| l.blocked_work() == 0).await;
+    }
+
+    /// An old result kept unread past its Channel's removal is released
+    /// only once a replacement's open is out. It is closed, and the
+    /// replacement's open is left alone and lands. (On one instance a newer
+    /// open cannot exist while an older result is alive: the old run's
+    /// claim refuses it.)
+    #[tokio::test(start_paused = true)]
+    async fn an_old_result_released_after_its_replacement_began_leaves_it_alone() {
+        use super::super::lifecycle::UDP_RUN_UNITS;
+        let udp = UDP_RUN_UNITS as usize;
+        let mut listener = Listener::with_default_capacities();
+        let mut events = listener.take_events().unwrap();
+        let hold = listener.hold_opens_for_test();
+        let old = listener.add_channel(checked(named_udp("GPS")));
+        let start = listener.begin_start(old).unwrap();
+        hold.add_permits(1);
+        let kept = start.landing().await;
+        listener.remove_channel(old).await.unwrap();
+
+        let new = listener.add_channel(checked(named_udp("GPS")));
+        let replacement = listener.begin_start(new).unwrap();
+        assert_eq!(listener.blocked_work(), 2 * udp, "both runs are counted");
+        drop(kept);
+        listener.settle();
+        assert_eq!(listener.state(new), Some(ChannelState::Starting));
+        until(&mut listener, |l| l.blocked_work() == udp).await;
+
+        hold.add_permits(1);
+        let opened = replacement.open().await;
+        listener.finish_start(opened).unwrap();
+        assert_eq!(listener.state(new), Some(ChannelState::Running));
+        assert_eq!(started_events(&mut events, new), 1);
+        listener.stop(new).await.unwrap();
     }
 
     /// A stop whose ticket was dropped still lands, with what its drain

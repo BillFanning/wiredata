@@ -24,9 +24,10 @@ use crate::config::{
 use crate::core::{ChannelId, ChannelName, ChannelState, RuntimeEvent};
 use crate::runtime::batch::{self, BatchMember, MemberOutcome};
 use crate::runtime::lifecycle::Deadline;
+use crate::runtime::listener::{Landing, StartTicket};
 use crate::runtime::{
-    ChannelSnapshot, ChannelStats, DrainedStop, Listener, OpenedStart, OrchestratorError,
-    PipelineCapacities, ReconnectAttempt, StreamDelta,
+    ChannelSnapshot, ChannelStats, DrainedStop, Listener, OrchestratorError, PipelineCapacities,
+    ReconnectAttempt, StreamDelta,
 };
 use crate::transport::udp::UdpMode;
 use crate::transport::SerialControlLines;
@@ -462,8 +463,12 @@ pub fn update_lanes(periodic_capacity: usize) -> (UpdateSender, UpdateReceiver) 
 async fn run_blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
-    tokio::task::spawn_blocking(work)
-        .await
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "awaited here; a panic comes back as an error message"
+    )]
+    let task = tokio::task::spawn_blocking(work);
+    task.await
         .map_err(|err| format!("the file work did not finish: {err}"))
 }
 
@@ -705,13 +710,29 @@ impl ChannelSteps {
     }
 }
 
+/// Forward a start's result to the driver's loop, off the loop. The task
+/// holds nothing but the result's [`Landing`], which hands an untaken result
+/// to the coordinator if this task or the driver goes first; so the driver
+/// keeps no handle to it and never aborts it.
+fn forward_open(ticket: StartTicket, done: mpsc::UnboundedSender<StepDone>) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "owner: the Landing, which hands an untaken result to the coordinator; the driver never aborts it"
+    )]
+    tokio::spawn(async move {
+        let _ = done.send(StepDone::Opened(Box::new(ticket.landing().await)));
+    });
+}
+
 /// What a step running off the loop sends back when it finishes.
 enum StepDone {
     Batch(
         Vec<(ChannelId, MemberOutcome<BatchStartResult>)>,
         Option<Outcome>,
     ),
-    Opened(Box<OpenedStart>),
+    /// A start's result, still in its landing until `on_done` lands it: a
+    /// result dropped on the way (the driver gone) goes to the coordinator.
+    Opened(Box<Landing>),
     Drained(Box<DrainedStop>),
     /// Profile file work finished (see [`ProfileWork`]).
     Profile(Box<ProfileDone>),
@@ -768,7 +789,39 @@ enum ProfileDone {
     },
 }
 
+/// What lost profile work lands as, given why it was lost.
+type LostProfileWork = Box<dyn FnOnce(String) -> ProfileDone + Send>;
+
 impl ProfileWork {
+    /// What this work lands as if its task is lost: the same kind of result,
+    /// failed for the reason given.
+    fn lost(&self) -> LostProfileWork {
+        match self {
+            Self::Save { path, .. } => {
+                let path = path.clone();
+                Box::new(move |why| ProfileDone::Saved {
+                    path,
+                    result: Err(why),
+                })
+            }
+            Self::Load { .. } => Box::new(|why| ProfileDone::Loaded(Err(why))),
+            Self::CheckResume { path } => {
+                let path = path.clone();
+                Box::new(move |why| ProfileDone::Checked {
+                    path,
+                    result: Err(why),
+                })
+            }
+            Self::Resume { path } => {
+                let path = path.clone();
+                Box::new(move |why| ProfileDone::ResumeRead {
+                    path,
+                    result: Err(why),
+                })
+            }
+        }
+    }
+
     /// Do the file work, on the blocking pool. `before_files` runs first on that
     /// thread (tests use it to hold the work).
     async fn run(self, before_files: FileHook) -> ProfileDone {
@@ -942,6 +995,12 @@ pub struct Driver {
     /// Held by the profile file work before it touches a file (tests only).
     #[cfg(test)]
     file_hook: FileHook,
+    /// Makes the next stop's waiting task panic (tests only).
+    #[cfg(test)]
+    fail_stop_waiter: bool,
+    /// Makes the next profile work's task panic (tests only).
+    #[cfg(test)]
+    fail_profile_task: bool,
 }
 
 impl Driver {
@@ -980,6 +1039,10 @@ impl Driver {
             linemon: None,
             #[cfg(test)]
             file_hook: None,
+            #[cfg(test)]
+            fail_stop_waiter: false,
+            #[cfg(test)]
+            fail_profile_task: false,
         }
     }
 
@@ -1370,10 +1433,7 @@ impl Driver {
                 steps.opening = Some(ticket.op());
                 steps.owner = owner;
                 steps.report = report;
-                let done = self.done_tx.clone();
-                tokio::spawn(async move {
-                    let _ = done.send(StepDone::Opened(Box::new(ticket.open().await)));
-                });
+                forward_open(ticket, self.done_tx.clone());
             }
             Err(err) => {
                 let steps = self.steps.entry(id).or_default();
@@ -1397,10 +1457,7 @@ impl Driver {
                 steps.opening = Some(ticket.op());
                 steps.owner = None;
                 steps.report = false;
-                let done = self.done_tx.clone();
-                tokio::spawn(async move {
-                    let _ = done.send(StepDone::Opened(Box::new(ticket.open().await)));
-                });
+                forward_open(ticket, self.done_tx.clone());
             }
             Err(_) => self.steps.entry(id).or_default().started = false,
         }
@@ -1415,8 +1472,37 @@ impl Driver {
                 steps.draining = true;
                 steps.owner = owner;
                 let done = self.done_tx.clone();
+                #[cfg(test)]
+                let fail = std::mem::take(&mut self.fail_stop_waiter);
+                // The waiter is a task of its own, so a failure in it cannot
+                // lose the Stop: its supervisor keeps a second observer of the
+                // same Stop, and goes on waiting with it, within the same
+                // deadline, before the Stop is landed.
+                let observer = ticket.observer();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "a supervisor with no fallible work: it awaits the waiter, or the observer, and sends the result"
+                )]
                 tokio::spawn(async move {
-                    let _ = done.send(StepDone::Drained(Box::new(ticket.drain().await)));
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "awaited below; if it fails, the observer goes on waiting within the Stop's deadline"
+                    )]
+                    let waiter = tokio::spawn(async move {
+                        #[cfg(test)]
+                        assert!(!fail, "a stop waiter failed (test)");
+                        ticket.drain().await
+                    });
+                    let drained = match waiter.await {
+                        Ok(drained) => drained,
+                        Err(error) => {
+                            tracing::error!(
+                                "the wait for a channel's stop failed ({error}); still                                  waiting for it within the stop's time limit"
+                            );
+                            observer.drain().await
+                        }
+                    };
+                    let _ = done.send(StepDone::Drained(Box::new(drained)));
                 });
             }
             Err(err) => self.push_channel_error(id, err),
@@ -1431,10 +1517,13 @@ impl Driver {
                     .send(UiUpdate::StartAllFinished(results), owner.as_ref());
                 (self.repaint)();
             }
-            StepDone::Opened(opened) => {
+            StepDone::Opened(landing) => {
+                let Some(opened) = landing.take() else {
+                    return;
+                };
                 let (id, op) = (opened.id(), opened.op());
                 // Landed either way, so what a withdrawn open opened is closed.
-                let result = self.listener.finish_start(*opened);
+                let result = self.listener.finish_start(opened);
                 let steps = self.steps.entry(id).or_default();
                 if steps.opening != Some(op) {
                     // Withdrawn by a Stop: refused on purpose, and not news.
@@ -1496,8 +1585,30 @@ impl Driver {
         self.profile_owner = owner;
         let done = self.done_tx.clone();
         let hook = self.file_hook();
+        #[cfg(test)]
+        let fail = std::mem::take(&mut self.fail_profile_task);
+        // The work is a task of its own, so a failure in it still lands as
+        // this turn's failure, and the queue behind it moves on.
+        let lost = work.lost();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a supervisor with no fallible work: it awaits the worker and sends its result, or the turn's failure"
+        )]
         tokio::spawn(async move {
-            let _ = done.send(StepDone::Profile(Box::new(work.run(hook).await)));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "awaited below; a failure lands as this turn's failure"
+            )]
+            let worker = tokio::spawn(async move {
+                #[cfg(test)]
+                assert!(!fail, "profile work failed (test)");
+                work.run(hook).await
+            });
+            let finished = match worker.await {
+                Ok(finished) => finished,
+                Err(error) => lost(format!("the file work did not finish: {error}")),
+            };
+            let _ = done.send(StepDone::Profile(Box::new(finished)));
         });
     }
 
@@ -2942,6 +3053,213 @@ mod tests {
             .iter()
             .any(|u| matches!(u, UiUpdate::StartAllFinished(_))));
         assert_eq!(driver.listener.state(id), Some(ChannelState::Stopped));
+    }
+
+    // A start result that reaches a driver whose loop has gone is not lost
+    // with the unread message: its landing hands it to the coordinator,
+    // which lands it at its next call.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_result_the_driver_never_reads_still_lands() {
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        let config = udp_config(free_udp_port());
+        let id = listener.add_channel(check_channel(config, &DefaultConfig::default()).unwrap());
+        let (_tx, commands) = command_lanes(2);
+        let (updates, _rx) = update_lanes(64);
+        let mut driver = Driver::new(listener, events, commands, updates, Box::new(|| {}));
+        driver.channels.push(id);
+        driver.start_step(id, false);
+        for _ in 0..10_000 {
+            if !driver.done_rx.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(!driver.done_rx.is_empty(), "the result arrived");
+        drop(std::mem::replace(
+            &mut driver.done_rx,
+            mpsc::unbounded_channel().1,
+        ));
+        assert_eq!(driver.listener.state(id), Some(ChannelState::Starting));
+        driver.listener.settle();
+        assert_eq!(driver.listener.state(id), Some(ChannelState::Running));
+        driver.listener.stop(id).await.unwrap();
+    }
+
+    // A Start all whose driver goes while a member's open is out: the
+    // member still settles, Cancelled, beside the one that had finished,
+    // and the batch's result slot comes back. Nothing reaches the window,
+    // which has gone with the driver; this checks settlement, not delivery.
+    #[tokio::test(start_paused = true)]
+    async fn batch_settles_and_frees_its_slot_when_the_driver_goes() {
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        let _hold = listener.hold_opens_for_test();
+        let config = udp_config(free_udp_port());
+        let checked = || check_channel(config.clone(), &DefaultConfig::default()).unwrap();
+        let finished = listener.add_channel(checked());
+        let out = listener.add_channel(checked());
+        let (_tx, commands) = command_lanes(1);
+        let (updates, mut rx) = update_lanes(64);
+        let mut driver = Driver::new(listener, events, commands, updates, Box::new(|| {}));
+        driver.channels.extend([finished, out]);
+        let mut invalid = config.clone();
+        if let InterfaceConfig::Udp(udp) = &mut invalid.interface {
+            udp.bind_address = "not an IP address".into();
+        }
+        let pool = super::super::result_slots::SlotPool::new(1);
+        driver
+            .handle_sent(
+                Seq::default(),
+                UiCommand::StartAll(vec![
+                    (finished, Box::new(invalid)),
+                    (out, Box::new(config.clone())),
+                ]),
+                pool.try_take(),
+            )
+            .await;
+        driver.pump().await;
+        assert!(driver.steps[&out].opening.is_some());
+        assert_eq!(pool.free(), 0);
+
+        let mut done_rx = std::mem::replace(&mut driver.done_rx, mpsc::unbounded_channel().1);
+        drop(driver);
+        let batch = loop {
+            match tokio::time::timeout(Duration::from_secs(5), done_rx.recv()).await {
+                Ok(Some(StepDone::Batch(results, owner))) => break (results, owner),
+                Ok(Some(_)) => {}
+                other => panic!("no batch result: {}", other.is_ok()),
+            }
+        };
+        let (results, owner) = batch;
+        assert!(
+            matches!(
+                &results[0],
+                (id, MemberOutcome::Completed(BatchStartResult::Failed(_))) if *id == finished
+            ),
+            "{results:?}"
+        );
+        assert_eq!(results[1], (out, MemberOutcome::Cancelled));
+        assert_eq!(pool.free(), 0, "the unread result holds the slot");
+        drop(owner);
+        // Whatever the command had already sent is still read, and the slot
+        // follows it; but no Start all result is among it.
+        assert!(!read_all(&mut rx)
+            .iter()
+            .any(|u| matches!(u, UiUpdate::StartAllFinished(_))));
+        assert_eq!(pool.free(), 1);
+    }
+
+    /// A driver over one UDP channel whose open is held, started, then
+    /// stopped with a waiter that panics. Returns the open's hold and when
+    /// the Stop was asked for.
+    async fn stopped_with_a_failed_waiter() -> (
+        Driver,
+        ChannelId,
+        std::sync::Arc<tokio::sync::Semaphore>,
+        tokio::time::Instant,
+    ) {
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        let hold = listener.hold_opens_for_test();
+        let config = udp_config(free_udp_port());
+        let id = listener.add_channel(check_channel(config, &DefaultConfig::default()).unwrap());
+        let (_tx, commands) = command_lanes(2);
+        let (updates, _rx) = update_lanes(64);
+        let mut driver = Driver::new(listener, events, commands, updates, Box::new(|| {}));
+        driver.channels.push(id);
+        driver.start_step(id, false);
+        driver.fail_stop_waiter = true;
+        let asked = tokio::time::Instant::now();
+        driver.stop_step(id);
+        (driver, id, hold, asked)
+    }
+
+    // A stop whose waiting task fails is not landed early: the supervisor
+    // goes on waiting with a second observer, so the channel stays Stopping,
+    // and its run's units stay taken, until the drain has finished.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_stop_waiter_lands_the_stop_only_once_it_has_drained() {
+        let (mut driver, id, hold, _) = stopped_with_a_failed_waiter().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(driver.done_rx.is_empty(), "nothing landed early");
+        assert!(driver.steps[&id].draining);
+        assert_eq!(driver.listener.state(id), Some(ChannelState::Stopping));
+        assert_eq!(
+            driver.listener.blocked_work(),
+            crate::runtime::lifecycle::UDP_RUN_UNITS as usize
+        );
+
+        hold.add_permits(1);
+        while driver.steps[&id].draining {
+            let done = tokio::time::timeout(Duration::from_secs(1), driver.done_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            driver.on_done(done);
+        }
+        assert_eq!(driver.listener.state(id), Some(ChannelState::Stopped));
+    }
+
+    // With the drain still held, the supervisor's second wait ends at the
+    // Stop's own deadline, not a fresh grace after the failure.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_stop_waiter_still_ends_at_the_stops_own_deadline() {
+        let (mut driver, id, hold, asked) = stopped_with_a_failed_waiter().await;
+        let done = tokio::time::timeout(2 * Listener::STOP_GRACE, driver.done_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(done, StepDone::Drained(_)));
+        assert_eq!(asked.elapsed(), Listener::STOP_GRACE);
+        driver.on_done(done);
+        assert!(!driver.steps[&id].draining);
+        assert_eq!(driver.listener.state(id), Some(ChannelState::Stopped));
+        hold.add_permits(1);
+    }
+
+    // Profile work whose task fails still lands, as that turn's failure,
+    // and the next queued turn runs.
+    // Real time: the file work runs on the blocking pool.
+    #[tokio::test]
+    async fn profile_work_whose_task_fails_lands_and_the_queue_moves_on() {
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        let (_tx, commands) = command_lanes(2);
+        let (updates, mut rx) = update_lanes(64);
+        let mut driver = Driver::new(listener, events, commands, updates, Box::new(|| {}));
+        let mut profile = Profile::new("after");
+        profile.channels = vec![udp_config(free_udp_port())];
+        let path =
+            std::env::temp_dir().join(format!("listener-lost-work-{}.toml", uuid::Uuid::new_v4()));
+        profile.save(&path).unwrap();
+
+        driver.fail_profile_task = true;
+        driver.handle(UiCommand::LoadProfile(path.clone())).await;
+        driver.handle(UiCommand::LoadProfile(path.clone())).await;
+        driver.pump().await;
+        let mut updates = Vec::new();
+        for _ in 0..2 {
+            let done = tokio::time::timeout(Duration::from_secs(5), driver.done_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(done, StepDone::Profile(_)));
+            driver.on_done(done);
+            driver.pump().await;
+            updates.extend(read_all(&mut rx));
+        }
+        let errors: Vec<_> = updates
+            .iter()
+            .filter_map(|u| match u {
+                UiUpdate::ProfileError(e) => Some(e.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("did not finish"), "{errors:?}");
+        assert!(!driver.profile_running);
+        let _ = std::fs::remove_file(&path);
     }
 
     // A real withdrawn open releases its physical claim before its result is

@@ -430,6 +430,10 @@ where
     let (terminate_tx, terminate_rx) = oneshot::channel();
     let shared = Arc::new(Shared::new(timings));
     let controller = Controller::new(source, Arc::clone(&shared), timings);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Recording's finish awaits it; a panic is reported as the recording task failing"
+    )]
     let task = tokio::spawn(controller.run(items_rx, commands_rx, terminate_rx));
     Recording {
         items: items_tx,

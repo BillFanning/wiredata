@@ -205,7 +205,11 @@ where
 {
     let permit = keep.0.run.lane(keep.0.lane).await;
     let keep = keep.clone();
-    tokio::task::spawn_blocking(move || {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the caller awaits the handle; a panic is a RecordError there (joined)"
+    )]
+    let task = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         if let Some(hook) = &keep.0.hook {
             hook();
@@ -216,7 +220,8 @@ where
         drop(keep);
         permit.finish();
         result
-    })
+    });
+    task
 }
 
 fn joined<T>(

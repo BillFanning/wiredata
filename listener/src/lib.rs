@@ -1,4 +1,4 @@
-// Tests start and join threads freely; the rule is for shipped code (clippy.toml).
+// Tests start threads and tasks freely; the rule is for shipped code (clippy.toml).
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 pub mod cli;
 pub mod config;

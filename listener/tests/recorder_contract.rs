@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)] // a test spawns tasks freely
+
 #[path = "support/recording_script.rs"]
 mod script;
 
