@@ -33,6 +33,12 @@ again. Remove an item when it is done: the commit says what changed.
   with no port (`config_incomplete`) leaves the port box unmarked. Find what
   draws the outline on the others, then mark a missing port the same way, or
   say why it should not be. Seen by hand on 2026-12-06.
+- [ ] **A recording blocked by Windows Controlled folder access says the
+  folder is missing (`GapReason::DestinationMissing`).** The default folder is
+  in Documents, which that protection guards. When creating the folder or a
+  file there fails, say that Windows may be blocking Listener and how to allow
+  it, or default to a folder it does not guard. Seen by hand on 2026-12-06
+  (Defender event 1123).
 
 ## UDP modes
 
