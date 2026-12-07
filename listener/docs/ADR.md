@@ -3592,8 +3592,8 @@ repair, close) and destination checks. It does not cover the log files
 (`wiredata-log` has its own worker), the GUI's profile file work (one piece
 per driver, behind a result slot), or other threads in the process. Tokio's
 blocking-pool size is not part of the argument. If no thread can be started
-for a close, it runs on the caller and is logged: the one place a close can
-land outside its lane.
+for a close, it runs on the caller and is logged. It still holds its lane
+and the run's reservation; this is the exception to closing off the caller.
 
 **Alternatives:** Counting work as it starts (the first design) — rejected
 above. Reserving a recorder's unit only when it starts recording — rejected:
@@ -3610,6 +3610,48 @@ again. A running Channel now holds its port or address by claim, so a second
 Channel asking for it is refused with Listener's own reason rather than the
 operating system's. 256 units is a capacity limit: 64 serial or 85 UDP
 Channels at once.
+
+## ADR-099 — An automatic reconnect is admitted after it drains the faulted run
+
+**Status:** Proposed 2026-12-06. Amends ADR-098's admission for reconnects,
+after Codex's return review found that a faulted run that filled the pool
+could not be replaced.
+
+**Context:** ADR-098 reserves a run's units when its open is admitted. A
+reconnect was admitted before its task drained the faulted run. That run
+still held its units then, so a reconnect needed room for two runs at once,
+and when the faulted run alone filled the pool, every attempt was refused.
+
+**Decision:**
+
+- **A user's Start is admitted before it begins**, as before, and a refusal
+  is its immediate answer.
+- **An automatic reconnect is admitted by its task, after the drain.** The
+  faulted run's units are available once its last holder has released them.
+  A closer can retain them briefly after the drain returns. As before, the
+  reconnect does not count the faulted run's claim against itself.
+- **A refusal is a failed attempt.** The open lands as a fault with no run,
+  and the reconnect policy retries it (§9.1).
+- **A Stop still waits for the whole reconnect.** The release signal the
+  Stop watches exists from the moment the reconnect begins. Admission moves
+  it into the run's claim, and a refusal drops it. Either way, the Stop's
+  wait ends only once the reconnect has been refused or its run's work has
+  all ended.
+
+**Boundary:** This does not change the total, the per-run units or the lanes
+(ADR-098). A run whose work is stuck still holds its units. A reconnect can
+reserve a separate run if enough units remain free; otherwise it is refused
+and retried. The old and new runs both count toward the strict total.
+
+**Alternatives:** Letting a reconnect borrow its own faulted run's units was
+rejected: while a stuck run drained, the pool could exceed its limit by one
+run.
+
+**Consequences:** A reconnect no longer requires space for two runs when the
+old run releases all its units before admission. Another admission or a
+closer still releasing the old run can leave insufficient capacity; the
+normal retry policy handles the refusal. A reconnect refusal now arrives
+after the drain, as a failed attempt, rather than when the reconnect begins.
 
 ## Open questions
 

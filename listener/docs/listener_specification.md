@@ -2612,7 +2612,8 @@ block too, so it is part of the run's work: it happens on the part of the
 run the handle belongs to, after the call in progress there, or on a thread
 of its own that holds that part, never on whatever thread let the handle
 go. It needs no running task, so a handle let go during shutdown is still
-closed this way.
+closed this way. If the closer thread cannot be created, the close runs on
+the caller and logs the failure, still holding its lane and reservation.
 
 **The recording's lock.** A recorder file call holds its recording's
 destination lock until it returns, so a new recording cannot take the lock

@@ -38,8 +38,8 @@ use super::channel::{
     RecordingFaultTally, TRANSPORT_NOTICES,
 };
 use super::lifecycle::{
-    new_instance, new_operation, ClaimWatch, Deadline, Lane, Refusal, Resource, Run, WorkPool,
-    SERIAL_RUN_UNITS, UDP_RUN_UNITS,
+    new_instance, new_operation, ClaimWatch, Deadline, Holder, Lane, PendingClaim, Refusal,
+    Resource, Run, WorkPool, SERIAL_RUN_UNITS, UDP_RUN_UNITS,
 };
 use super::pipeline::{
     DisplayExtra, DisplayPause, DisplayRecordingSettings, PipelineCapacities, RawExtra,
@@ -395,6 +395,24 @@ impl OpenedStart {
     /// The operation id of the start this is the result of.
     pub fn op(&self) -> u64 {
         self.op
+    }
+}
+
+/// When an open's run is admitted: a user's Start before it begins, an
+/// automatic reconnect once its task has drained the faulted run.
+enum Admission {
+    Now(Run),
+    AfterDrain {
+        prior: Option<u64>,
+        pending: PendingClaim,
+    },
+}
+
+/// What a refused admission tells the operator.
+fn refused(refusal: Refusal) -> OrchestratorError {
+    match refusal {
+        Refusal::Exhausted { outstanding } => OrchestratorError::BlockedWorkLimit { outstanding },
+        Refusal::Claimed(what) => OrchestratorError::StillHeld(what),
     }
 }
 
@@ -861,14 +879,13 @@ pub enum OrchestratorError {
     /// (§71); nothing was changed.
     #[error("{}", crate::config::describe_channel_errors(.0))]
     Invalid(Vec<crate::config::ChannelConfigError>),
-    /// An earlier open of this Channel, or of the same port, has not
-    /// finished, so the Channel or port may still be held. Names which.
-    #[error(
-        "{0} is still held by an earlier open that has not finished. No new open was started."
-    )]
-    StillHeld(String),
-    /// Too much earlier work has not finished (`lifecycle::BLOCKED_WORK_LIMIT`).
-    #[error("{outstanding} earlier opens and stops have not finished, which is as many as Listener allows at once. No new open was started.")]
+    /// This Channel's previous run, or another Channel's run on the same
+    /// port or address, still holds it. Says which.
+    #[error("{0}")]
+    StillHeld(Holder),
+    /// The runs whose work has not all ended hold `outstanding` units, too
+    /// many for this one to fit (`lifecycle::BLOCKED_WORK_LIMIT`).
+    #[error("Could not start: Listener was already running as many channels as it can at once. Stop a channel, then start this one again.")]
     BlockedWorkLimit { outstanding: usize },
     /// The open's task ended without a result: it panicked, or a Stop
     /// withdrew it.
@@ -1487,23 +1504,28 @@ impl Listener {
                 UDP_RUN_UNITS,
             ),
         };
-        // A reconnect drains the faulted run before it opens, so it does not
-        // count that run's claim against itself; a user's Start does.
-        let prior = self
-            .channels
-            .get(&id)
-            .and_then(|c| c.run_id)
-            .filter(|_| reopen);
-        let admitted = match prior {
-            Some(prior) => self.pool.admit_run_after(prior, instance, resource, units),
-            None => self.pool.admit_run(instance, resource, units),
-        };
-        let reservation = admitted.map_err(|refusal| match refusal {
-            Refusal::Exhausted { outstanding } => {
-                OrchestratorError::BlockedWorkLimit { outstanding }
+        // A user's Start is admitted here, so a refusal is its answer. A
+        // reconnect is admitted by its task once it has drained the faulted
+        // run, so that run's units are back unless its work is stuck: a run
+        // that fills the pool can still be replaced. It does not count the
+        // faulted run's claim against itself.
+        let admission = if reopen {
+            Admission::AfterDrain {
+                prior: self.channels.get(&id).and_then(|c| c.run_id),
+                pending: PendingClaim::new(),
             }
-            Refusal::Claimed(what) => OrchestratorError::StillHeld(what),
-        })?;
+        } else {
+            Admission::Now(
+                self.pool
+                    .admit_run(instance, resource.clone(), units)
+                    .map_err(refused)?,
+            )
+        };
+        let open_watch = match &admission {
+            Admission::Now(run) => run.claim_watch(),
+            Admission::AfterDrain { pending, .. } => pending.watch(),
+        };
+        let pool = self.pool.clone();
 
         // Note: a recording-destination collision (§121, ADR-014) is **not** checked
         // here — it must not fault the *channel* (reception is fine; only recording can't
@@ -1529,7 +1551,7 @@ impl Listener {
             channel.phase = Phase::Opening {
                 op,
                 withdrawn: Arc::clone(&withdrawn),
-                open: reservation.claim_watch(),
+                open: open_watch,
                 reconnect: reopen,
             };
             // `retained_diagnostics` is left in place: `spawn_data` reads it to seed the
@@ -1547,9 +1569,9 @@ impl Listener {
         let (delay, hold) = (self.open_delay, self.open_hold.clone());
         let accepted = config.clone();
         runtime.spawn(async move {
-            // `reservation` holds the run's units and claim until the last of
-            // its work ends, however its waiter fared: a serial open's worker
-            // holds the thread lane, and the landed run hands it on.
+            // The reservation holds the run's units and claim until the last
+            // of its work ends, however its waiter fared: a serial open's
+            // worker holds the thread lane, and the landed run hands it on.
             if let Some((handle, run)) = prior {
                 // The faulted run's tasks have ended, so this is quick; a
                 // finalize stuck on a drive is bounded like any stop's.
@@ -1563,6 +1585,12 @@ impl Listener {
                     drained,
                 });
             }
+            let reservation = match admission {
+                Admission::Now(run) => Ok(run),
+                Admission::AfterDrain { prior, pending } => pool
+                    .admit_run_after(prior, pending, instance, resource, units)
+                    .map_err(refused),
+            };
             #[cfg(test)]
             {
                 if let Some(hold) = hold {
@@ -1574,14 +1602,18 @@ impl Listener {
                     tokio::time::sleep(delay).await;
                 }
             }
+            let (opened, reservation) = match reservation {
+                Ok(run) => (open_interface(prepared, &run).await, Some(run)),
+                Err(refusal) => (Err(refusal), None),
+            };
             let opened = OpenedStart {
                 id,
                 instance,
                 op,
                 run: ActiveRun::begin(),
                 config: accepted,
-                opened: open_interface(prepared, &reservation).await,
-                reservation: Some(reservation),
+                opened,
+                reservation,
             };
             if withdrawn.load(Ordering::Acquire) {
                 // A Stop withdrew this open: close what it opened here.
@@ -5128,7 +5160,7 @@ mod tests {
 
         assert!(matches!(
             listener.begin_start(id),
-            Err(OrchestratorError::StillHeld(what)) if what == "this channel"
+            Err(OrchestratorError::StillHeld(Holder::ThisChannel))
         ));
         assert_eq!(
             listener.state(id),
@@ -5159,7 +5191,7 @@ mod tests {
         let _start = listener.begin_start(first).unwrap();
         assert!(matches!(
             listener.begin_start(other),
-            Err(OrchestratorError::StillHeld(what)) if what.contains("COM_STEP4_TEST")
+            Err(OrchestratorError::StillHeld(Holder::Other(what))) if what.contains("COM_STEP4_TEST")
         ));
         assert_eq!(listener.state(other), Some(ChannelState::Stopped));
         hold.add_permits(1);
@@ -5380,6 +5412,32 @@ mod tests {
             .store(true, Ordering::Relaxed);
         assert_eq!(listener.state(id), Some(ChannelState::Faulted));
         id
+    }
+
+    /// A faulted run that completely fits the pool must be able to reconnect
+    /// without another run's capacity. This injects the fault flag through
+    /// the existing seam; admission, the old-run drain and reopening use the
+    /// production lifecycle. No blocking recorder or physical call is held.
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_can_replace_the_only_run_that_fills_the_pool() {
+        let mut listener = Listener::with_default_capacities();
+        listener.limit_blocked_work_for_test(UDP_RUN_UNITS as usize);
+        let id = faulted_with_reconnect(&mut listener).await;
+        assert_eq!(listener.units_taken_for_test(), UDP_RUN_UNITS as usize);
+
+        let reconnect = match listener.begin_reconnect(id) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                // Clean up before reporting the admission failure.
+                listener.stop(id).await.unwrap();
+                panic!("the faulted run cannot release its own capacity: {error}");
+            }
+        };
+        listener.finish_start(reconnect.open().await).unwrap();
+        assert_eq!(listener.state(id), Some(ChannelState::Running));
+        assert_eq!(listener.units_taken_for_test(), UDP_RUN_UNITS as usize);
+        listener.stop(id).await.unwrap();
+        assert_eq!(listener.units_taken_for_test(), 0);
     }
 
     /// Acceptance 5: a reconnect opens straight from Faulted. Its events are

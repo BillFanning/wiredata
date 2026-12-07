@@ -229,9 +229,18 @@ fn joined<T>(
 
 /// Wait until every file of `keep`'s lane let go before now has closed. A
 /// close waiting for the lane is run by whoever holds it before letting go,
-/// so once the lane is free, nothing let go earlier is still open.
+/// so once this holds the lane, nothing let go earlier is still open.
 pub(crate) async fn closed(keep: &Keep) {
-    keep.0.run.lane(keep.0.lane).await.finish();
+    // Dropped, not finished: a close queued while this holds the lane goes
+    // to a closer thread, never to this async thread.
+    let permit = keep.0.run.lane(keep.0.lane).await;
+    // Test-only scheduling point: lets a test queue a close after this has
+    // the lane and before it lets go.
+    #[cfg(test)]
+    if let Some(hook) = &keep.0.hook {
+        hook();
+    }
+    drop(permit);
 }
 
 /// Run `op` on the blocking pool as one call on `keep`'s lane, holding
@@ -682,7 +691,7 @@ mod tests {
     /// Reservations, row 6: dropping a recording file closes it as counted
     /// work on its lane, off the async thread. A close stuck on a drive then
     /// holds the run's units and blocks nothing else. Run on a one-thread
-    /// runtime, so a close made inline would stop the heartbeat.
+    /// runtime, so a close made inline would hold up the async thread.
     #[test]
     fn a_dropped_file_closes_in_counted_work_off_the_async_thread() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -699,14 +708,6 @@ mod tests {
                 .await
                 .unwrap();
             let async_thread = std::thread::current().id();
-            let ticks = Arc::new(AtomicUsize::new(0));
-            let beat = Arc::clone(&ticks);
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    beat.fetch_add(1, Ordering::AcqRel);
-                }
-            });
             gate.hold.store(true, Ordering::Release);
             let releaser = {
                 let gate = Arc::clone(&gate);
@@ -715,17 +716,20 @@ mod tests {
                     gate.release();
                 })
             };
+            // The gate holds the close for 400 ms, so a close made here would
+            // hold up the drop at least that long.
+            let dropping = std::time::Instant::now();
             drop((file, keep, run));
+            assert!(
+                dropping.elapsed() < Duration::from_millis(300),
+                "the async thread was blocked by the close"
+            );
             tokio::time::sleep(Duration::from_millis(200)).await;
             assert_eq!(gate.entered(), 1, "the file was not closed in counted work");
             assert_ne!(
                 *gate.thread.lock().unwrap(),
                 Some(async_thread),
                 "the file was closed on the async thread"
-            );
-            assert!(
-                ticks.load(Ordering::Acquire) >= 10,
-                "the async thread was blocked by the close"
             );
             assert_eq!(pool.units_taken(), 3, "a close in progress holds the run");
             releaser.join().unwrap();
@@ -738,6 +742,64 @@ mod tests {
             .expect("the units returned when the close did");
             let _ = std::fs::remove_file(&path);
         });
+    }
+
+    /// Inject the legal interleaving where a different recorder generation
+    /// lets go of a file after the completion barrier acquires the run's
+    /// shared lane. The barrier must not execute that late close on its
+    /// async caller. The hook above only makes this scheduling window exact.
+    #[test]
+    fn a_close_enqueued_during_the_barrier_stays_off_the_async_thread() {
+        let path = temp("barrier-close");
+        let (_pool, run) = reserved(3);
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+        let queued_rx = Mutex::new(queued_rx);
+        let after_acquisition = Arc::new(move || {
+            acquired_tx.send(()).unwrap();
+            queued_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the concurrent drop queued its close");
+        });
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let on_close = Arc::new(move || {
+            closed_tx.send(std::thread::current().id()).unwrap();
+        });
+        let keep = Keep::for_run_with_hooks(
+            &run,
+            Lane::Raw,
+            None,
+            Some(after_acquisition),
+            Some(on_close),
+        );
+        // Construct directly so only the completion barrier uses the
+        // scheduling hook; an ordinary physical open would use it too.
+        let file = Handle::new(std::fs::File::create(&path).unwrap(), &keep);
+        let concurrent_drop = std::thread::spawn(move || {
+            acquired_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the barrier acquired its lane");
+            drop(file);
+            queued_tx.send(()).unwrap();
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let async_thread = std::thread::current().id();
+        runtime.block_on(closed(&keep));
+        concurrent_drop.join().unwrap();
+        let close_thread = closed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the queued close ran");
+        runtime.block_on(closed(&Keep::for_run(&run, Lane::Raw, None)));
+        let _ = std::fs::remove_file(&path);
+        assert_ne!(
+            close_thread, async_thread,
+            "a completion barrier ran a concurrently queued close on its async thread"
+        );
     }
 
     #[tokio::test]

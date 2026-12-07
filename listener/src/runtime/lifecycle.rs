@@ -152,6 +152,34 @@ impl Claim {
     }
 }
 
+/// The release watch of a claim not yet made: an automatic reconnect holds
+/// it from when it begins until its run is admitted, which moves it into the
+/// run's [`Claim`], or refused, which drops it. So a [`ClaimWatch`] taken
+/// from it is released only once the reconnect is refused or its run's work
+/// has all ended.
+pub struct PendingClaim {
+    tx: watch::Sender<()>,
+    rx: watch::Receiver<()>,
+}
+
+impl PendingClaim {
+    pub fn new() -> Self {
+        let (tx, rx) = watch::channel(());
+        Self { tx, rx }
+    }
+
+    /// A receiver that sees the claim, or this, released.
+    pub fn watch(&self) -> ClaimWatch {
+        ClaimWatch(self.rx.clone())
+    }
+}
+
+impl Default for PendingClaim {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Watches a [`Claim`] without holding it.
 #[derive(Clone)]
 pub struct ClaimWatch(watch::Receiver<()>);
@@ -177,9 +205,32 @@ pub enum Refusal {
     /// Too few units are free: `outstanding` are held by runs whose work
     /// has not all ended.
     Exhausted { outstanding: usize },
-    /// An earlier open of this Channel, or of the same resource, is still
-    /// outstanding.
-    Claimed(String),
+    /// A run of this Channel, or another Channel's run on the same resource,
+    /// still holds its claim.
+    Claimed(Holder),
+}
+
+/// What holds the claim an open was refused by, as the operator reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Holder {
+    /// This Channel's previous run, whose work has not all ended.
+    ThisChannel,
+    /// Another Channel's run, on the resource described.
+    Other(String),
+}
+
+impl std::fmt::Display for Holder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ThisChannel => f.write_str(
+                "Could not start: this channel's previous run had not finished closing. \
+                 Try again in a moment.",
+            ),
+            Self::Other(resource) => {
+                write!(f, "Could not start: another channel was using {resource}.")
+            }
+        }
+    }
 }
 
 /// The process's bound on blocked work, and its live claims.
@@ -215,20 +266,23 @@ impl WorkPool {
         resource: Option<Resource>,
         units: u32,
     ) -> Result<Run, Refusal> {
-        self.admit(instance, resource, units, None)
+        self.admit(instance, resource, units, None, PendingClaim::new())
     }
 
-    /// [`admit_run`](Self::admit_run) for a run that takes over from
-    /// `prior`, whose claim it does not count against itself: an automatic
-    /// reconnect, which drains the faulted run before it opens.
+    /// [`admit_run`](Self::admit_run) for an automatic reconnect, called
+    /// once it has drained the faulted run `prior`, so that run's units are
+    /// back unless its work is stuck. It does not count `prior`'s claim
+    /// against itself. The run's claim releases `pending`'s watch, which
+    /// whoever waits for the reconnect has watched since it began.
     pub fn admit_run_after(
         &self,
-        prior: u64,
+        prior: Option<u64>,
+        pending: PendingClaim,
         instance: u64,
         resource: Option<Resource>,
         units: u32,
     ) -> Result<Run, Refusal> {
-        self.admit(instance, resource, units, Some(prior))
+        self.admit(instance, resource, units, prior, pending)
     }
 
     fn admit(
@@ -237,6 +291,7 @@ impl WorkPool {
         resource: Option<Resource>,
         units: u32,
         prior: Option<u64>,
+        pending: PendingClaim,
     ) -> Result<Run, Refusal> {
         let mut claims = lock_recover(&self.0.claims);
         Self::check_claims(&mut claims, instance, resource.as_ref(), prior)?;
@@ -245,7 +300,7 @@ impl WorkPool {
             .map_err(|_| Refusal::Exhausted {
                 outstanding: self.units_taken(),
             })?;
-        let claim = Self::push_claim(&mut claims, instance, resource);
+        let claim = Self::push_claim(&mut claims, instance, resource, pending);
         Ok(Run(Arc::new(RunReservation {
             _units: reserved,
             claim,
@@ -274,11 +329,11 @@ impl WorkPool {
                 || matches!((&held.resource, resource), (Some(a), Some(b)) if a.conflicts(b))
         });
         if let Some(held) = conflict {
-            let what = match &held.resource {
-                Some(resource) if held.instance != instance => resource.describe(),
-                _ => "this channel".to_owned(),
+            let holder = match &held.resource {
+                Some(resource) if held.instance != instance => Holder::Other(resource.describe()),
+                _ => Holder::ThisChannel,
             };
-            return Err(Refusal::Claimed(what));
+            return Err(Refusal::Claimed(holder));
         }
         Ok(())
     }
@@ -287,14 +342,14 @@ impl WorkPool {
         claims: &mut Vec<Weak<ClaimInner>>,
         instance: u64,
         resource: Option<Resource>,
+        pending: PendingClaim,
     ) -> Claim {
-        let (tx, rx) = watch::channel(());
         let claim = Arc::new(ClaimInner {
             run: new_operation(),
             instance,
             resource,
-            _released: tx,
-            released: rx,
+            _released: pending.tx,
+            released: pending.rx,
         });
         claims.push(Arc::downgrade(&claim));
         Claim(claim)
@@ -530,17 +585,84 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_pending_watch_lasts_through_admission_and_the_runs_work() {
+        let pool = WorkPool::with_limit(3);
+        let pending = PendingClaim::new();
+        let watch = pending.watch();
+        assert!(
+            tokio::time::timeout(Duration::ZERO, watch.clone().released())
+                .await
+                .is_err()
+        );
+        let run = pool.admit_run_after(None, pending, 1, None, 3).unwrap();
+        let lane = run.try_lane(Lane::Raw).unwrap();
+        drop(run);
+        assert!(
+            tokio::time::timeout(Duration::ZERO, watch.clone().released())
+                .await
+                .is_err()
+        );
+        drop(lane);
+        watch.released().await;
+        assert_eq!(pool.units_taken(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_refused_admission_releases_the_pending_watch() {
+        let pool = WorkPool::with_limit(3);
+        let _old = pool.admit_run(1, None, 3).unwrap();
+        let pending = PendingClaim::new();
+        let watch = pending.watch();
+        assert!(matches!(
+            pool.admit_run_after(None, pending, 2, None, 3),
+            Err(Refusal::Exhausted { .. })
+        ));
+        watch.released().await;
+    }
+
+    #[test]
+    fn a_reconnect_fits_beside_a_retained_old_run_when_units_are_free() {
+        let pool = WorkPool::with_limit(6);
+        let old = pool.admit_run(1, None, 3).unwrap();
+        let replacement = pool
+            .admit_run_after(Some(old.id()), PendingClaim::new(), 1, None, 3)
+            .unwrap();
+        assert_eq!(pool.units_taken(), 6);
+        drop((old, replacement));
+    }
+
+    #[test]
+    fn a_refusal_names_its_holder_in_a_sentence() {
+        let pool = WorkPool::with_limit(16);
+        let _run = pool.admit_run(1, Resource::udp("0.0.0.0", 5005, false), 3);
+        let Err(Refusal::Claimed(other)) =
+            pool.admit_run(2, Resource::udp("0.0.0.0", 5005, false), 3)
+        else {
+            panic!("another channel's address is refused");
+        };
+        assert_eq!(
+            other.to_string(),
+            "Could not start: another channel was using the address 0.0.0.0:5005."
+        );
+        assert_eq!(
+            Holder::ThisChannel.to_string(),
+            "Could not start: this channel's previous run had not finished closing. \
+             Try again in a moment."
+        );
+    }
+
+    #[tokio::test]
     async fn an_open_is_refused_while_its_channel_or_port_is_claimed() {
         let pool = WorkPool::with_limit(16);
         let port = || Some(Resource::serial("COM3"));
         let run = pool.admit_run(1, port(), 4).unwrap();
         assert!(matches!(
             pool.admit_run(1, None, 4),
-            Err(Refusal::Claimed(what)) if what == "this channel"
+            Err(Refusal::Claimed(Holder::ThisChannel))
         ));
         assert!(matches!(
             pool.admit_run(2, port(), 4),
-            Err(Refusal::Claimed(what)) if what.contains("COM3")
+            Err(Refusal::Claimed(Holder::Other(what))) if what.contains("COM3")
         ));
         // A different channel on a different port is free.
         let other = pool
@@ -785,7 +907,7 @@ mod tests {
         drop(run);
         assert!(matches!(
             pool.admit_run(2, port(), 4),
-            Err(Refusal::Claimed(what)) if what.contains("COM9")
+            Err(Refusal::Claimed(Holder::Other(what))) if what.contains("COM9")
         ));
         drop(receiving);
         watch.released().await;
