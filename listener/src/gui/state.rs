@@ -504,6 +504,10 @@ impl AppState {
             // window folds these itself.
             UiUpdate::Linemon(_) => {}
             UiUpdate::ChannelAdded(id, name, details, config) => {
+                // The status line said what the last Save or Load did; once
+                // the channels change it describes a workspace no longer here.
+                // A Load adds its channels before it sets its own status.
+                self.workspace_status = None;
                 if !self.views.contains_key(&id) {
                     self.order.push(id);
                     self.views
@@ -526,7 +530,12 @@ impl AppState {
                     view.name = name;
                 }
             }
+            UiUpdate::RenameRefused(id, kept, why) => {
+                self.apply(UiUpdate::ChannelRenamed(id, kept));
+                self.apply(UiUpdate::ChannelError(id, why));
+            }
             UiUpdate::ChannelRemoved(id) => {
+                self.workspace_status = None;
                 self.views.remove(&id);
                 self.order.retain(|c| *c != id);
             }
@@ -700,6 +709,12 @@ impl AppState {
     /// The last profile Save/Load status line, if any (shown in the UI).
     pub fn workspace_status(&self) -> Option<&str> {
         self.workspace_status.as_deref()
+    }
+
+    /// Forget the last Save/Load status: New starts an empty workspace,
+    /// which may remove no channel to clear it.
+    pub fn clear_workspace_status(&mut self) {
+        self.workspace_status = None;
     }
 
     /// Fold a forwarded `RuntimeEvent`. Events for Channels we have not registered
@@ -1971,6 +1986,45 @@ mod tests {
         let v = state.channel(a).unwrap();
         assert_eq!(v.name, "Bridge");
         assert_eq!(v.config.name.as_str(), "Bridge");
+    }
+
+    /// The status line describes the last Save or Load until the channels
+    /// change; a Load's own channels arrive before its status.
+    #[test]
+    fn the_profile_status_goes_once_the_channels_change() {
+        let mut state = AppState::default();
+        state.apply(UiUpdate::ProfileError("load failed: bad".into()));
+        let id = ChannelId::new();
+        state.apply(added(id, "A", "UDP · test"));
+        assert_eq!(state.workspace_status(), None, "an added channel clears it");
+
+        state.apply(UiUpdate::ProfileError("load failed: bad".into()));
+        state.apply(UiUpdate::ChannelRemoved(id));
+        assert_eq!(state.workspace_status(), None, "a removed one too");
+
+        // A Load: its channels, then its status, which stays.
+        let loaded = ChannelId::new();
+        state.apply(added(loaded, "B", "UDP · test"));
+        state.apply(UiUpdate::ProfileLoaded("gps".into()));
+        assert_eq!(state.workspace_status(), Some("Loaded “gps”"));
+
+        state.clear_workspace_status();
+        assert_eq!(state.workspace_status(), None, "New clears it");
+    }
+
+    /// A refused rename puts the kept name back and says why on the channel.
+    #[test]
+    fn a_refused_rename_keeps_the_name_and_says_why() {
+        let mut state = AppState::default();
+        let id = ChannelId::new();
+        state.apply(added(id, "B", "UDP · test"));
+        // The window applies the typed name before the runtime answers.
+        state.apply(UiUpdate::ChannelRenamed(id, "A".into()));
+        state.apply(UiUpdate::RenameRefused(id, "B".into(), "taken".into()));
+        let view = state.channel(id).unwrap();
+        assert_eq!(view.name, "B");
+        assert_eq!(view.config.name.as_str(), "B");
+        assert_eq!(view.last_error.as_deref(), Some("taken"));
     }
 
     #[test]

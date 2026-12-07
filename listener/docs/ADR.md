@@ -3232,6 +3232,14 @@ while its run still recorded and locked files under it.
   to it, or to another Channel's name, is refused, and the window shows the kept
   name and why.
 
+**Correction (2026-12-07).** Only a rename checked the name. A refused rename
+put the kept name back in the list but left the refused one in the Name box,
+and a Start then committed it with the rest of the settings, so two running
+Channels shared a name (seen in a hand check). A commit of whole settings now
+refuses the same names a rename does, checked before a live Channel is stopped
+for it and again when it lands, and a refused rename puts the kept name back in
+the Name box too.
+
 **Boundary:** Events stay advisory (ADR-006): they drive the live display, and
 nothing that must add up is counted from them. A Save may now wait for a slow
 open to land before it writes.

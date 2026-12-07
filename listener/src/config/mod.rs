@@ -130,7 +130,15 @@ impl Profile {
                         None => Err(error.into()),
                     };
                 }
-                let profile: Profile = toml::Value::Table(doc).try_into()?;
+                // Upgraded, a channel can still be unreadable (a key since
+                // removed, say), and is kept aside as above.
+                let profile = match doc.clone().try_into::<Profile>() {
+                    Ok(profile) => profile,
+                    Err(error) => match keeping_unreadable_channels(doc) {
+                        Some(profile) => profile,
+                        None => return Err(error.into()),
+                    },
+                };
                 (profile, upgraded.warnings)
             }
         };
@@ -1281,6 +1289,18 @@ actions = [{ kind = "PauseDisplay", view = 0 }, { kind = "Notify", severity = "E
         assert!(warnings[0].contains("other 2 dropped"), "{warnings:?}");
     }
 
+    /// An old-shape profile goes through the upgrade; a channel still unreadable
+    /// after it (here a removed key, ADR-090) is kept for repair like any
+    /// other (ADR-088), rather than failing the whole load.
+    #[test]
+    fn an_old_profile_keeps_a_channel_still_unreadable_after_the_upgrade() {
+        let view = format!("{HEX_VIEW}wrapping = true\n");
+        let (profile, _) = Profile::from_toml_with_warnings(&old_profile(&view, ""))
+            .expect("the profile loads, keeping the channel aside");
+        assert!(profile.channels.is_empty());
+        assert_eq!(profile.kept.len(), 1);
+    }
+
     #[test]
     fn an_old_profile_with_an_empty_view_list_takes_the_default_view() {
         let (profile, warnings) =
@@ -1356,11 +1376,20 @@ actions = [{ kind = "PauseDisplay", view = 1 }, { kind = "Notify", severity = "E
         );
     }
 
+    /// The upgrade rewrites only the old shape: a misspelled key in a channel
+    /// is still the channel's own fault, kept aside with the key named, as in
+    /// a current-shape profile (ADR-088).
     #[test]
-    fn an_old_profile_with_a_misspelled_key_is_still_refused() {
+    fn an_old_profile_with_a_misspelled_key_keeps_that_channel_aside() {
         let text = old_profile(HEX_VIEW, "").replace("byte_limit", "byte_limt");
-        let err = Profile::from_toml(&text).unwrap_err().to_string();
-        assert!(err.contains("byte_limt"), "{err}");
+        let profile = Profile::from_toml(&text).expect("the profile loads");
+        assert!(profile.channels.is_empty());
+        assert_eq!(profile.kept.len(), 1);
+        assert!(
+            profile.kept[0].why.contains("byte_limt"),
+            "{}",
+            profile.kept[0].why
+        );
     }
 
     #[test]

@@ -192,6 +192,11 @@ pub enum UiUpdate {
     /// A channel was renamed in place (§6) — its new display name. No restart and
     /// no connection change, so only the label updates.
     ChannelRenamed(ChannelId, String),
+    /// A rename was refused (§6, LL-3): the name the channel keeps, and why.
+    /// Apart from `ChannelRenamed`, which also echoes a rename that worked,
+    /// so only a refusal puts the kept name back in the Name box; an echo
+    /// arriving while the user types on must not.
+    RenameRefused(ChannelId, String, String),
     /// A channel was removed from the runtime; the UI should drop it.
     ChannelRemoved(ChannelId),
     /// A command on a channel failed (e.g. a Start whose bind hit "address in
@@ -299,6 +304,7 @@ impl UiUpdate {
             Self::ChannelAdded(..)
             | Self::ChannelReconfigured(..)
             | Self::ChannelRenamed(..)
+            | Self::RenameRefused(..)
             | Self::ChannelRemoved(_)
             | Self::ChannelError(..)
             | Self::StartCancelled(..)
@@ -1193,10 +1199,19 @@ impl Driver {
     ) -> Option<Vec<Step>> {
         let mut steps = Vec::new();
         if let Some(config) = config {
-            match check_channel(*config, &DefaultConfig::default()) {
+            // A taken name is refused here too, before a live Channel is
+            // stopped for it; the commit checks again when it runs.
+            let checked = check_channel(*config, &DefaultConfig::default())
+                .map_err(OrchestratorError::Invalid)
+                .and_then(|checked| {
+                    self.listener
+                        .refuse_taken_name(id, checked.get().name.as_str())
+                        .map(|()| checked)
+                });
+            match checked {
                 Ok(checked) => steps.extend([Step::StopIfLive, Step::Commit(Box::new(checked))]),
-                Err(errors) => {
-                    self.push_channel_error(id, OrchestratorError::Invalid(errors));
+                Err(error) => {
+                    self.push_channel_error(id, error);
                     return None;
                 }
             }
@@ -1497,7 +1512,7 @@ impl Driver {
                         Ok(drained) => drained,
                         Err(error) => {
                             tracing::error!(
-                                "the wait for a channel's stop failed ({error}); still                                  waiting for it within the stop's time limit"
+                                "the wait for a channel's stop failed ({error}); still waiting for it within the stop's time limit"
                             );
                             observer.drain().await
                         }
@@ -1921,7 +1936,17 @@ impl Driver {
                     ));
                 });
                 for ((id, config), member) in batch.into_iter().zip(members) {
-                    match check_channel(*config, &DefaultConfig::default()) {
+                    let checked = check_channel(*config, &DefaultConfig::default());
+                    let taken = checked.as_ref().ok().and_then(|checked| {
+                        self.listener
+                            .refuse_taken_name(id, checked.get().name.as_str())
+                            .err()
+                    });
+                    if let Some(error) = taken {
+                        member.complete(BatchStartResult::Failed(error.to_string()));
+                        continue;
+                    }
+                    match checked {
                         Ok(checked) => self.queue(
                             id,
                             [
@@ -1947,16 +1972,16 @@ impl Driver {
                 // and say why (LL-3).
                 Err(error) => {
                     if let Some(kept) = self.listener.config(id).map(|c| c.name.to_string()) {
-                        self.push(UiUpdate::ChannelRenamed(id, kept));
+                        self.push(UiUpdate::RenameRefused(
+                            id,
+                            kept,
+                            format!(
+                                "the name \u{201C}{name}\u{201D} was not taken: {error}. A \
+                                 running channel keeps the name it started under for its \
+                                 recordings until it stops"
+                            ),
+                        ));
                     }
-                    let _ = self.push(UiUpdate::ChannelError(
-                        id,
-                        format!(
-                            "the name \u{201C}{name}\u{201D} was not taken: {error}. A \
-                             running channel keeps the name it started under for its \
-                             recordings until it stops"
-                        ),
-                    ));
                 }
             },
             UiCommand::PauseDisplay(id) => {
@@ -2444,6 +2469,13 @@ mod tests {
     // test process never pick the same port (the AddrInUse-flake fix).
     use crate::test_ports::reserve_udp_port as free_udp_port;
 
+    /// `config` named for channel `id`, as each channel's own settings are:
+    /// a commit refuses another channel's name, as a rename does.
+    fn named_for(id: ChannelId, mut config: ChannelConfig) -> ChannelConfig {
+        config.name = ChannelName::new(format!("ch_{id}"));
+        config
+    }
+
     fn udp_config(port: u16) -> ChannelConfig {
         let mut config = templates::udp_template();
         if let InterfaceConfig::Udp(udp) = &mut config.interface {
@@ -2883,7 +2915,7 @@ mod tests {
         cmd_tx
             .send(UiCommand::StartAll(
                 ids.iter()
-                    .map(|id| (*id, Box::new(udp_config(free_udp_port()))))
+                    .map(|id| (*id, Box::new(named_for(*id, udp_config(free_udp_port())))))
                     .collect(),
             ))
             .await
@@ -2922,7 +2954,7 @@ mod tests {
         tx.send(UiCommand::StartAll(
             inputs
                 .iter()
-                .map(|id| (*id, Box::new(udp_config(free_udp_port()))))
+                .map(|id| (*id, Box::new(named_for(*id, udp_config(free_udp_port())))))
                 .collect(),
         ))
         .await
@@ -2966,7 +2998,7 @@ mod tests {
         }
         tx.send(UiCommand::StartAll(
             ids.iter()
-                .map(|id| (*id, Box::new(config.clone())))
+                .map(|id| (*id, Box::new(named_for(*id, config.clone()))))
                 .collect(),
         ))
         .await
@@ -3096,9 +3128,13 @@ mod tests {
         let events = listener.take_events().unwrap();
         let _hold = listener.hold_opens_for_test();
         let config = udp_config(free_udp_port());
-        let checked = || check_channel(config.clone(), &DefaultConfig::default()).unwrap();
-        let finished = listener.add_channel(checked());
-        let out = listener.add_channel(checked());
+        let mut out_config = config.clone();
+        out_config.name = ChannelName::new("out");
+        let checked = |config: &ChannelConfig| {
+            check_channel(config.clone(), &DefaultConfig::default()).unwrap()
+        };
+        let finished = listener.add_channel(checked(&config));
+        let out = listener.add_channel(checked(&out_config));
         let (_tx, commands) = command_lanes(1);
         let (updates, mut rx) = update_lanes(64);
         let mut driver = Driver::new(listener, events, commands, updates, Box::new(|| {}));
@@ -3113,7 +3149,7 @@ mod tests {
                 Seq::default(),
                 UiCommand::StartAll(vec![
                     (finished, Box::new(invalid)),
-                    (out, Box::new(config.clone())),
+                    (out, Box::new(out_config.clone())),
                 ]),
                 pool.try_take(),
             )
@@ -3510,7 +3546,7 @@ mod tests {
         cmd_tx
             .send(UiCommand::StartAll(
                 ids.iter()
-                    .map(|id| (*id, Box::new(udp_config(free_udp_port()))))
+                    .map(|id| (*id, Box::new(named_for(*id, udp_config(free_udp_port())))))
                     .collect(),
             ))
             .await
@@ -4679,6 +4715,103 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
     }
 
+    /// LL-3 through the window's path: a running channel renamed away from
+    /// its start name keeps that name taken, so another channel's rename to
+    /// it is refused with the kept name put back.
+    #[tokio::test]
+    async fn the_window_cannot_take_a_running_channels_start_name() {
+        let (cmd_tx, cmd_rx) = command_lanes(16);
+        let (upd_tx, mut upd_rx) = update_lanes(64);
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        let handle =
+            tokio::spawn(Driver::new(listener, events, cmd_rx, upd_tx, Box::new(|| {})).run());
+        async fn next(rx: &mut UpdateReceiver) -> UiUpdate {
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("driver update timed out")
+                .expect("update stream closed")
+        }
+        let add = |name: &str| {
+            let mut config = udp_config(free_udp_port());
+            config.name = ChannelName::new(name);
+            config
+        };
+        let (a, b) = (add("A"), add("B"));
+        let mut ids = Vec::new();
+        for config in [a.clone(), b] {
+            cmd_tx
+                .send(UiCommand::AddChannel(Box::new(config)))
+                .await
+                .unwrap();
+            ids.push(loop {
+                if let UiUpdate::ChannelAdded(id, ..) = next(&mut upd_rx).await {
+                    break id;
+                }
+            });
+        }
+        let (a_id, b_id) = (ids[0], ids[1]);
+        cmd_tx
+            .send(UiCommand::CommitAndStart {
+                id: a_id,
+                config: Some(Box::new(a)),
+                start: true,
+            })
+            .await
+            .unwrap();
+        loop {
+            if let UiUpdate::Event(RuntimeEvent::ChannelStarted(id)) = next(&mut upd_rx).await {
+                if id == a_id {
+                    break;
+                }
+            }
+        }
+        cmd_tx
+            .send(UiCommand::Rename(a_id, ChannelName::new("A1")))
+            .await
+            .unwrap();
+        cmd_tx
+            .send(UiCommand::Rename(b_id, ChannelName::new("A")))
+            .await
+            .unwrap();
+        let kept = loop {
+            if let UiUpdate::RenameRefused(id, kept, _) = next(&mut upd_rx).await {
+                if id == b_id {
+                    break kept;
+                }
+            }
+        };
+        assert_eq!(kept, "B");
+
+        // A start carrying the refused name, as the Name box once kept it,
+        // is refused too: the channel keeps its name and does not start.
+        let mut taken = add("A");
+        taken.name = ChannelName::new("A");
+        cmd_tx
+            .send(UiCommand::CommitAndStart {
+                id: b_id,
+                config: Some(Box::new(taken)),
+                start: true,
+            })
+            .await
+            .unwrap();
+        loop {
+            match next(&mut upd_rx).await {
+                UiUpdate::ChannelError(id, _) if id == b_id => break,
+                UiUpdate::Event(RuntimeEvent::ChannelStarted(id)) if id == b_id => {
+                    panic!("a start under a taken name must be refused")
+                }
+                UiUpdate::ChannelReconfigured(id, ..) if id == b_id => {
+                    panic!("a taken name must not be committed")
+                }
+                _ => {}
+            }
+        }
+
+        cmd_tx.send(UiCommand::Shutdown).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    }
+
     /// LP-1: the rule editor's "+ Add rule" makes an empty pattern, which the
     /// check refuses. Committing it must change nothing: no stop, no restart,
     /// the reasons on the Channel, and the stored config still the old one.
@@ -5118,6 +5251,7 @@ mod tests {
             UiUpdate::ChannelAdded(id, ..)
             | UiUpdate::ChannelReconfigured(id, ..)
             | UiUpdate::ChannelRenamed(id, _)
+            | UiUpdate::RenameRefused(id, ..)
             | UiUpdate::ChannelRemoved(id)
             | UiUpdate::ChannelError(id, _)
             | UiUpdate::Snapshot(id, _)

@@ -35,8 +35,9 @@ impl fmt::Display for ChannelId {
 /// User-visible Channel name (§6). User configurable; must be **unique** within a
 /// workspace and filesystem-safe (§6, §71, ADR-014) — it generates recording filenames
 /// (§59). `ChannelName::new` does not enforce this; uniqueness is checked by
-/// `Profile::validate` and guarded in the GUI (the runtime API does not yet own the
-/// invariant — see ADR-014).
+/// `Profile::validate`, guarded in the GUI, and refused by the runtime when a
+/// rename or a commit would take another Channel's name (ADR-089). Adding a
+/// Channel does not check it.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChannelName(String);
 

@@ -469,6 +469,17 @@ impl ListenerApp {
                 bridge::UiUpdate::ChannelAdded(id, ..) => self.selected = Some(*id),
                 // When the selected channel goes away, fall back to the one above it
                 // (or below, if it was the first) instead of clearing focus (#2).
+                // A refused rename: the Name box shows the draft, so the kept
+                // name goes back there too, or a Start would carry the refused one.
+                bridge::UiUpdate::RenameRefused(id, kept, _) => {
+                    let kept = crate::core::ChannelName::new(kept.clone());
+                    if let Some((_, draft)) = self.edit_draft.as_mut().filter(|(e, _)| e == id) {
+                        draft.name = kept.clone();
+                    }
+                    if let Some(draft) = self.parked_drafts.get_mut(id) {
+                        draft.name = kept;
+                    }
+                }
                 bridge::UiUpdate::ChannelRemoved(id) => {
                     self.parked_drafts.remove(id);
                     if self.selected == Some(*id) {
@@ -495,7 +506,7 @@ impl ListenerApp {
         let queued = self.bridge.commands.try_send(command).is_ok();
         if !queued {
             self.command_drop = Some((
-                "the window could not reach the runtime (it is busy or stopped) —                  trying again"
+                "the window could not reach the runtime (it is busy or stopped) — trying again"
                     .to_owned(),
                 std::time::Instant::now(),
             ));

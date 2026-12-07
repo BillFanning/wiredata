@@ -366,6 +366,7 @@ impl ListenerApp {
             return;
         }
         self.current_profile_path = None;
+        self.state.clear_workspace_status();
         self.send(UiCommand::NewProfile);
     }
 

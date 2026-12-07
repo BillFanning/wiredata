@@ -2262,6 +2262,10 @@ impl Listener {
         id: ChannelId,
         config: CheckedChannel,
     ) -> Result<(), OrchestratorError> {
+        if !self.channels.contains_key(&id) {
+            return Err(OrchestratorError::UnknownChannel(id));
+        }
+        self.refuse_taken_name(id, config.get().name.as_str())?;
         let channel = self
             .channels
             .get_mut(&id)
@@ -2285,7 +2289,25 @@ impl Listener {
         id: ChannelId,
         name: crate::core::ChannelName,
     ) -> Result<(), OrchestratorError> {
-        let wanted = crate::config::name_key(name.as_str());
+        self.refuse_taken_name(id, name.as_str())?;
+        self.publish_checked(id, |config| config.name = name.clone())?;
+        let channel = self
+            .channels
+            .get_mut(&id)
+            .ok_or(OrchestratorError::UnknownChannel(id))?;
+        if let Some(pending) = &mut channel.pending {
+            pending.name = name;
+        }
+        Ok(())
+    }
+
+    /// Refuse `name` for Channel `id` when another Channel has it, in its
+    /// settings or as the name its run started under (LL-3). Every path that
+    /// sets a name goes through this: a rename, and a commit of whole settings,
+    /// which a Start, Apply & Restart or Start all carries; a commit once set
+    /// a name a rename had just refused.
+    pub fn refuse_taken_name(&self, id: ChannelId, name: &str) -> Result<(), OrchestratorError> {
+        let wanted = crate::config::name_key(name);
         let taken = self.channels.iter().any(|(other, channel)| {
             *other != id
                 && (crate::config::name_key(channel.config.name.as_str()) == wanted
@@ -2299,14 +2321,6 @@ impl Listener {
             return Err(OrchestratorError::Invalid(vec![
                 crate::config::ChannelConfigError::DuplicateChannelName,
             ]));
-        }
-        self.publish_checked(id, |config| config.name = name.clone())?;
-        let channel = self
-            .channels
-            .get_mut(&id)
-            .ok_or(OrchestratorError::UnknownChannel(id))?;
-        if let Some(pending) = &mut channel.pending {
-            pending.name = name;
         }
         Ok(())
     }
@@ -4107,6 +4121,19 @@ mod tests {
             listener.rename(other, name("Bridge")).is_err(),
             "a name another Channel has is refused"
         );
+
+        // Whole settings carry a name too, and a commit of them refuses the
+        // same names a rename does, as a Start's commit once did not.
+        let mut taking = listener.config(other).unwrap().clone();
+        taking.name = name("gps");
+        assert!(matches!(
+            listener.commit_config(other, checked(taking)),
+            Err(OrchestratorError::Invalid(_))
+        ));
+        assert_eq!(listener.config(other).unwrap().name.as_str(), "Other");
+        // A channel's own name is never taken from itself.
+        let own = listener.config(gps).unwrap().clone();
+        listener.commit_config(gps, checked(own)).unwrap();
 
         listener.stop(gps).await.unwrap();
         listener.rename(other, name("GPS")).unwrap();
