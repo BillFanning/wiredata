@@ -16,6 +16,20 @@ found again. Remove an item when it is done: the commit says what changed.
 
 ## GUI
 
+- [ ] **An edit to a channel that has not opened yet should apply at once.**
+  Raised in a step 5 hand check on 2026-12-07: a change made while a channel
+  retries its open waits for Apply & Restart, and the open that follows still
+  uses the old settings, so the newest edit does not win. Nothing is sent
+  before the open, so restarting costs nothing: Enter on a channel that
+  `takes_live_changes` refuses should do Apply & Restart, which retries the
+  open at once with the new settings. Reverses ADR-080's boundary, so amend
+  that ADR first.
+- [ ] **The channel tab's lines jump when a channel starts.** Seen by hand on
+  2026-12-07, as listener's did before ddb0faf. Look for the same causes: a
+  status glyph drawn inline at its own size (the running dot is larger than
+  the stopped square) rather than into a fixed cell, and a control that
+  appears only while running with no space kept for it while stopped.
+
 - [ ] **Every box that holds a value the program will refuse is marked the
   same way.** Raised in a hand check on 2026-11-30: a UDP Destination holding
   a wrong value was not highlighted, though Start was blocked. Talker marks only
@@ -25,12 +39,10 @@ found again. Remove an item when it is done: the commit says what changed.
   refuses it (the one check, ADR-078 and listener ADR-088), in both apps, so
   what is marked and what is refused cannot disagree.
 
-- [ ] **Choices for a UDP destination.** The Destination box
-  (`show_udp_destination`) is free text, prefilled with the first three
-  numbers of this computer's LAN address. Asked for 2026-11-30: a dropdown
-  beside it offering this computer (`127.0.0.1` and its LAN addresses, from the
-  list the multicast interface choice already uses, `LocalAddress`) and the
-  destinations used recently. Needs a spec amendment to §4.1 first.
+- [ ] **Recently used UDP destinations.** The Destination drop-down
+  (`destination_choices`, §4.1) offers this computer's addresses. Asked for
+  2026-11-30: it should also offer the destinations used recently. That means
+  keeping a history somewhere, so it needs a spec amendment to §4.1 first.
 
 - [ ] **A freeze not yet explained (Windows, FTDI).** On 2026-11-22 talker
   stopped responding while flow control was changed in both talker and Linemon

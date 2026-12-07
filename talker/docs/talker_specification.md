@@ -1,14 +1,14 @@
 # Talker — Program Specification
-**Version:** 2.6.10
+**Version:** 2.6.11
 **Language:** Rust
 **Target Platforms:** Windows, macOS, Linux
 
-Revision note (2026-12-01) — colour on the symbol:
+Revision note (2026-12-07) — choosing a UDP destination, and an empty window at launch:
 
-- **§3.2, §5.7, §9.2 (ADR-085)** — a state's colour is drawn on its symbol (the
-  ⚠, a status glyph at full size) and never on the words, which are in the text
-  colour: a channel's error, notices, the Output header, the log pane and the
-  status bar.
+- **§4.1** — in the window, a Unicast or Broadcast destination can be chosen
+  from this computer's addresses as well as typed.
+- **§3** — the window opens with an empty profile, not the last one. Recent
+  profiles stay one click away under **Profile**.
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -499,7 +499,7 @@ GUI state and profile data are stored separately and serve different purposes:
   returns to INFO, all five pane visibility switches return on, and Log file
   returns off whenever Talker starts.
 
-On exit, the GUI saves its state automatically. It stops every channel and waits for each to close its port or socket, for no longer than 2 s: the serial write timeout plus 1 s, the same limit as the CLI's stop. A channel whose call into the operating system has not returned by then is left to end with the program, and a warning in the log names it; the log file keeps it when Log file is on. On next launch, the GUI reopens the last active profile, restores zoom and theme, and opens the window where it was when it closed: its position and size, maximized if it was (ADR-084). The placement is applied before the window is shown, so it does not move on launch. On Windows a position no longer on any monitor is not used, and the window opens at its saved size in the default place.
+On exit, the GUI saves its state automatically. It stops every channel and waits for each to close its port or socket, for no longer than 2 s: the serial write timeout plus 1 s, the same limit as the CLI's stop. A channel whose call into the operating system has not returned by then is left to end with the program, and a warning in the log names it; the log file keeps it when Log file is on. On next launch, the GUI opens an empty, unsaved profile, restores zoom and theme, and opens the window where it was when it closed: its position and size, maximized if it was (ADR-084). The placement is applied before the window is shown, so it does not move on launch. On Windows a position no longer on any monitor is not used, and the window opens at its saved size in the default place.
 
 GUI state is stored in a platform-appropriate config directory (via the `dirs` crate or `eframe`'s default storage path).
 
@@ -521,6 +521,14 @@ Each channel has exactly one interface port. The supported interface types are:
 A UDP destination port runs from 1 to 65535. A serial channel needs a port
 chosen and a baud rate above 0. A channel that breaks one of these rules, or
 has no messages, cannot be saved or started, and the CLI refuses it (§3.1).
+
+In the window, a Unicast or Broadcast destination can be typed, or chosen from
+a list beside the box; choosing one applies it as Enter does. For Unicast the
+list offers this computer (127.0.0.1) and each of its own IPv4 addresses. For
+Broadcast it offers 255.255.255.255 and the broadcast address of each network
+this computer is on, worked out from the adapter's address and netmask, with a
+network that two adapters share listed once. The list is read again each time
+it is opened. A Multicast group is always typed.
 
 The channel abstraction in `core::channel` is designed for easy addition of future interface types (e.g., WebSocket, raw socket) without changes to the interface layers or scheduler.
 

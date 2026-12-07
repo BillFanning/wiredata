@@ -596,7 +596,7 @@ fn log_stop_warning(outcome: wiredata_log::ShutdownOutcome) -> Option<String> {
             "WARNING: the last lines of the log file could not be written: {error}"
         )),
         ShutdownOutcome::TimedOut => Some(format!(
-            "WARNING: the log file was not written out within {} s, so its last lines              may be missing: the drive it is on is not answering",
+            "WARNING: the log file was not written out within {} s, so its last lines may be missing: the drive it is on is not answering",
             LOG_STOP_LIMIT.as_secs()
         )),
         ShutdownOutcome::WorkerPanicked => Some(
@@ -1010,7 +1010,7 @@ mod tests {
         let text = prepare(profile).unwrap_err();
         assert_eq!(
             text,
-            "channel 1: the destination port is 0; choose one from 1 to 65535\n\
+            "channel 1: the destination port is 0; choose port number from 1 to 65535\n\
              channel 2: the channel has no messages"
         );
     }

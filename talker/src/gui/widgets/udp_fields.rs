@@ -39,7 +39,9 @@ pub(in crate::gui) fn show_udp_fields(
     };
     ui.push_id(namespace, |ui| {
         ui.horizontal_wrapped(|ui| {
-            apply |= show_udp_destination(ui, conn);
+            let (changed, refresh) = show_udp_destination(ui, conn, addresses);
+            apply |= changed;
+            refresh_addresses |= refresh;
             apply |= show_udp_local_port(ui, conn);
         });
         ui.horizontal_wrapped(|ui| show_udp_mode(ui, conn));
@@ -47,7 +49,7 @@ pub(in crate::gui) fn show_udp_fields(
             ui.horizontal_wrapped(|ui| {
                 let (changed, refresh) = show_multicast_interface(ui, conn, addresses);
                 apply |= changed;
-                refresh_addresses = refresh;
+                refresh_addresses |= refresh;
                 apply |= show_multicast_ttl(ui, conn);
             });
         }
@@ -113,6 +115,77 @@ const MULTICAST_TTL_HOVER: Hover = Hover::new(
      While the channel runs, Enter applies a change at once; leaving the box \
      any other way keeps it for Apply & Restart.",
 );
+
+const UNICAST_CHOICES_HOVER: Hover = Hover::new(
+    "Fills in one of this computer's own addresses.\n\n\
+     127.0.0.1 reaches programs on this computer only. An address of one of its \
+     network adapters reaches this computer through that adapter. A destination on \
+     another computer is typed in the box.\n\n\
+     The list is read again each time it is opened.",
+);
+
+const BROADCAST_CHOICES_HOVER: Hover = Hover::new(
+    "Fills in a broadcast address.\n\n\
+     255.255.255.255 leaves through the adapter the system routes it through. The \
+     broadcast address of one of this computer's networks leaves through the adapter \
+     on that network.\n\n\
+     The list is read again each time it is opened.",
+);
+
+/// The addresses a destination's drop-down offers in `mode`, as (address,
+/// label). Unicast: this computer, then each adapter's own address.
+/// Broadcast: every network, then each adapter's network broadcast address.
+/// Multicast: none, since a group is not this computer's to list. `listed`
+/// is `None` until the addresses are first listed.
+pub(in crate::gui) fn destination_choices(
+    mode: UdpModeDraft,
+    listed: Option<&[LocalAddress]>,
+) -> Vec<(String, String)> {
+    let listed = listed.unwrap_or_default();
+    let mut choices: Vec<(String, String)> = Vec::new();
+    let mut add = |address: Ipv4Addr, label: String| {
+        let address = address.to_string();
+        if !choices.iter().any(|(known, _)| *known == address) {
+            choices.push((address, label));
+        }
+    };
+    match mode {
+        UdpModeDraft::Unicast => {
+            add(
+                Ipv4Addr::LOCALHOST,
+                format!("{} \u{2014} this computer only", Ipv4Addr::LOCALHOST),
+            );
+            for address in listed.iter().filter(|a| !a.ip.is_loopback()) {
+                add(
+                    address.ip,
+                    format!(
+                        "{} \u{2014} this computer, {}",
+                        address.ip, address.interface
+                    ),
+                );
+            }
+        }
+        UdpModeDraft::Broadcast => {
+            add(
+                Ipv4Addr::BROADCAST,
+                format!(
+                    "{} \u{2014} through the system's chosen adapter",
+                    Ipv4Addr::BROADCAST
+                ),
+            );
+            for address in listed {
+                if let Some(broadcast) = address.broadcast {
+                    add(
+                        broadcast,
+                        format!("{broadcast} \u{2014} {}", address.interface),
+                    );
+                }
+            }
+        }
+        UdpModeDraft::Multicast => {}
+    }
+    choices
+}
 
 /// The outgoing interface choices, as (interface, label): the system default
 /// first, then each local address. The configured address is always among
@@ -278,8 +351,14 @@ const LOCAL_PORT_HOVER: Hover = Hover::new(
 /// — so they share one helper. The per-mode differences (label, hint
 /// text, validation message, tooltip, id salts, and which pair of
 /// `udp_unicast` / `udp_broadcast` / `udp_multicast` strings to point
-/// at) are looked up from a single match.
-fn show_udp_destination(ui: &mut egui::Ui, conn: &mut ConnDraft) -> bool {
+/// at) are looked up from a single match. Returns whether a value was
+/// committed, and whether the address list should be read again, which
+/// opening the destination's drop-down asks for.
+fn show_udp_destination(
+    ui: &mut egui::Ui,
+    conn: &mut ConnDraft,
+    addresses: Option<&[LocalAddress]>,
+) -> (bool, bool) {
     let mode = conn.udp_mode;
     // Compute validation flags up front while we still hold an immutable
     // borrow — the mutable destructure below precludes re-reading.
@@ -343,6 +422,11 @@ fn show_udp_destination(ui: &mut egui::Ui, conn: &mut ConnDraft) -> bool {
         ),
     };
     ui.label(label).on_hover(&hover);
+    let choices = destination_choices(mode, addresses);
+    let choices_hover = match mode {
+        UdpModeDraft::Broadcast => BROADCAST_CHOICES_HOVER,
+        _ => UNICAST_CHOICES_HOVER,
+    };
 
     let pair = match mode {
         UdpModeDraft::Unicast => &mut conn.udp_unicast,
@@ -357,6 +441,8 @@ fn show_udp_destination(ui: &mut egui::Ui, conn: &mut ConnDraft) -> bool {
             addr_hint: hint,
             addr_invalid_msg: invalid_msg,
             addr_hover: &hover,
+            addr_choices: &choices,
+            addr_choices_hover: &choices_hover,
             bad_addr,
             port_field: &mut pair.port,
             port_id_salt: port_salt,
@@ -364,13 +450,14 @@ fn show_udp_destination(ui: &mut egui::Ui, conn: &mut ConnDraft) -> bool {
             port_hold: &mut conn.udp_port_hold,
         },
     );
+    let (apply, refresh) = (apply.committed, apply.opened_choices);
     // First explicit commit (Enter on either field, or a ± port
     // click that changes the value) flips the pair into strict
     // validation. Stays flipped for the life of the channel.
     if apply {
         pair.submitted = true;
     }
-    apply
+    (apply, refresh)
 }
 
 fn show_udp_local_port(ui: &mut egui::Ui, conn: &mut ConnDraft) -> bool {
@@ -391,6 +478,8 @@ fn show_udp_local_port(ui: &mut egui::Ui, conn: &mut ConnDraft) -> bool {
 
 const ADDR_FIELD_WIDTH: f32 = 140.0;
 const PORT_FIELD_WIDTH: f32 = 60.0;
+/// The gap before "Port:", beyond the usual one, in usual gaps.
+const PORT_GAP_EXTRA: f32 = 1.0;
 const LOCAL_PORT_FIELD_WIDTH: f32 = 80.0;
 const TTL_FIELD_WIDTH: f32 = 40.0;
 
@@ -421,15 +510,16 @@ fn small_button_width(ui: &egui::Ui, glyph: &str) -> f32 {
 /// The width of the port stepper: its label, the two ± buttons and the field
 /// between them.
 fn port_stepper_width(ui: &egui::Ui) -> f32 {
-    row_width(
-        ui,
-        &[
-            text_width(ui, egui::TextStyle::Body, "Port:"),
-            small_button_width(ui, "\u{2212}"),
-            PORT_FIELD_WIDTH,
-            small_button_width(ui, "+"),
-        ],
-    )
+    PORT_GAP_EXTRA * ui.spacing().item_spacing.x
+        + row_width(
+            ui,
+            &[
+                text_width(ui, egui::TextStyle::Body, "Port:"),
+                small_button_width(ui, "\u{2212}"),
+                PORT_FIELD_WIDTH,
+                small_button_width(ui, "+"),
+            ],
+        )
 }
 
 /// The width of the local port's label and field.
@@ -464,6 +554,10 @@ struct AddrPortRow<'a> {
     addr_hint: &'a str,
     addr_invalid_msg: &'a str,
     addr_hover: &'a Hover,
+    /// Addresses the drop-down after the box offers, as (address, label);
+    /// empty for none, when no drop-down is drawn.
+    addr_choices: &'a [(String, String)],
+    addr_choices_hover: &'a Hover,
     bad_addr: bool,
     port_field: &'a mut String,
     port_id_salt: &'a str,
@@ -474,10 +568,12 @@ struct AddrPortRow<'a> {
 /// Add a UDP destination's controls to the caller's line: address TextEdit,
 /// "Port:" label, hold-to-repeat ± buttons around the port TextEdit. The
 /// caller chooses the layout; on a wrapping line the port label, buttons and
-/// field move to a new row together. Returns `true` if the user committed an
-/// edit (Enter on either field, or a ± click that changed the port).
-fn show_addr_port_row(ui: &mut egui::Ui, p: AddrPortRow) -> bool {
+/// field move to a new row together. Says whether the user committed an
+/// edit (Enter on either field, a ± click that changed the port, or an
+/// address chosen from the drop-down) and whether the drop-down was opened.
+fn show_addr_port_row(ui: &mut egui::Ui, p: AddrPortRow) -> AddrPortEdit {
     let mut apply = false;
+    let mut opened_choices = false;
     let addr_r = red_bordered(ui, p.bad_addr, p.addr_invalid_msg, |ui| {
         ui.add(
             egui::TextEdit::singleline(p.addr_field)
@@ -490,7 +586,47 @@ fn show_addr_port_row(ui: &mut egui::Ui, p: AddrPortRow) -> bool {
     if enter_committed(&addr_r, ui) {
         apply = true;
     }
+    if !p.addr_choices.is_empty() {
+        // A choice fills the box; another address is still typed. Drawn
+        // as a drop-down with no text, so it reads as Listener's does.
+        let mut chosen = None;
+        // A point from the box it fills, and two thirds the usual size, so it
+        // reads as part of the box rather than a control of its own.
+        ui.add_space(1.0 - ui.spacing().item_spacing.x);
+        let combo = ui
+            .scope(|ui| {
+                let spacing = ui.spacing_mut();
+                spacing.icon_width *= 2.0 / 3.0;
+                spacing.button_padding.x *= 2.0 / 3.0;
+                // With no text, the gap egui keeps between text and arrow
+                // would sit left of the arrow; without it, it is centred.
+                spacing.icon_spacing = 0.0;
+                egui::ComboBox::from_id_salt((p.addr_id_salt, "choices"))
+                    .selected_text("")
+                    .width(0.0)
+                    .show_ui(ui, |ui| {
+                        for (address, label) in p.addr_choices {
+                            if ui
+                                .selectable_label(*p.addr_field == *address, label)
+                                .clicked()
+                            {
+                                chosen = Some(address.clone());
+                            }
+                        }
+                    })
+            })
+            .inner;
+        // Listed again as it opens: an adapter may have come or gone.
+        opened_choices = combo.response.on_hover(p.addr_choices_hover).clicked();
+        if let Some(address) = chosen {
+            *p.addr_field = address;
+            apply = true;
+        }
+    }
     keep_together(ui, port_stepper_width(ui));
+    // A wider gap before the port, so the address and the port read as two
+    // settings.
+    ui.add_space(PORT_GAP_EXTRA * ui.spacing().item_spacing.x);
     ui.label("Port:").on_hover(&UDP_PORT_HOVER);
     let r_minus = ui
         .small_button("\u{2212}")
@@ -512,7 +648,16 @@ fn show_addr_port_row(ui: &mut egui::Ui, p: AddrPortRow) -> bool {
     if drive_port_hold(ui, p.port_hold, p.port_field, &r_minus, &r_plus) {
         apply = true;
     }
-    apply
+    AddrPortEdit {
+        committed: apply,
+        opened_choices,
+    }
+}
+
+/// What [`show_addr_port_row`] saw this frame.
+struct AddrPortEdit {
+    committed: bool,
+    opened_choices: bool,
 }
 
 // ── Hold-to-repeat port ± buttons ─────────────────────────────────────────────
@@ -653,10 +798,12 @@ mod tests {
             LocalAddress {
                 ip: Ipv4Addr::new(192, 168, 100, 200),
                 interface: "vEthernet (Default Switch)".to_owned(),
+                broadcast: Some(Ipv4Addr::new(192, 168, 100, 255)),
             },
             LocalAddress {
                 ip: Ipv4Addr::LOCALHOST,
                 interface: "Loopback Pseudo-Interface 1".to_owned(),
+                broadcast: None,
             },
         ];
         conn.udp_multicast_interface = Some(addresses[0].ip);
@@ -818,6 +965,8 @@ mod tests {
                             addr_hint: "",
                             addr_invalid_msg: "",
                             addr_hover: &UNICAST_DESTINATION_HOVER,
+                            addr_choices: &[],
+                            addr_choices_hover: &UNICAST_CHOICES_HOVER,
                             bad_addr: false,
                             port_field: &mut port,
                             port_id_salt: "p",
@@ -861,10 +1010,12 @@ mod tests {
             LocalAddress {
                 ip: Ipv4Addr::new(192, 168, 1, 20),
                 interface: "Ethernet".to_owned(),
+                broadcast: Some(Ipv4Addr::new(192, 168, 1, 255)),
             },
             LocalAddress {
                 ip: Ipv4Addr::LOCALHOST,
                 interface: "lo".to_owned(),
+                broadcast: None,
             },
         ];
         assert_eq!(
@@ -884,11 +1035,51 @@ mod tests {
     }
 
     #[test]
+    fn the_destination_choices_follow_the_mode() {
+        let listed = [
+            LocalAddress {
+                ip: Ipv4Addr::new(192, 168, 1, 20),
+                interface: "Ethernet".to_owned(),
+                broadcast: Some(Ipv4Addr::new(192, 168, 1, 255)),
+            },
+            LocalAddress {
+                ip: Ipv4Addr::new(192, 168, 1, 21),
+                interface: "Ethernet 2".to_owned(),
+                broadcast: Some(Ipv4Addr::new(192, 168, 1, 255)),
+            },
+            LocalAddress {
+                ip: Ipv4Addr::LOCALHOST,
+                interface: "lo".to_owned(),
+                broadcast: None,
+            },
+        ];
+        let addresses = |mode| -> Vec<String> {
+            destination_choices(mode, Some(&listed))
+                .into_iter()
+                .map(|(address, _)| address)
+                .collect()
+        };
+        assert_eq!(
+            addresses(UdpModeDraft::Unicast),
+            ["127.0.0.1", "192.168.1.20", "192.168.1.21"]
+        );
+        // Two adapters on one network give its broadcast address once.
+        assert_eq!(
+            addresses(UdpModeDraft::Broadcast),
+            ["255.255.255.255", "192.168.1.255"]
+        );
+        assert!(addresses(UdpModeDraft::Multicast).is_empty());
+        // Before the list arrives, the fixed choices are still offered.
+        assert_eq!(destination_choices(UdpModeDraft::Unicast, None).len(), 1);
+    }
+
+    #[test]
     fn a_configured_interface_is_kept_and_says_when_it_is_not_here() {
         let gone = Some(Ipv4Addr::new(10, 9, 9, 9));
         let listed = [LocalAddress {
             ip: Ipv4Addr::new(192, 168, 1, 20),
             interface: "Ethernet".to_owned(),
+            broadcast: Some(Ipv4Addr::new(192, 168, 1, 255)),
         }];
         assert_eq!(
             multicast_interface_choices(gone, Some(&listed)).last(),

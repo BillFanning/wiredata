@@ -15,6 +15,13 @@ the specification, the specification is right and this is history.
 
 ## Specification
 
+Revision note (2026-12-01) — colour on the symbol:
+
+- **§3.2, §5.7, §9.2 (ADR-085)** — a state's colour is drawn on its symbol (the
+  ⚠, a status glyph at full size) and never on the words, which are in the text
+  colour: a channel's error, notices, the Output header, the log pane and the
+  status bar.
+
 Revision note (2026-11-30) — a channel with nothing to send:
 
 - **§3.2, §8.1** — a running channel whose messages are all dormant reads

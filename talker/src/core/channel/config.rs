@@ -307,7 +307,9 @@ impl std::fmt::Display for ChannelProblem {
         match self {
             Self::NoSerialPort => f.write_str("no serial port is chosen"),
             Self::ZeroBaud => f.write_str("the baud rate is 0"),
-            Self::ZeroPort => f.write_str("the destination port is 0; choose one from 1 to 65535"),
+            Self::ZeroPort => {
+                f.write_str("the destination port is 0; choose port number from 1 to 65535")
+            }
             Self::NotMulticast(group) => write!(
                 f,
                 "{group} is not a multicast group; groups run from 224.0.0.0 to 239.255.255.255"

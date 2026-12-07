@@ -179,6 +179,23 @@ pub(in crate::gui) fn any_start_blocker_analyzed(
     visit_start_blockers(conn, messages, analyses, &mut |_| ControlFlow::Break(())).is_break()
 }
 
+/// Why this channel's interface fields cannot run, without the "Channel: "
+/// prefix: the lines the Start hover gives, for Save to list when the
+/// interface cannot even be read (so Save names each field, not one
+/// generic line).
+pub(in crate::gui) fn interface_blockers(conn: &ConnDraft) -> Vec<String> {
+    let mut out = Vec::new();
+    let _ = channel_blockers(conn, &mut |blocker| {
+        let line = blocker();
+        out.push(
+            line.strip_prefix("Channel: ")
+                .map_or(line.clone(), str::to_owned),
+        );
+        ControlFlow::Continue(())
+    });
+    out
+}
+
 /// The single source of truth both frontends walk.
 fn visit_start_blockers(
     conn: &ConnDraft,
@@ -415,7 +432,7 @@ mod tests {
         conn.udp_unicast.port = "0".to_owned();
         assert_eq!(
             channel_blocker_texts(&conn),
-            ["Channel: the destination port is 0; choose one from 1 to 65535"]
+            ["Channel: the destination port is 0; choose port number from 1 to 65535"]
         );
 
         conn.udp_mode = UdpModeDraft::Multicast;

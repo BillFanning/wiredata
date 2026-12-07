@@ -20,7 +20,8 @@ use wiredata_ui::selection;
 
 use crate::core::{
     channel::{
-        AddressList, ChannelConfig, ChannelId, InterfaceConfig, LocalAddress, PortList, PreparedRun,
+        AddressList, ChannelConfig, ChannelId, ChannelProblem, InterfaceConfig, LocalAddress,
+        PortList, PreparedRun,
     },
     logging::{
         FileLogConfig, FileLogState, FileLogToggle, GuiLogHealth, LogEvent, LogFolderOpener,
@@ -98,8 +99,7 @@ pub fn run(initial_profile: Option<PathBuf>, profile_dir: Option<PathBuf>) -> an
         // eframe's own restore of the window's geometry comes after the
         // window is shown, which made it jump on every launch (ADR-016), so
         // it stays off; `placement` restores it instead. Zoom is egui's own
-        // `zoom_factor`, persisted with egui memory; the last profile is
-        // persisted separately.
+        // `zoom_factor`, persisted with egui memory.
         persist_window: false,
         ..Default::default()
     };
@@ -217,21 +217,23 @@ fn drafts_to_channels(
         } else {
             format!("Channel {} (\u{201C}{}\u{201D})", i + 1, draft.name)
         };
-        let Some(interface) = draft.to_config() else {
-            problems.push(format!(
-                "{label}: interface configuration is incomplete or invalid"
-            ));
-            continue;
-        };
+        let drafts = sched_drafts.get(i).map(Vec::as_slice).unwrap_or(&[]);
+        let interface = draft.to_config();
+        if interface.is_none() {
+            // Name each field, as the Start hover does, rather than one
+            // generic line that hid the rest of the channel's problems.
+            let whys = widgets::interface_blockers(draft);
+            if whys.is_empty() {
+                // A field the hover does not check; never pass silently.
+                problems.push(format!(
+                    "{label}: interface configuration is incomplete or invalid"
+                ));
+            }
+            problems.extend(whys.iter().map(|why| format!("{label}: {why}")));
+        }
         let mut messages = Vec::new();
         let mut complete = true;
-        for (m, d) in sched_drafts
-            .get(i)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-            .iter()
-            .enumerate()
-        {
+        for (m, d) in drafts.iter().enumerate() {
             match d.to_message_config() {
                 Ok(mc) => messages.push(mc),
                 Err(why) => {
@@ -240,6 +242,14 @@ fn drafts_to_channels(
                 }
             }
         }
+        let Some(interface) = interface else {
+            // The core's check needs an interface; its one rule about the
+            // messages alone is said in its words here.
+            if drafts.is_empty() {
+                problems.push(format!("{label}: {}", ChannelProblem::NoMessages));
+            }
+            continue;
+        };
         let mut cfg = ChannelConfig::new(interface, messages);
         cfg.name = draft.name.clone();
         cfg.cadence_alignment = draft.cadence_alignment;
@@ -887,30 +897,9 @@ impl TalkerApp {
         app.refresh_serial_ports();
         app.address_list.refresh();
 
-        // CLI arg takes precedence; fall back to last path saved in
-        // storage. The storage path is also filtered through
-        // `Path::exists()` — when the file is gone (renamed, on a
-        // disconnected drive, etc.) we skip the load and start
-        // empty rather than logging the same "file not found"
-        // error on every launch. `profile_path` stays `None`, so
-        // the next `save()` overwrites the stale storage entry
-        // with an empty string and the loop self-clears.
-        let path = profile_start.file.or_else(|| {
-            storage
-                .and_then(|s| s.get_string("last_profile_path"))
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .and_then(|p| {
-                    if p.exists() {
-                        Some(p)
-                    } else {
-                        tracing::warn!("last-used profile {p:?} is gone — opening empty");
-                        None
-                    }
-                })
-        });
-
-        if let Some(p) = path {
+        // The window opens with an empty profile (§3) unless the command line
+        // names one; the profiles used recently are under Profile.
+        if let Some(p) = profile_start.file {
             app.load_profile_from_path(&p);
         }
 
@@ -1537,12 +1526,6 @@ impl eframe::App for TalkerApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        let path_str = self
-            .profile_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        storage.set_string("last_profile_path", path_str);
         storage.set_string("dark_mode", self.dark_mode.to_string());
         let recents = self
             .recent_profiles
@@ -2719,6 +2702,25 @@ mod tests {
         assert_eq!(
             problems,
             ["Channel 1 (\u{201C}A\u{201D}): the channel has no messages"]
+        );
+    }
+
+    /// A new UDP channel with no port and no messages: Save names both,
+    /// not one generic line that hid the second.
+    #[test]
+    fn save_names_every_problem_when_the_interface_cannot_be_read() {
+        let mut udp = ConnDraft::new(ConnKind::Udp);
+        udp.name = "U".to_string();
+        udp.udp_unicast.addr = "127.0.0.1".to_string();
+        udp.udp_unicast.port.clear();
+        let problems = drafts_to_channels(&[udp], &[Vec::new()])
+            .expect_err("no port and no messages cannot be saved");
+        assert_eq!(
+            problems,
+            [
+                "Channel 1 (\u{201C}U\u{201D}): destination port must be 1–65535",
+                "Channel 1 (\u{201C}U\u{201D}): the channel has no messages",
+            ]
         );
     }
 

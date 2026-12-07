@@ -333,7 +333,7 @@ I/O shape (see talker ADR-002 vs listener ADR-001):
 - An NMEA payload is stored as plain strings (`PayloadConfig::Nmea { talker,
   sentence_type, fields }`), not `nmea0183` types; the `nmea0183` dependency does not
   enable the `serde` feature (OQ-3 resolved).
-- Profiles are CLI/GUI compatible. GUI-only state (window geometry, last active profile)
+- Profiles are CLI/GUI compatible. GUI-only state (window geometry, recent profiles)
   is stored separately by `eframe`'s built-in persistence.
 - Profile enums use `#[non_exhaustive]`.
 

@@ -635,7 +635,7 @@ impl TalkerSupervisor {
         );
         let channel = who.id.as_u64();
         // An interior NUL would make `Builder::spawn` panic on the name.
-        let thread_name = format!("talker-{}", who.label.replace(' ', ""));
+        let thread_name = format!("talker-{}", who.label.replace('\0', ""));
         let label = who.label.clone();
         let spawned = std::thread::Builder::new()
             .name(thread_name)

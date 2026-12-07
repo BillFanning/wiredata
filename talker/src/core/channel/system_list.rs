@@ -7,7 +7,7 @@
 //! keeps showing the last list it has.
 
 use std::cmp::Ordering;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -168,6 +168,10 @@ fn enumerate_serial_ports() -> Vec<String> {
 pub(crate) struct LocalAddress {
     pub ip: Ipv4Addr,
     pub interface: String,
+    /// The broadcast address of the adapter's network (the address with the
+    /// host part all ones), or `None` for loopback and for a network too
+    /// small to have one (a /31 or /32).
+    pub broadcast: Option<Ipv4Addr>,
 }
 
 impl Ord for LocalAddress {
@@ -197,12 +201,13 @@ fn enumerate_local_addresses() -> Vec<LocalAddress> {
             interfaces
                 .into_iter()
                 .filter(if_addrs::Interface::is_oper_up)
-                .filter_map(|interface| match interface.ip() {
-                    IpAddr::V4(ip) => Some(LocalAddress {
-                        ip,
+                .filter_map(|interface| match interface.addr {
+                    if_addrs::IfAddr::V4(v4) => Some(LocalAddress {
+                        ip: v4.ip,
+                        broadcast: network_broadcast(v4.ip, v4.netmask),
                         interface: interface.name,
                     }),
-                    IpAddr::V6(_) => None,
+                    if_addrs::IfAddr::V6(_) => None,
                 })
                 .collect(),
         ),
@@ -211,6 +216,14 @@ fn enumerate_local_addresses() -> Vec<LocalAddress> {
             Vec::new()
         }
     }
+}
+
+/// The broadcast address of `ip`'s network: the host part all ones. Computed
+/// from the netmask, which every platform reports. `None` for loopback and
+/// for a /31 or /32, which have no broadcast address.
+fn network_broadcast(ip: Ipv4Addr, netmask: Ipv4Addr) -> Option<Ipv4Addr> {
+    let host = !u32::from(netmask);
+    (!ip.is_loopback() && host > 1).then(|| Ipv4Addr::from(u32::from(ip) | host))
 }
 
 /// Sorted, with an address that two adapters report kept once.
@@ -371,7 +384,26 @@ mod tests {
         LocalAddress {
             ip: Ipv4Addr::from(ip),
             interface: interface.to_owned(),
+            broadcast: None,
         }
+    }
+
+    #[test]
+    fn a_network_broadcast_address_has_the_host_part_all_ones() {
+        let at = |ip: [u8; 4], mask: [u8; 4]| network_broadcast(ip.into(), mask.into());
+        assert_eq!(
+            at([192, 168, 1, 20], [255, 255, 255, 0]),
+            Some(Ipv4Addr::new(192, 168, 1, 255))
+        );
+        assert_eq!(
+            at([10, 1, 2, 3], [255, 0, 0, 0]),
+            Some(Ipv4Addr::new(10, 255, 255, 255))
+        );
+        // A /31 or /32 has no broadcast address; loopback is not a network
+        // to broadcast on.
+        assert_eq!(at([10, 0, 0, 0], [255, 255, 255, 254]), None);
+        assert_eq!(at([10, 0, 0, 1], [255, 255, 255, 255]), None);
+        assert_eq!(at([127, 0, 0, 1], [255, 0, 0, 0]), None);
     }
 
     #[test]
