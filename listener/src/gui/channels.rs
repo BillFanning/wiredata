@@ -77,7 +77,7 @@ impl ListenerApp {
                 ui.separator();
                 // "Save" writes to the current file (or prompts if there is none);
                 // "Save As…" always prompts and re-points the current file.
-                if ui.button("Save").clicked() {
+                if ui.button("Save").on_hover_text("Ctrl+S").clicked() {
                     self.save_profile();
                     ui.close();
                 }
@@ -148,8 +148,8 @@ impl ListenerApp {
         ui.label(egui::RichText::new(format!("{name}{marker}")).weak())
             .on_hover(&Hover::new(
                 "The loaded profile. A * after its name means unsaved changes.\n\n\
-                 Profile \u{2192} Save writes them. To rename the profile, save it to \
-                 a new file with Profile \u{2192} Save As\u{2026}.",
+                 Ctrl+S saves. To rename the profile, save it to a new file with \
+                 Profile \u{2192} Save As\u{2026}.",
             ));
         // The last Save/Load outcome (e.g. "Saved foo.toml" or an error), if any.
         if let Some(status) = self.state.workspace_status() {

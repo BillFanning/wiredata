@@ -811,6 +811,19 @@ impl ListenerApp {
         }
     }
 
+    /// Ctrl+S (Cmd+S on macOS) saves the profile as Profile → Save does, as
+    /// in talker.
+    fn handle_save_key(&mut self, ctx: &egui::Context) {
+        let save = ctx.input(|i| {
+            (i.modifiers.ctrl || i.modifiers.mac_cmd)
+                && !i.modifiers.shift
+                && i.key_pressed(egui::Key::S)
+        });
+        if save {
+            self.save_profile();
+        }
+    }
+
     /// Tab-style keyboard switching between channels (#3): Ctrl+Tab / Ctrl+Shift+Tab
     /// cycle forward / back (wrapping), like editor tabs. No-op with no selection.
     fn handle_tab_keys(&mut self, ctx: &egui::Context) {
@@ -908,6 +921,7 @@ impl eframe::App for ListenerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.placement.observe(ui.ctx());
         self.handle_tab_keys(ui.ctx());
+        self.handle_save_key(ui.ctx());
         self.show_command_drop_banner(ui);
         self.show_resume_banner(ui);
         self.show_event_log_banner(ui);
