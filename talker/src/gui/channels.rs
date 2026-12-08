@@ -233,42 +233,33 @@ impl TalkerApp {
         let (box_resp, remove_clicked) = ui
             .push_id(i, |ui| {
                 let inner = selection::channel_card(ui, selected, |ui| {
-                    // Line 1: status glyph + name, as one LayoutJob so the
-                    // enlarged glyph centers on the text line instead of
-                    // stretching the row (listener's line-1 pattern; same
-                    // shared symbol set as the detail header).
+                    // Line 1: status glyph + name. The glyph is painted into
+                    // a fixed cell, so a larger glyph (the running dot) does
+                    // not make the line, and the card, taller.
                     let base = egui::TextStyle::Body.resolve(ui.style()).size;
                     let (glyph, color, word) =
                         lifecycle_indicator(row.phase, row.sends_nothing, row.error.is_some(), pal);
                     let emphasis = selection::channel_row_emphasis(ui, selected);
-                    let mut line1 = egui::text::LayoutJob::default();
-                    line1.append(
-                        glyph,
-                        0.0,
-                        egui::TextFormat {
-                            font_id: egui::FontId::proportional(base * glyphs::glyph_size(glyph)),
-                            color,
-                            valign: egui::Align::Center,
-                            ..Default::default()
-                        },
-                    );
-                    line1.append(
-                        &format!("  {}", row.name),
-                        0.0,
-                        egui::TextFormat {
-                            font_id: egui::FontId::proportional(base * 1.1),
-                            color: emphasis.name,
-                            valign: egui::Align::Center,
-                            ..Default::default()
-                        },
-                    );
-                    ui.label(line1)
+                    ui.horizontal(|ui| {
+                        glyphs::paint_glyph(ui, glyph, glyphs::glyph_size(glyph), color);
+                        ui.label(
+                            egui::RichText::new(&row.name)
+                                .size(base * 1.1)
+                                .color(emphasis.name),
+                        )
                         .on_hover_text(row.error.as_deref().unwrap_or(word));
+                    });
                     // Line 2: connection details.
                     ui.weak(&row.summary);
                     // Line 3: live local-acceptance stats,
-                    // weak like listener's stats line.
-                    if row.phase != crate::core::supervisor::ChannelPhase::Stopped {
+                    // weak like listener's stats line. A stopped channel
+                    // keeps the line's height, so starting one does not push
+                    // the cards below it down.
+                    if row.phase == crate::core::supervisor::ChannelPhase::Stopped {
+                        ui.scope_builder(egui::UiBuilder::new().invisible(), |ui| {
+                            ui.weak("Sent: 0");
+                        });
+                    } else {
                         let rate = if row.per_sec > 0.05 {
                             format!(" \u{00B7} {:.1} msg/s", row.per_sec)
                         } else {
@@ -359,11 +350,17 @@ impl TalkerApp {
             let (glyph, color, _) =
                 lifecycle_indicator(self.sup.phase(i), self.sup.sends_nothing(i), error, pal);
             let selected = self.selected == Some(i);
-            let text = egui::RichText::new(glyph)
-                .color(color)
-                .size(base * glyphs::glyph_size(glyph));
             let title = selection::channel_title(i + 1, &self.conn_drafts[i].name);
-            let response = selection::mini_tab(ui, selected, text).on_hover_text(title);
+            // The glyph is painted over an empty tab, so a larger glyph (the
+            // running dot) does not make the tab taller.
+            let response = selection::mini_tab(ui, selected, "").on_hover_text(title);
+            ui.painter().text(
+                response.rect.center(),
+                egui::Align2::CENTER_CENTER,
+                glyph,
+                egui::FontId::proportional(base * glyphs::glyph_size(glyph)),
+                color,
+            );
             if selected {
                 selected_tab_rect = Some(response.rect);
             }

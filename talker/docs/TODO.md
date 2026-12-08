@@ -24,11 +24,6 @@ found again. Remove an item when it is done: the commit says what changed.
   `takes_live_changes` refuses should do Apply & Restart, which retries the
   open at once with the new settings. Reverses ADR-080's boundary, so amend
   that ADR first.
-- [ ] **The channel tab's lines jump when a channel starts.** Seen by hand on
-  2026-12-07, as listener's did before ddb0faf. Look for the same causes: a
-  status glyph drawn inline at its own size (the running dot is larger than
-  the stopped square) rather than into a fixed cell, and a control that
-  appears only while running with no space kept for it while stopped.
 
 - [ ] **Every box that holds a value the program will refuse is marked the
   same way.** Raised in a hand check on 2026-11-30: a UDP Destination holding
