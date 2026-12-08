@@ -1,7 +1,7 @@
 //! Common A/C acceptance through public production APIs.
 use listener::config::{check_channel, templates, DefaultConfig};
 use listener::core::{ChannelName, ChannelState};
-use listener::runtime::Listener;
+use listener::runtime::{Listener, OrchestratorError};
 
 #[tokio::test]
 async fn accepted_open_configuration_names_the_run_despite_a_later_edit() {
@@ -14,12 +14,14 @@ async fn accepted_open_configuration_names_the_run_despite_a_later_edit() {
     let opened = listener.begin_start(id).unwrap().open().await;
     let mut edited = accepted;
     edited.name = ChannelName::new("Later edit");
-    listener
-        .commit_config(
+    // A name change waits for a Stop (§6), so the later name is refused.
+    assert!(matches!(
+        listener.commit_config(
             id,
             check_channel(edited, &DefaultConfig::default()).unwrap(),
-        )
-        .unwrap();
+        ),
+        Err(OrchestratorError::RenameUntilStopped(_))
+    ));
     listener.finish_start(opened).unwrap();
     listener.stop(id).await.unwrap();
     assert_eq!(
