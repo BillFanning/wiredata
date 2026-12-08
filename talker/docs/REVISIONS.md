@@ -13,6 +13,14 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-08) — a running channel cannot be renamed:
+
+- **§2.4** — a channel can be renamed only while it is stopped. A running
+  channel's log lines carry the name it started under, so the window never
+  names it differently from its log (ADR-086).
+
+---
+
 Revision note (2026-12-07) — choosing a UDP destination, and an empty window at launch:
 
 - **§4.1** — in the window, a Unicast or Broadcast destination can be chosen

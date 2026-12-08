@@ -976,17 +976,15 @@ impl TalkerApp {
         });
 
         if self.sup.is_running(i) {
-            // Interface and schedule are one runner-confirmed fact. Until open
-            // succeeds there is no applied baseline, so valid drafts remain
-            // visibly pending instead of being inferred from spawn intent.
-            let Some(applied) = self.sup.applied_run_config(i) else {
+            // Interface and schedule are compared with what the channel was
+            // started with: the runner-confirmed run once open, the start
+            // request before. Before the open, comparing with nothing made
+            // every draft read as pending, so Apply & Restart showed with no
+            // edit made.
+            let Some(started) = self.sup.started_run_config(i) else {
                 return (draft_interface.is_some(), messages_complete);
             };
-            return (
-                draft_interface != Some(&applied.interface),
-                !analyzed_messages_match(analyses, &applied.messages)
-                    || draft_cadence_alignment != applied.cadence_alignment,
-            );
+            return drift_from(started, draft_interface, analyses, draft_cadence_alignment);
         }
 
         // A stopped channel starts from its drafts, so nothing is pending
@@ -1329,10 +1327,11 @@ impl TalkerApp {
     /// a new channel could put it at the wrong index (TG-11).
     fn apply_connection(&mut self, i: usize) {
         self.dirty = true;
-        // A channel still waiting to open takes no live change (TR-1): the
-        // edit stays in the draft, and the drift it makes offers Apply &
-        // Restart.
+        // A channel still waiting to open takes no live change (TR-1); it
+        // restarts its open with the edit instead (ADR-080 correction), or a
+        // stopped one keeps it in the draft for its next start.
         if !self.sup.takes_live_changes(i) {
+            self.restart_unopened(i);
             return;
         }
         // A running channel takes only a checked interface; the Start
@@ -1347,6 +1346,22 @@ impl TalkerApp {
         // only the runner's reliable success result updates the applied
         // baseline.
         let _ = self.sup.update_interface(i, checked);
+    }
+
+    /// Restart channel `i`'s open with the drafts, as Apply & Restart does,
+    /// when it has started but not opened and the drafts would start
+    /// (ADR-080 correction). Nothing was sent before the open, so the
+    /// restart loses nothing, and the newest edit is the one used. Returns
+    /// whether it restarted.
+    pub(super) fn restart_unopened(&mut self, i: usize) -> bool {
+        if !restarts_for_edit(self.sup.phase(i), self.drafts_are_startable(i)) {
+            return false;
+        }
+        self.deferred.start = Some(i);
+        if let Some(view) = self.views.get_mut(i) {
+            view.restarted_for_edit = true;
+        }
+        true
     }
 
     // ── Channel polling ───────────────────────────────────────────────────────
@@ -2179,9 +2194,55 @@ fn log_line(ui: &egui::Ui, line: &str, level: tracing::Level) -> egui::text::Lay
     job
 }
 
+/// How the drafts differ from what a running channel was `started` with:
+/// the interface, and the messages or Timing mode (see `detect_drift`).
+fn drift_from(
+    started: &crate::core::supervisor::AppliedRunConfig,
+    draft_interface: Option<&InterfaceConfig>,
+    analyses: Option<&[MessageAnalysisCache]>,
+    draft_cadence_alignment: crate::core::timing::CadenceAlignment,
+) -> (bool, bool) {
+    (
+        draft_interface != Some(&started.interface),
+        !analyzed_messages_match(analyses, &started.messages)
+            || draft_cadence_alignment != started.cadence_alignment,
+    )
+}
+
+/// Whether a live change to a channel in `phase` restarts its open instead:
+/// it has started but not opened, and the drafts would start (ADR-080
+/// correction). A stopped channel keeps the edit for its next start, and an
+/// open one takes it live.
+fn restarts_for_edit(phase: crate::core::supervisor::ChannelPhase, can_start: bool) -> bool {
+    use crate::core::supervisor::ChannelPhase;
+    can_start
+        && matches!(
+            phase,
+            ChannelPhase::WaitingForPrevious | ChannelPhase::Opening | ChannelPhase::Retrying
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-080 correction: only a channel started but not open restarts for
+    /// an edit, and only when its drafts would start.
+    #[test]
+    fn only_a_channel_not_yet_open_restarts_for_an_edit() {
+        use crate::core::supervisor::ChannelPhase;
+        for phase in [
+            ChannelPhase::WaitingForPrevious,
+            ChannelPhase::Opening,
+            ChannelPhase::Retrying,
+        ] {
+            assert!(restarts_for_edit(phase, true), "{phase:?}");
+            assert!(!restarts_for_edit(phase, false), "{phase:?}, blocked");
+        }
+        for phase in [ChannelPhase::Stopped, ChannelPhase::Running] {
+            assert!(!restarts_for_edit(phase, true), "{phase:?}");
+        }
+    }
 
     #[test]
     fn log_detail_choices_use_technician_facing_title_case() {
@@ -2721,6 +2782,48 @@ mod tests {
                 "Channel 1 (\u{201C}U\u{201D}): destination port must be 1–65535",
                 "Channel 1 (\u{201C}U\u{201D}): the channel has no messages",
             ]
+        );
+    }
+
+    /// Before the open, the drafts are compared with the start request: as
+    /// they were started, nothing is pending, and an edit since is.
+    #[test]
+    fn only_an_edit_since_the_start_is_pending() {
+        let interface = InterfaceConfig::Udp(crate::core::channel::UdpConfig::unicast(
+            "127.0.0.1:9".parse().unwrap(),
+        ));
+        let started = crate::core::supervisor::AppliedRunConfig {
+            interface: interface.clone(),
+            cadence_alignment: Default::default(),
+            messages: vec![message_draft("100").to_message_config().unwrap()],
+        };
+        let analyses = |draft: &ScheduleDraft| {
+            let mut cache = MessageAnalysisCache::default();
+            cache.refresh(draft);
+            vec![cache]
+        };
+        let as_started = analyses(&message_draft("100"));
+        assert_eq!(
+            drift_from(
+                &started,
+                Some(&interface),
+                Some(&as_started),
+                Default::default()
+            ),
+            (false, false),
+        );
+        let mut payload = message_draft("100");
+        payload.hex_data = "CD".to_owned();
+        let payload = analyses(&payload);
+        assert_eq!(
+            drift_from(
+                &started,
+                Some(&interface),
+                Some(&payload),
+                Default::default()
+            ),
+            (false, true),
+            "a payload edit waits for Apply & Restart"
         );
     }
 

@@ -3237,6 +3237,18 @@ action the user sees.
 words change: a slow first open reads "opening", and the status bar counts
 channels starting and retrying apart from those running.
 
+**Correction (2026-12-08).** The boundary held a change made before the open
+back from the open that followed. A channel retrying its open went on retrying
+with settings the user had already changed, so the newest edit did not win
+(seen in a hand check). Nothing is sent before the open, so a restart then
+costs nothing. A change the window would send live to an open channel, an
+interface edit or an interval, now does Apply & Restart when the channel has
+not opened. That is the one action the boundary named, which changes the
+supervisor's start record and the runner's settings together. The window still
+sends no live change to a channel that has not opened, and RTS and DTR wait for
+the open. The channel says "Restarted to use the new settings", since its retry
+countdown starts again.
+
 ---
 
 ## ADR-081 — A long serial message is written in parts, and a stop ends it between them

@@ -16,15 +16,6 @@ found again. Remove an item when it is done: the commit says what changed.
 
 ## GUI
 
-- [ ] **An edit to a channel that has not opened yet should apply at once.**
-  Raised in a step 5 hand check on 2026-12-07: a change made while a channel
-  retries its open waits for Apply & Restart, and the open that follows still
-  uses the old settings, so the newest edit does not win. Nothing is sent
-  before the open, so restarting costs nothing: Enter on a channel that
-  `takes_live_changes` refuses should do Apply & Restart, which retries the
-  open at once with the new settings. Reverses ADR-080's boundary, so amend
-  that ADR first.
-
 - [ ] **Every box that holds a value the program will refuse is marked the
   same way.** Raised in a hand check on 2026-11-30: a UDP Destination holding
   a wrong value was not highlighted, though Start was blocked. Talker marks only

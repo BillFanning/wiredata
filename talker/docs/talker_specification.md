@@ -1,13 +1,13 @@
 # Talker — Program Specification
-**Version:** 2.6.12
+**Version:** 2.6.13
 **Language:** Rust
 **Target Platforms:** Windows, macOS, Linux
 
-Revision note (2026-12-08) — a running channel cannot be renamed:
+Revision note (2026-12-08) — a change before the open restarts it:
 
-- **§2.4** — a channel can be renamed only while it is stopped. A running
-  channel's log lines carry the name it started under, so the window never
-  names it differently from its log (ADR-086).
+- **§3.2, §5.6** — a change to the interface or an interval made before a
+  channel's interface opens restarts the open at once with the new settings,
+  so the newest change is the one used (ADR-080).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -459,8 +459,14 @@ The **detail pane** (right) shows the selected channel:
   running ones have nothing to send. Its words are in the text colour, with the
   state's colour on the dot before them. Each message's status strip
   says Waiting to open. A change made to the interface or an interval before the
-  open is not sent to the channel; it stays pending, and Apply & Restart applies
-  it. Stop ends the waiting. Once the interface opens, the error clears and
+  open does what Apply & Restart does: the waiting ends, and the channel opens
+  again at once with the new settings, so the newest change is the one used.
+  The channel says "Restarted to use the new settings". Nothing was sent before
+  the open, so the restart loses nothing. Other changes, such as a message's
+  payload, do not restart it by themselves: they wait for Apply & Restart, or
+  go with the next restart. If the settings would not start, the start check
+  says why and the change waits. RTS and DTR cannot be set until the interface
+  opens. Stop ends the waiting. Once the interface opens, the error clears and
   sending starts without a click.
 - **Last completed run** — one collapsed process-local summary retained for the
   channel's newest completed runner. Its heading shows elapsed, sent, and unsent;
@@ -757,9 +763,9 @@ Each message has a send interval in milliseconds. An interval of zero means the 
 When an interval is changed while the channel is running and its interface is
 open, the change takes effect at once if it changes that message's interval in
 the run and the messages otherwise match the run (ADR-082). Leaving the box with
-the value unchanged changes nothing. After a message was added or removed, or
-before the interface opens, the change waits for Apply & Restart. A change that
-takes effect at once:
+the value unchanged changes nothing. After a message was added or removed, the
+change waits for Apply & Restart. Before the interface opens, it restarts the
+open with the new interval (§3.2). A change that takes effect at once:
 
 - **Changed to zero** — the message is removed from the send queue immediately; other messages are unaffected; the channel continues running
 - **Changed to a non-zero value** — the message is removed from the queue and re-inserted with its next fire time set to `now + new_interval`; other messages are unaffected

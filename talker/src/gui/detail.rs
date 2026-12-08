@@ -291,6 +291,7 @@ impl TalkerApp {
             || status_word.to_owned(),
             |retry| retry_status_words(retry.next_try_at, std::time::Instant::now()),
         );
+        let status_word = restart_note(&mut self.views[i].restarted_for_edit, phase, status_word);
         let draft_kind = self.conn_drafts[i].kind();
         let draft_interface = self.conn_drafts.get(i).and_then(|draft| draft.to_config());
         let (iface_drift, run_drift) = self.detect_drift(i, draft_interface.as_ref());
@@ -1175,10 +1176,14 @@ impl TalkerApp {
             &per_message_counts,
             &message_states,
         );
+        // A channel still waiting to open restarts its open with the new
+        // interval instead (ADR-080 correction), once however many changed.
+        if !interval_changes.is_empty() && !self.sup.takes_live_changes(i) {
+            self.restart_unopened(i);
+        }
         for (msg_index, interval_ms) in interval_changes {
-            // A channel still waiting to open keeps the edit for Apply &
-            // Restart (TR-1), as does an edit that is not a change to the
-            // same message of the run (TD-1).
+            // An edit that is not a change to the same message of the run
+            // keeps the edit for Apply & Restart (TD-1).
             let live = self.sup.takes_live_changes(i)
                 && self.sup.applied_run_config(i).is_some_and(|run| {
                     super::is_live_interval_change(
@@ -1193,6 +1198,20 @@ impl TalkerApp {
                 let _ = self.sup.set_interval(i, msg_index, interval_ms);
             }
         }
+    }
+}
+
+/// The status word, with the reason a channel restarted its open for an
+/// edit (ADR-080) on the same line, so the row keeps its height. The note
+/// goes once the channel opens or stops.
+fn restart_note(restarted: &mut bool, phase: ChannelPhase, word: String) -> String {
+    if matches!(phase, ChannelPhase::Running | ChannelPhase::Stopped) {
+        *restarted = false;
+    }
+    if *restarted {
+        format!("{word} \u{00B7} restarted to use the new settings")
+    } else {
+        word
     }
 }
 
@@ -2114,6 +2133,35 @@ fn udp_bind_hint(open_failure: bool, kind: ConnKind, error: &str) -> Option<&'st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-080 correction: the restart note shows beside the status while
+    /// the channel is not open, and goes once it opens or stops.
+    #[test]
+    fn the_restart_note_lasts_until_the_channel_opens_or_stops() {
+        let mut restarted = true;
+        let word = restart_note(
+            &mut restarted,
+            ChannelPhase::Retrying,
+            "retrying in 3 s".into(),
+        );
+        assert_eq!(
+            word,
+            "retrying in 3 s \u{00B7} restarted to use the new settings"
+        );
+        assert_eq!(
+            restart_note(&mut restarted, ChannelPhase::Running, "running".into()),
+            "running"
+        );
+        assert!(!restarted);
+        assert_eq!(
+            restart_note(&mut restarted, ChannelPhase::Opening, "opening".into()),
+            "opening",
+            "an earlier restart's note does not come back"
+        );
+        let mut restarted = true;
+        restart_note(&mut restarted, ChannelPhase::Stopped, "stopped".into());
+        assert!(!restarted);
+    }
 
     /// ADR-086: the Name box opens only for a stopped channel.
     #[test]

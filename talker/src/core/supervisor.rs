@@ -475,6 +475,14 @@ impl TalkerSupervisor {
         self.slots.get(i)?.applied_run.as_ref()
     }
 
+    /// The configuration channel `i` was started with: the one its runner
+    /// confirmed open, or, before the open, the start request it is opening
+    /// with. `None` while stopped.
+    pub fn started_run_config(&self, i: usize) -> Option<&AppliedRunConfig> {
+        let slot = self.slots.get(i)?;
+        slot.applied_run.as_ref().or(slot.pending_start.as_ref())
+    }
+
     /// Whether channel `i` runs and has confirmed its interface open, so a
     /// live change has something to act on. A channel still waiting to open
     /// answers live changes as failed (TR-1); its edits wait for Apply &
@@ -2497,6 +2505,11 @@ mod tests {
         assert!(sup.is_running(0), "a channel waiting to open still runs");
         assert_eq!(sup.phase(0), ChannelPhase::Retrying);
         assert!(!sup.takes_live_changes(0), "TR-1: nothing to change yet");
+        // Before the open, what it was started with is the start request,
+        // so the window can tell an edit from none.
+        assert!(sup.applied_run_config(0).is_none());
+        let started = sup.started_run_config(0).expect("the start request");
+        assert_eq!(started.messages.len(), 1);
         let waiting = sup.telemetry(0);
         assert!(waiting.banner_is_open_failure());
         assert_eq!(waiting.errors_total, 1);
@@ -2509,9 +2522,11 @@ mod tests {
         assert_eq!(sup.telemetry(0).banner_error(), None);
         assert_eq!(sup.phase(0), ChannelPhase::Running);
         assert!(sup.takes_live_changes(0));
+        assert_eq!(sup.started_run_config(0), sup.applied_run_config(0));
         assert_eq!(sup.stop(0), CommandOutcome::Enqueued);
         poll_until(&mut sup, &mut samples, |s| !s.any_draining());
         assert_eq!(sup.phase(0), ChannelPhase::Stopped);
+        assert!(sup.started_run_config(0).is_none());
     }
 
     #[test]

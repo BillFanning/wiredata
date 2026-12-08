@@ -25,6 +25,10 @@ pub(super) struct ChannelView {
     pub(super) rate: RateTracker,
     /// The banner showed a failed open when last drawn.
     open_failure_shown: bool,
+    /// The channel restarted its open for an edit made before it opened
+    /// (ADR-080), so its status says why the countdown began again. Cleared
+    /// once it opens or stops.
+    pub(super) restarted_for_edit: bool,
 }
 
 impl Default for ChannelView {
@@ -36,6 +40,7 @@ impl Default for ChannelView {
             // `Instant` has no default to anchor it to.
             rate: RateTracker::new(),
             open_failure_shown: false,
+            restarted_for_edit: false,
         }
     }
 }
