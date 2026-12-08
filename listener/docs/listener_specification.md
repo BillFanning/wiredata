@@ -1,15 +1,20 @@
-# Listener Specification v2.7.2
+# Listener Specification v2.7.3
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-12-08) — the window shows unsaved changes:
+Revision note (2026-12-08) — a failed begin leaves a recording's files as it found them:
 
-- **§67.** The window names the current profile and marks it when a Save
-  would write something other than the profile as last loaded or saved. New
-  asks before clearing the workspace only when it has such changes.
+- **§57.** A begin that fails leaves the `.raw` and its `.raw.idx` as it
+  found them; a `.raw.idx` it created is removed. With timestamps off, an
+  overwrite removes a stale `.raw.idx`, and an append keeps it and reports
+  that the new bytes have no timestamp. After a crash the `.raw` can run past
+  the last index entry with nothing to show it; this is now a stated limit,
+  where before the repair was said to report it.
+- **§59.** A segment number is taken if either its `.raw` or its `.raw.idx`
+  exists.
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -1393,8 +1398,15 @@ fact that cannot be regenerated from them.
   (ADR-039). One line per received block, `<offset>,<wall_clock_nanos>`. A block's
   bytes are written before its index line. On reopening to append, index entries
   past the end of the `.raw` are trimmed and a half-written last line is dropped;
-  the `.raw` is authoritative, so a tail with no index entry is kept and reported
-  as "N bytes at the end have no timestamp". Index offsets must increase.
+  the `.raw` is authoritative. When a removed line shows where its block began,
+  the bytes from there on are reported as "N bytes at the end have no
+  timestamp". The two files are written to disk separately, so after a crash
+  the `.raw` can also run past the last index entry with no line to show it; a
+  reader then takes those bytes as part of the last entry's block. Index offsets
+  must increase. With timestamps off, overwriting removes the `.raw.idx`;
+  appending keeps it, as it still describes the earlier bytes, and reports that
+  the new bytes have no timestamp. A begin that fails leaves both files as it
+  found them, and removes a `.raw.idx` it created (ADR-101).
 - **Display Recording:** the recorder writes the rendered text verbatim and adds **no**
   timestamps of its own. The only display timestamp is the per-match `Mark` timestamp
   (§50.2), which is spliced inline into the rendered text *before* the recorder sees it
@@ -1463,7 +1475,8 @@ every recovery from a gap (§56.1).
 - Names are allocated under the destination lock (§121) by scanning what exists.
 - A numbered segment is always created new, never overwritten or appended.
 - Numbering restarts each period.
-- A `.raw.idx` takes its name from its `.raw`.
+- A `.raw.idx` takes its name from its `.raw`, and a segment number is taken
+  if either exists.
 - On a restart within a period, `AppendIfExists` appends to the highest-numbered
   segment only if it is under the cap.
 

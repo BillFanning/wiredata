@@ -1022,7 +1022,7 @@ impl ChannelPipeline {
                 let file = path.map_or_else(|| "its file".to_owned(), |p| p.display().to_string());
                 (
                     Some(Diagnostic::warning(format!(
-                        "{what} on channel {channel} repaired the timestamp index of {file}: \
+                        "{what} on channel {channel} checked the timestamp index of {file}: \
                          {detail}"
                     ))),
                     None,

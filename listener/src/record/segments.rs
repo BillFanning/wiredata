@@ -234,7 +234,9 @@ fn split_name(base: &Path) -> (String, String) {
 }
 
 /// The segment numbers that exist for `base`: 1 for the base itself, `n` for
-/// each `<stem>_<n><ext>`.
+/// each `<stem>_<n><ext>`. A timestamp index (`.idx`) takes its segment's
+/// number as its `.raw` does, so a new segment never opens beside an index
+/// it did not write (ADR-101).
 fn existing_numbers(base: &Path) -> std::io::Result<Vec<u32>> {
     let (stem, ext) = split_name(base);
     let folder = base.parent().unwrap_or_else(|| Path::new("."));
@@ -248,6 +250,9 @@ fn existing_numbers(base: &Path) -> std::io::Result<Vec<u32>> {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
+        let name = name
+            .strip_suffix(".idx")
+            .map_or(name.clone(), str::to_owned);
         if Some(&name) == base_name.as_ref() {
             numbers.push(1);
         } else if let Some(n) = name
@@ -922,6 +927,28 @@ mod tests {
         assert!(recording.finalize().await.fault.is_none());
         assert_eq!(std::fs::read(dir.join("run.raw")).unwrap(), b"full");
         assert_eq!(std::fs::read(dir.join("run_2.raw")).unwrap(), b"XY");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// LT-9: a lone `.idx` takes its segment number, so a new segment is
+    /// never opened beside an index it did not write.
+    #[test]
+    fn a_lone_index_takes_its_segment_number() {
+        let dir = temp_dir("lone-index");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("run.raw"), b"").unwrap();
+        std::fs::write(dir.join("run_2.raw"), b"").unwrap();
+        std::fs::write(dir.join("run_3.raw.idx"), b"").unwrap();
+        let mut numbers = existing_numbers(&dir.join("run.raw")).unwrap();
+        numbers.sort_unstable();
+        numbers.dedup();
+        assert_eq!(numbers, [1, 2, 3]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("lone-base-index");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("run.raw.idx"), b"").unwrap();
+        assert_eq!(existing_numbers(&dir.join("run.raw")).unwrap(), [1]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

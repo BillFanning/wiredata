@@ -47,7 +47,8 @@ Register-ScheduledTask -TaskName "wiredata listener" -Xml (Get-Content -Raw .\wi
 - **Stop:** a restart or shutdown of Windows asks listener to stop, and it
   finishes its files first. Task Scheduler's **End** command terminates it
   without finishing its files. The files stay consistent up to the last flush
-  (at most 1 s), and the next run repairs the timestamp index.
+  (at most 1 s), and the next run repairs what it can of the timestamp index
+  (listener spec §57).
 - **Event log:** running as SYSTEM, it is in
   `C:\Windows\System32\config\systemprofile\AppData\Local\listener\logs`,
   one file per day. Old files are kept; remove them when they are no longer

@@ -291,6 +291,66 @@ pub(crate) async fn open(
     })
 }
 
+/// Open a recording's timestamp index before its `.raw` (§57, ADR-101), and
+/// say whether this call created it. `Overwrite` does not truncate here:
+/// [`PhysicalFile::truncate`] does, once the `.raw` has opened, so a begin
+/// that fails leaves an existing index whole.
+pub(crate) async fn open_sidecar(
+    path: &Path,
+    policy: OverwritePolicy,
+    keep: &Keep,
+) -> Result<(PhysicalFile, bool), RecordError> {
+    let path: PathBuf = path.to_path_buf();
+    let append = policy == OverwritePolicy::AppendIfExists;
+    let (file, len, created) = run(keep, move |keep| {
+        let mut new = std::fs::OpenOptions::new();
+        new.write(true).append(append).create_new(true);
+        let (file, created) = match new.open(&path) {
+            Ok(file) => (file, true),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && policy != OverwritePolicy::Refuse =>
+            {
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .append(append)
+                    .open(&path)?;
+                (file, false)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let len = file.metadata()?.len();
+        Ok((Handle::new(file, keep), len, created))
+    })
+    .await?;
+    Ok((
+        PhysicalFile {
+            file: Arc::new(file),
+            buf: Vec::with_capacity(BUFFER),
+            len,
+            keep: keep.clone(),
+            pending: None,
+        },
+        created,
+    ))
+}
+
+/// Remove the file at `path`, if it is there.
+pub(crate) async fn remove(path: &Path, keep: &Keep) -> Result<(), RecordError> {
+    let path: PathBuf = path.to_path_buf();
+    run(keep, move |_| match std::fs::remove_file(&path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    })
+    .await
+}
+
+/// Whether a file is at `path`.
+pub(crate) async fn exists(path: &Path, keep: &Keep) -> Result<bool, RecordError> {
+    let path: PathBuf = path.to_path_buf();
+    run(keep, move |_| Ok(path.try_exists()?)).await
+}
+
 /// How much is gathered before it is written, as `tokio::io::BufWriter` did.
 const BUFFER: usize = 8 * 1024;
 
@@ -329,6 +389,23 @@ impl PhysicalFile {
             self.buf.extend_from_slice(bytes);
             Ok(())
         }
+    }
+
+    /// Empty a file nothing has been written to yet: an index opened by
+    /// [`open_sidecar`] to be overwritten, once its `.raw` has opened.
+    pub(crate) async fn truncate(&mut self) -> Result<(), RecordError> {
+        debug_assert!(self.buf.is_empty() && self.pending.is_none());
+        let file = Arc::clone(&self.file);
+        run(&self.keep, move |_| {
+            let mut file = file.file();
+            file.set_len(0)?;
+            // Writes land at the cursor, which must be at the start again.
+            file.seek(SeekFrom::Start(0))?;
+            Ok(())
+        })
+        .await?;
+        self.len = 0;
+        Ok(())
     }
 
     /// Write everything gathered.

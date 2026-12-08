@@ -1442,7 +1442,10 @@ independently.
   their index line. On reopening to append, index entries past the end of `.raw`
   are trimmed and a half-written last line is dropped. Raw is authoritative: a
   raw tail with no index entry is kept and reported as "N bytes at the end have
-  no timestamp". Index offsets must increase.
+  no timestamp". Index offsets must increase. (Correction, 2026-12-08: the tail
+  is reported only when a removed line shows where it began. The two files are
+  written to disk separately, so after a crash the `.raw` can run past the last
+  entry with nothing to show it. That is a stated limit; see ADR-101.)
 - **Low disk** is a lasting, prominent fault, not a warning that scrolls away.
   Display-only recordings are guarded too. With `StopRecording`, the recording
   enters a Gap with reason low disk and resumes in a new segment once free space
@@ -3715,6 +3718,61 @@ rejected: it would land the Stop before its work had ended.
 **Consequences:** A Start abandoned at any point after admission is settled by
 the coordinator's next call. A new task cannot be started without the lint
 asking who owns it.
+
+## ADR-101 — A failed begin leaves a recording's files as it found them
+
+**Status:** Proposed 2026-12-08. Core redesign step 10 (recording files),
+closing the review's LT-5, LT-6 and LT-9.
+
+**Context:** The timestamp index opens before the `.raw`, so a failure to
+open the index never touches the recording. The reverse was not covered.
+Under Overwrite the index was truncated before the `.raw` opened, so a begin
+whose `.raw` failed lost the index of a recording it never changed. Under
+Refuse, an index created before the `.raw` failed stayed behind alone, and
+segment numbering, which counted only `.raw` names, then chose the same
+number on every retry and failed each time (LT-9). With timestamps off, an
+index from an earlier run survived both an overwrite, which emptied the
+bytes it described, and an append, with nothing said (LT-6). And the spec
+said a raw tail with no index entry is reported on repair, which holds only
+when a damaged line shows where that tail began (LT-5).
+
+**Decision:**
+
+- **The index still opens first, and nothing is lost if the `.raw` cannot
+  open.** It is opened without truncating. Only once the `.raw` has opened
+  does an overwrite truncate it. If the `.raw` fails, an index this begin
+  created is removed, and one that was already there is left as it was.
+  Append's repair still runs first; it removes only lines already wrong.
+- **A segment number is taken by its `.raw` or its `.raw.idx`.** The removal
+  above can fail for the same reason the `.raw` did, so numbering does not
+  rely on it.
+- **With timestamps off, an overwrite removes the index.** It is removed
+  rather than emptied, because an empty index beside a `.raw` reads as
+  "timestamps were on, and nothing arrived".
+- **With timestamps off, an append keeps the index and says so.** It still
+  describes the earlier bytes. The recording reports that the index stops at
+  the old end, so bytes recorded now have no timestamp.
+- **LT-5 is a stated limit.** The `.raw` and its index fill separate buffers
+  written independently, so after a crash the `.raw` can run past the last
+  entry with no line to show it, and a reader takes those bytes as part of
+  the last entry's block. The same holds for bytes appended with timestamps
+  off and followed by a timed run.
+
+**Boundary:** This does not change the index's format or what is written to
+it while recording, and it adds no flush. A `.raw` that a begin opened is
+never removed or restored: an overwrite that opened it has emptied it, as
+asked.
+
+**Alternatives:** Keeping the index at most one write behind the `.raw`,
+by writing the index's buffer before each write of the `.raw`'s, would close
+LT-5 for a crash but costs an extra write each time. Opening the `.raw` first
+under Refuse would avoid the lone index, but a failure to open the index
+would then follow a change to the recording.
+
+**Consequences:** A failed begin can be retried without any cleanup by hand.
+A run with timestamps off no longer leaves an index that describes bytes
+that are gone. A reader of an index after a crash must allow for bytes past
+its last entry that have no timestamp of their own.
 
 ## Open questions
 

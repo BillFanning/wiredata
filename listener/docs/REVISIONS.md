@@ -12,6 +12,12 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-08) — the window shows unsaved changes:
+
+- **§67.** The window names the current profile and marks it when a Save
+  would write something other than the profile as last loaded or saved. New
+  asks before clearing the workspace only when it has such changes.
+
 Revision note (2026-12-08) — a running Channel cannot be renamed:
 
 - **§6.** A Channel can be renamed only while it is Stopped. A Faulted

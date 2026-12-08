@@ -268,24 +268,60 @@ impl RawFileRecorder {
         timestamps: bool,
         keep: &Keep,
     ) -> Result<Self, RecordError> {
-        // Sidecar BEFORE the main destination: opening can create/truncate,
-        // so the fallible pair must touch the derived artifact first — a
-        // failed begin must never have modified the main recording (the
-        // precious one). The inverse edge (main open fails after the sidecar
-        // truncated) only costs the derived `.idx`.
+        // A begin that fails leaves both files as it found them (ADR-101).
+        // The index opens first, so if it cannot, the `.raw` is untouched.
+        // It is truncated only once the `.raw` has opened, and if the `.raw`
+        // cannot open, an index this begin created is removed.
+        let index = sidecar_path(path);
         let mut open_note = None;
-        let sidecar = if timestamps {
-            let index = sidecar_path(path);
+        let mut sidecar = None;
+        let mut created = false;
+        if timestamps {
             // Appending continues an index an interrupted run may have left
-            // damaged; repair it against the `.raw` first (§57).
+            // damaged; repair it against the `.raw` first (§57). Repair
+            // removes only lines that were already wrong.
             if policy == OverwritePolicy::AppendIfExists {
                 open_note = repair_index(&index, path, INDEX_REPAIR_WINDOW, keep).await?;
             }
-            Some(physical::open(&index, policy, keep).await?)
-        } else {
-            None
+            let (file, made) = physical::open_sidecar(&index, policy, keep).await?;
+            sidecar = Some(file);
+            created = made;
+        }
+        let file = match physical::open(path, policy, keep).await {
+            Ok(file) => file,
+            Err(error) => {
+                if created {
+                    // Closed before it is removed: a removal holds the lane,
+                    // so the close queued by this drop has run by then.
+                    drop(sidecar);
+                    // The open's failure is the one to report; a removal
+                    // that fails leaves a lone index segment numbering skips.
+                    let _ = physical::remove(&index, keep).await;
+                }
+                return Err(error);
+            }
         };
-        let file = physical::open(path, policy, keep).await?;
+        if let Some(sidecar) = sidecar
+            .as_mut()
+            .filter(|_| policy == OverwritePolicy::Overwrite)
+        {
+            sidecar.truncate().await?;
+        }
+        if !timestamps {
+            // An index from an earlier run with timestamps on (§57): an
+            // overwrite emptied the bytes it described, and an append keeps
+            // them, so it stays, but the bytes added now have no timestamp.
+            match policy {
+                OverwritePolicy::Overwrite => physical::remove(&index, keep).await?,
+                OverwritePolicy::AppendIfExists if physical::exists(&index, keep).await? => {
+                    open_note = Some(format!(
+                        "it stops at byte {}, so bytes recorded now have no timestamp",
+                        file.opened_len()
+                    ));
+                }
+                _ => {}
+            }
+        }
         // Start counting from wherever this recording's first byte will land,
         // which under `AppendIfExists` (§55) is the end of what is already
         // there. Taken from the opened file rather than branched on the policy:
@@ -320,9 +356,10 @@ impl RawRecorder for RawFileRecorder {
     async fn write_chunk(&mut self, chunk: &ReceivedData) -> Result<(), RecordError> {
         let bytes = &chunk.payload[..];
         let offset = self.stream_offset;
-        // Bytes before their index line (§57): an interrupted write then leaves
-        // bytes the index does not describe, never an index entry pointing past
-        // the end of the `.raw`.
+        // Bytes before their index line (§57). The two buffers reach the disk
+        // independently, so after a crash either file can run past the other:
+        // repair trims index entries past the end of the `.raw`, but cannot
+        // see bytes past the last entry (a stated limit, ADR-101).
         self.file.write_all(bytes).await?;
         self.stream_offset += bytes.len() as u64;
         if let Some(sidecar) = &mut self.sidecar {
@@ -840,5 +877,144 @@ mod tests {
         );
         let _ = tokio::fs::remove_file(&raw).await;
         let _ = tokio::fs::remove_file(&index).await;
+    }
+
+    /// A `.raw` path no policy can open for writing, on any OS: a folder.
+    fn unopenable_raw(tag: &str) -> PathBuf {
+        let path = temp_path(tag);
+        std::fs::create_dir(&path).unwrap();
+        path
+    }
+
+    fn cleanup(path: &Path) {
+        let _ = std::fs::remove_dir(path);
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(sidecar_path(path));
+    }
+
+    /// ADR-101: Refuse over an existing `.raw` fails, changes nothing in it,
+    /// and leaves no index the begin created.
+    #[tokio::test]
+    async fn refuse_over_an_existing_raw_leaves_it_and_no_index() {
+        let path = temp_path("refuse-pair");
+        std::fs::write(&path, b"precious").unwrap();
+        let result =
+            RawFileRecorder::open(&path, OverwritePolicy::Refuse, true, &Keep::for_test()).await;
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"precious");
+        assert!(
+            !sidecar_path(&path).exists(),
+            "the index this begin created is removed"
+        );
+        cleanup(&path);
+    }
+
+    /// ADR-101: an overwrite whose `.raw` cannot open leaves an existing
+    /// index whole, rather than truncating it for a recording never touched.
+    #[tokio::test]
+    async fn a_failed_overwrite_leaves_an_existing_index_as_it_was() {
+        let path = unopenable_raw("overwrite-keeps-index");
+        std::fs::write(sidecar_path(&path), b"0,1\n3,2\n").unwrap();
+        let result =
+            RawFileRecorder::open(&path, OverwritePolicy::Overwrite, true, &Keep::for_test()).await;
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(sidecar_path(&path)).unwrap(), b"0,1\n3,2\n");
+        cleanup(&path);
+    }
+
+    /// ADR-101: an append whose `.raw` cannot open leaves a whole index as
+    /// it was. (Repair runs first, but a whole index has nothing to repair.)
+    #[tokio::test]
+    async fn a_failed_append_leaves_a_whole_index_as_it_was() {
+        let path = unopenable_raw("append-keeps-index");
+        std::fs::write(sidecar_path(&path), b"").unwrap();
+        let result = RawFileRecorder::open(
+            &path,
+            OverwritePolicy::AppendIfExists,
+            true,
+            &Keep::for_test(),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(
+            sidecar_path(&path).exists(),
+            "an index that was there before the begin stays"
+        );
+        assert_eq!(std::fs::read(sidecar_path(&path)).unwrap(), b"");
+        cleanup(&path);
+    }
+
+    /// ADR-101 (LT-9): under every policy, a begin whose `.raw` cannot open
+    /// removes the index it created, so no lone `.idx` is left behind.
+    #[tokio::test]
+    async fn a_failed_begin_removes_the_index_it_created() {
+        for policy in [
+            OverwritePolicy::Refuse,
+            OverwritePolicy::Overwrite,
+            OverwritePolicy::AppendIfExists,
+        ] {
+            let path = unopenable_raw("created-index");
+            let result = RawFileRecorder::open(&path, policy, true, &Keep::for_test()).await;
+            assert!(result.is_err(), "{policy:?}");
+            assert!(!sidecar_path(&path).exists(), "{policy:?}");
+            cleanup(&path);
+        }
+    }
+
+    /// LT-6: with timestamps off, an overwrite empties the `.raw`, so an
+    /// index of its old bytes would describe bytes that are gone.
+    #[tokio::test]
+    async fn an_overwrite_without_timestamps_removes_the_stale_index() {
+        let path = temp_path("overwrite-stale");
+        std::fs::write(&path, b"old bytes").unwrap();
+        std::fs::write(sidecar_path(&path), b"0,1\n4,2\n").unwrap();
+        let mut recorder =
+            RawFileRecorder::open(&path, OverwritePolicy::Overwrite, false, &Keep::for_test())
+                .await
+                .unwrap();
+        assert_eq!(recorder.take_open_note(), None);
+        drop(recorder);
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        assert!(!sidecar_path(&path).exists());
+        cleanup(&path);
+    }
+
+    /// LT-6: with timestamps off, an append keeps the index — it still
+    /// describes the earlier bytes — and says the new bytes have none.
+    #[tokio::test]
+    async fn an_append_without_timestamps_keeps_the_index_and_says_so() {
+        let path = temp_path("append-untimed");
+        std::fs::write(&path, b"ABCDE").unwrap();
+        std::fs::write(sidecar_path(&path), b"0,1\n3,2\n").unwrap();
+        let mut recorder = RawFileRecorder::open(
+            &path,
+            OverwritePolicy::AppendIfExists,
+            false,
+            &Keep::for_test(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            recorder.take_open_note().as_deref(),
+            Some("it stops at byte 5, so bytes recorded now have no timestamp")
+        );
+        recorder.write_chunk(&chunk(b"FG")).await.unwrap();
+        recorder.finalize().await.unwrap();
+        drop(recorder);
+        assert_eq!(std::fs::read(&path).unwrap(), b"ABCDEFG");
+        assert_eq!(std::fs::read(sidecar_path(&path)).unwrap(), b"0,1\n3,2\n");
+        cleanup(&path);
+    }
+
+    /// The limit §57 states (LT-5), recorded rather than guaranteed: an index
+    /// that stops short of the `.raw` with no damaged line to show where
+    /// its last block ended looks whole, so the bytes past it are not
+    /// reported. This proves only that repair claims nothing it cannot see.
+    #[test]
+    fn an_index_short_of_the_raw_with_no_damage_reports_nothing() {
+        let repair = plan_index_repair(b"0,10\n3,20\n", 1000);
+        assert_eq!(repair.keep, 10);
+        assert_eq!(repair.unindexed_tail, 0);
+        assert_eq!(repair.describe(), None);
     }
 }
