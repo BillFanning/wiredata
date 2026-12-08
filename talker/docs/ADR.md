@@ -3424,6 +3424,36 @@ colour.
 **Consequences:** Every line that wants attention reads in the text colour, and
 says so with a ⚠ a colour-blind reader can see.
 
+## ADR-086 — A channel is renamed only while it is stopped
+
+**Status:** Accepted 2026-12-08. Matches listener (listener ADR-089,
+correction of 2026-12-08).
+
+**Context:** A channel's log lines, and its thread's name, use the label frozen
+when it starts. A rename while it ran changed the channel list and the detail
+pane at once, so the window named the channel one way and its log another until
+the next start (seen in a hand check). Listener had the same split, with its
+recordings, and now refuses a rename while a run holds the name.
+
+**Decision:** The Name box can be edited only while the channel is stopped. While
+it is waiting for its previous run, opening, retrying or running, the box is
+greyed out and its hover says to stop the channel to rename it.
+
+**Boundary:** Names stay cosmetic: channels are positional, an empty name falls
+back to "Channel N", and duplicates are still allowed and flagged. A profile's
+names are not checked on load.
+
+**Alternatives considered:**
+
+- **Show the start name beside the new one while running:** two names for one
+  channel, where a rename while running changed nothing in the log until the
+  next start anyway.
+- **Make the name a pending change applied by Apply & Restart:** a second way
+  to change a name, for a label.
+
+**Consequences:** The window and the log always name a running channel the same
+way, in both programs.
+
 ## Open questions
 
 The following decisions are deferred until the relevant module is written. They are recorded here so they are not forgotten and so the eventual decision (in a future ADR or commit) can reference the context.

@@ -1,14 +1,13 @@
 # Talker — Program Specification
-**Version:** 2.6.11
+**Version:** 2.6.12
 **Language:** Rust
 **Target Platforms:** Windows, macOS, Linux
 
-Revision note (2026-12-07) — choosing a UDP destination, and an empty window at launch:
+Revision note (2026-12-08) — a running channel cannot be renamed:
 
-- **§4.1** — in the window, a Unicast or Broadcast destination can be chosen
-  from this computer's addresses as well as typed.
-- **§3** — the window opens with an empty profile, not the last one. Recent
-  profiles stay one click away under **Profile**.
+- **§2.4** — a channel can be renamed only while it is stopped. A running
+  channel's log lines carry the name it started under, so the window never
+  names it differently from its log (ADR-086).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -151,7 +150,9 @@ Channels can be added, renamed, reconfigured, removed, started, and stopped
 independently at runtime. `+ Add` chooses a channel's transport kind; normal
 configuration edits only that kind's parameters, matching listener's model. Channel
 names are cosmetic (channels are positional); empty names fall back to "Channel N",
-and duplicate names are allowed but flagged inline.
+and duplicate names are allowed but flagged inline. A channel can be renamed only
+while it is stopped: a running channel's log lines carry the name it started
+under (ADR-086).
 
 #### Communication
 

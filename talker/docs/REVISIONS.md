@@ -13,6 +13,15 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-07) — choosing a UDP destination, and an empty window at launch:
+
+- **§4.1** — in the window, a Unicast or Broadcast destination can be chosen
+  from this computer's addresses as well as typed.
+- **§3** — the window opens with an empty profile, not the last one. Recent
+  profiles stay one click away under **Profile**.
+
+---
+
 ## Specification
 
 Revision note (2026-12-01) — colour on the symbol:

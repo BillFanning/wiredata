@@ -49,6 +49,19 @@ use super::diagnostics::*;
 
 /// The per-message breakdown: one row per message, with what it suffered and
 /// what it cost the others side by side (ADR-045).
+/// Why the Name box is greyed out while a channel is not stopped (ADR-086).
+const NAME_LOCKED: Hover = Hover::new(
+    "Stop this channel to rename it.
+
+     Its log lines carry the name it started under.",
+);
+
+/// Whether a channel in `phase` can be renamed: only while stopped, since a
+/// run's log lines carry the name it started under (ADR-086).
+fn renamable(phase: ChannelPhase) -> bool {
+    phase == ChannelPhase::Stopped
+}
+
 fn show_per_message_table(ui: &mut egui::Ui, rows: &[MessageRow]) {
     egui::Grid::new("per_message_grid")
         .num_columns(7)
@@ -287,16 +300,22 @@ impl TalkerApp {
         // name + label.
         ui.horizontal(|ui| {
             glyphs::paint_glyph(ui, glyph, glyphs::glyph_size(glyph), glyph_color);
-            // Editable display name (cosmetic — channels are positional).
-            // The hint shows the positional fallback the list uses when the
-            // name is empty.
+            // Editable display name (cosmetic — channels are positional),
+            // only while stopped: a run's log lines carry the name it started
+            // under (ADR-086). The hint shows the positional fallback the
+            // list uses when the name is empty.
             let hint = format!("Channel {}", i + 1);
-            let name_r = ui.add(
+            let name_r = ui.add_enabled(
+                renamable(phase),
                 egui::TextEdit::singleline(&mut self.conn_drafts[i].name)
                     .id_salt("channel_name")
                     .desired_width(140.0)
                     .hint_text(hint),
             );
+            let name_r = name_r.on_disabled_hover_ui(|ui| {
+                ui.set_max_width(ui.spacing().tooltip_width);
+                ui.label(NAME_LOCKED.layout(ui.style()));
+            });
             if name_r.changed() {
                 self.dirty = true;
             }
@@ -2095,6 +2114,20 @@ fn udp_bind_hint(open_failure: bool, kind: ConnKind, error: &str) -> Option<&'st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-086: the Name box opens only for a stopped channel.
+    #[test]
+    fn only_a_stopped_channel_can_be_renamed() {
+        assert!(renamable(ChannelPhase::Stopped));
+        for phase in [
+            ChannelPhase::WaitingForPrevious,
+            ChannelPhase::Opening,
+            ChannelPhase::Retrying,
+            ChannelPhase::Running,
+        ] {
+            assert!(!renamable(phase), "{phase:?}");
+        }
+    }
 
     /// TD-9: only a message that will fire reads "Active".
     #[test]
