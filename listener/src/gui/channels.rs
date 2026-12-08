@@ -135,6 +135,22 @@ impl ListenerApp {
                 }
             });
         });
+        // The current profile and its unsaved marker, as in talker.
+        let name = self
+            .current_profile_path
+            .as_deref()
+            .and_then(|path| path.file_stem())
+            .map_or_else(
+                || "(unsaved profile)".to_owned(),
+                |stem| stem.to_string_lossy().into_owned(),
+            );
+        let marker = if self.state.unsaved() { " *" } else { "" };
+        ui.label(egui::RichText::new(format!("{name}{marker}")).weak())
+            .on_hover(&Hover::new(
+                "The loaded profile. A * after its name means unsaved changes.\n\n\
+                 Profile \u{2192} Save writes them. To rename the profile, save it to \
+                 a new file with Profile \u{2192} Save As\u{2026}.",
+            ));
         // The last Save/Load outcome (e.g. "Saved foo.toml" or an error), if any.
         if let Some(status) = self.state.workspace_status() {
             ui.label(egui::RichText::new(status).weak());
@@ -356,14 +372,19 @@ impl ListenerApp {
     /// anything would be lost — and this removes every channel, running ones
     /// included. Uses the same native dialog as talker's New.
     pub(super) fn new_profile(&mut self) {
-        let confirmed = rfd::MessageDialog::new()
-            .set_title("New Profile")
-            .set_description("Remove all channels and start a new profile?")
-            .set_buttons(rfd::MessageButtons::OkCancel)
-            .show()
-            == rfd::MessageDialogResult::Ok;
-        if !confirmed {
-            return;
+        // Asks only when something would be lost (§67).
+        if self.state.unsaved() {
+            let confirmed = rfd::MessageDialog::new()
+                .set_title("New Profile")
+                .set_description(
+                    "Remove all channels and start a new profile? Unsaved changes will be lost.",
+                )
+                .set_buttons(rfd::MessageButtons::OkCancel)
+                .show()
+                == rfd::MessageDialogResult::Ok;
+            if !confirmed {
+                return;
+            }
         }
         self.current_profile_path = None;
         self.state.clear_workspace_status();

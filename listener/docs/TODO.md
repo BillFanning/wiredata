@@ -12,14 +12,6 @@ again. Remove an item when it is done: the commit says what changed.
 
 ## Features
 
-- [ ] **Show when the profile has unsaved changes.** Asked for 2026-12-07:
-  talker's channel-list header shows the profile's name, "(unsaved profile)"
-  before its first save, and ` *` after an unsaved change. Listener tracks no
-  dirty flag (see `new_profile` in `gui::channels`, which always confirms for
-  that reason), so it needs one, set by every edit Save would write and
-  cleared by Save and load. New could then confirm only when something would
-  be lost.
-
 - [ ] **Check Windows logoff while a serial port is slow to open, by hand
   (ADR-049, ADR-052).** While the CLI is still opening a slow serial port, a
   Windows logoff should stop it and finalize the recordings already running.

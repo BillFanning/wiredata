@@ -12,6 +12,15 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-08) — a running Channel cannot be renamed:
+
+- **§6.** A Channel can be renamed only while it is Stopped. A Faulted
+  Channel keeps its run until it is stopped. At any other time a rename is
+  refused with the reason. A running Channel's name is
+  therefore always the name its recordings, their lock and its log lines carry.
+
+---
+
 Revision note (2026-12-06) — a Stop takes effect at once, and blocked work is
 bounded:
 

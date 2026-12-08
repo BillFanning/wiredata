@@ -227,6 +227,10 @@ pub enum UiUpdate {
     StreamDelta(ChannelId, Box<StreamDelta>),
     /// The workspace was saved to a profile file (the path, for a confirmation).
     ProfileSaved(std::path::PathBuf),
+    /// Whether a Save would write something other than the profile as last
+    /// loaded or saved (§67). Checked every poll round and sent when it
+    /// changes; a dropped one is sent again the next round.
+    Unsaved(bool),
     /// A profile was loaded (its name); the channel set has been replaced via the
     /// preceding `ChannelRemoved`/`ChannelAdded` updates.
     ProfileLoaded(String),
@@ -295,6 +299,7 @@ impl UiUpdate {
             | Self::Stats(..)
             | Self::ControlLines(..)
             | Self::StreamDelta(..)
+            | Self::Unsaved(_)
             | Self::Linemon(
                 LinemonUpdate::Stream(_)
                 | LinemonUpdate::Snapshot(_)
@@ -744,6 +749,23 @@ enum StepDone {
     Profile(Box<ProfileDone>),
 }
 
+/// What a Save writes: each Channel's settings, in order, and the channels
+/// kept aside because they could not load (§67, §71).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct SavedForm {
+    channels: Vec<ChannelConfig>,
+    kept: Vec<KeptChannel>,
+}
+
+impl SavedForm {
+    fn of(profile: &Profile) -> Self {
+        Self {
+            channels: profile.channels.clone(),
+            kept: profile.kept.clone(),
+        }
+    }
+}
+
 /// Profile file work, run off the loop so a slow or hung disk or network share
 /// cannot hold the driver. One piece runs at a time, in the order the commands
 /// came; a command issued while one is outstanding waits behind it. The loop
@@ -782,7 +804,8 @@ type LoadedProfile = Result<(Profile, Vec<String>), String>;
 enum ProfileDone {
     Saved {
         path: std::path::PathBuf,
-        result: Result<(), String>,
+        /// What was written, or why nothing was.
+        result: Result<SavedForm, String>,
     },
     Loaded(LoadedProfile),
     Checked {
@@ -839,12 +862,14 @@ impl ProfileWork {
         match self {
             Self::Save { path, profile } => {
                 let saving = path.clone();
+                let written = SavedForm::of(&profile);
                 let result = run_blocking(move || {
                     hold();
                     profile.save(&saving).map_err(|err| err.to_string())
                 })
                 .await
-                .and_then(|saved| saved);
+                .and_then(|saved| saved)
+                .map(|()| written);
                 ProfileDone::Saved { path, result }
             }
             Self::Load { path } => ProfileDone::Loaded(
@@ -953,6 +978,11 @@ pub struct Driver {
     /// The loaded profile's channels that could not load, which a save writes
     /// back unchanged until they are removed (§71).
     kept: Vec<KeptChannel>,
+    /// What a Save would have written when the profile was last loaded or
+    /// saved; empty after New and at launch.
+    saved: SavedForm,
+    /// The unsaved flag the window last took, `None` until it took one.
+    unsaved_told: Option<bool>,
     events: Receiver<RuntimeEvent>,
     commands: CommandReceiver,
     /// The newest Stop sent for each Channel, and the newest Stop all: a
@@ -1023,6 +1053,8 @@ impl Driver {
         Self {
             listener,
             kept: Vec::new(),
+            saved: SavedForm::default(),
+            unsaved_told: None,
             events,
             commands,
             stopped_at: HashMap::new(),
@@ -1632,7 +1664,8 @@ impl Driver {
     fn land_profile(&mut self, done: ProfileDone) {
         match done {
             ProfileDone::Saved { path, result } => match result {
-                Ok(()) => {
+                Ok(written) => {
+                    self.saved = written;
                     self.push(UiUpdate::ProfileSaved(path));
                 }
                 Err(err) => {
@@ -1707,6 +1740,7 @@ impl Driver {
     fn run_workspace(&mut self, change: WorkspaceStep) {
         match change {
             WorkspaceStep::Clear => {
+                self.saved = SavedForm::default();
                 if !self.kept.is_empty() {
                     self.kept.clear();
                     self.push(UiUpdate::KeptChannels(Vec::new()));
@@ -1721,6 +1755,7 @@ impl Driver {
                 start,
             } => {
                 let added = self.register_profile(*profile, &warnings);
+                self.saved = self.saving_form();
                 if start {
                     for id in added {
                         self.queue(id, [Step::Start { report: true }]);
@@ -2101,16 +2136,35 @@ impl Driver {
     /// reported via `ProfileError`, not a panic.
     fn save_profile(&mut self, path: std::path::PathBuf) {
         let mut profile = Profile::new(profile_name_from_path(&path));
-        profile.channels = self
-            .channels
-            .iter()
-            .filter_map(|id| self.listener.config(*id).cloned())
-            .collect();
-        profile.kept = self.kept.clone();
+        let SavedForm { channels, kept } = self.saving_form();
+        profile.channels = channels;
+        profile.kept = kept;
         self.queue_profile(ProfileTurn::Run(ProfileWork::Save {
             path,
             profile: Box::new(profile),
         }));
+    }
+
+    /// What a Save would write now.
+    fn saving_form(&self) -> SavedForm {
+        SavedForm {
+            channels: self
+                .channels
+                .iter()
+                .filter_map(|id| self.listener.config(*id).cloned())
+                .collect(),
+            kept: self.kept.clone(),
+        }
+    }
+
+    /// Whether a Save would write something other than the profile as last
+    /// loaded or saved. Compares in place, without gathering a copy.
+    fn unsaved(&self) -> bool {
+        let configs = self
+            .channels
+            .iter()
+            .filter_map(|id| self.listener.config(*id));
+        !(configs.eq(self.saved.channels.iter()) && self.kept == self.saved.kept)
     }
 
     /// Queue profile file work as work of the command being handled.
@@ -2223,6 +2277,16 @@ impl Driver {
             .next_in_round(&ids, began, POLL_ROUND_LIMIT)
         {
             self.poll_channel(id).await;
+        }
+        self.tell_unsaved();
+    }
+
+    /// Tell the window whether the workspace is unsaved, when that changed
+    /// or the last telling was dropped, so an idle workspace sends nothing.
+    fn tell_unsaved(&mut self) {
+        let unsaved = self.unsaved();
+        if self.unsaved_told != Some(unsaved) && self.push(UiUpdate::Unsaved(unsaved)) {
+            self.unsaved_told = Some(unsaved);
         }
     }
 
@@ -4709,6 +4773,109 @@ mod tests {
 
         cmd_tx.send(UiCommand::Shutdown).await.unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+    }
+
+    /// §67: the driver says a profile is unsaved exactly when a Save would
+    /// write something other than the profile as last loaded or saved, so an
+    /// edit undone by hand clears it, and New and Load start saved. It says
+    /// so when that changes, and an idle workspace sends nothing.
+    #[tokio::test]
+    async fn unsaved_means_a_save_would_write_something_new() {
+        let (cmd_tx, cmd_rx) = command_lanes(16);
+        let (upd_tx, mut rx) = update_lanes(256);
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        let handle =
+            tokio::spawn(Driver::new(listener, events, cmd_rx, upd_tx, Box::new(|| {})).run());
+
+        /// What the window was last told, as it folds every update.
+        struct Told {
+            unsaved: Option<bool>,
+        }
+        impl Told {
+            fn take(&mut self, update: &UiUpdate) {
+                match update {
+                    UiUpdate::Unsaved(said) => self.unsaved = Some(*said),
+                    UiUpdate::ProfileError(why) => panic!("{why}"),
+                    _ => {}
+                }
+            }
+            /// The flag once several poll rounds pass with nothing new.
+            async fn settled(&mut self, rx: &mut UpdateReceiver) -> bool {
+                let end = tokio::time::Instant::now() + SNAPSHOT_INTERVAL * 5;
+                while let Ok(Some(update)) = tokio::time::timeout_at(end, rx.recv()).await {
+                    self.take(&update);
+                }
+                self.unsaved.expect("the driver said whether it is unsaved")
+            }
+            async fn added(&mut self, rx: &mut UpdateReceiver) -> ChannelId {
+                loop {
+                    let update = rx.recv().await.expect("the driver keeps running");
+                    self.take(&update);
+                    if let UiUpdate::ChannelAdded(id, ..) = update {
+                        return id;
+                    }
+                }
+            }
+        }
+        let mut told = Told { unsaved: None };
+
+        assert!(!told.settled(&mut rx).await, "an empty workspace at launch");
+        let mut config = udp_config(free_udp_port());
+        config.name = ChannelName::new("A");
+        cmd_tx
+            .send(UiCommand::AddChannel(Box::new(config.clone())))
+            .await
+            .unwrap();
+        let id = told.added(&mut rx).await;
+        assert!(told.settled(&mut rx).await, "an added channel");
+
+        let path = temp_profile_path();
+        cmd_tx
+            .send(UiCommand::SaveProfile(path.clone()))
+            .await
+            .unwrap();
+        assert!(!told.settled(&mut rx).await, "saved");
+
+        // A rename, and the same rename undone.
+        for (name, unsaved) in [("B", true), ("A", false)] {
+            cmd_tx
+                .send(UiCommand::Rename(id, ChannelName::new(name)))
+                .await
+                .unwrap();
+            assert_eq!(told.settled(&mut rx).await, unsaved, "renamed {name}");
+        }
+
+        // A commit of other settings.
+        let mut moved = config.clone();
+        if let InterfaceConfig::Udp(udp) = &mut moved.interface {
+            udp.port = free_udp_port();
+        }
+        cmd_tx
+            .send(UiCommand::CommitAndStart {
+                id,
+                config: Some(Box::new(moved)),
+                start: false,
+            })
+            .await
+            .unwrap();
+        assert!(told.settled(&mut rx).await, "a committed port");
+
+        cmd_tx.send(UiCommand::NewProfile).await.unwrap();
+        assert!(!told.settled(&mut rx).await, "after New");
+
+        cmd_tx
+            .send(UiCommand::LoadProfile(path.clone()))
+            .await
+            .unwrap();
+        let id = told.added(&mut rx).await;
+        assert!(!told.settled(&mut rx).await, "a loaded profile");
+        cmd_tx.send(UiCommand::RemoveChannel(id)).await.unwrap();
+        assert!(told.settled(&mut rx).await, "a removed channel");
+
+        cmd_tx.send(UiCommand::Shutdown).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        let _ = std::fs::remove_file(&path);
     }
 
     /// §6 and LL-3 through the window's path: a running channel's rename is

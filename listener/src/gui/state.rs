@@ -382,6 +382,9 @@ pub struct AppState {
     /// A transient workspace-level status line — the result of the last profile
     /// Save/Load (e.g. "Saved profile.toml" or an error). `None` until one happens.
     workspace_status: Option<String>,
+    /// Whether a Save would write something other than the profile as last
+    /// loaded or saved, as the driver last said (§67).
+    unsaved: bool,
     /// The loaded profile's channels that could not load: name and why.
     kept: Vec<(String, String)>,
     /// Resuming a registered profile on launch (ADR-045).
@@ -644,6 +647,7 @@ impl AppState {
                     );
                 }
             }
+            UiUpdate::Unsaved(unsaved) => self.unsaved = unsaved,
             UiUpdate::ProfileSaved(path) => {
                 let file = path
                     .file_name()
@@ -715,6 +719,11 @@ impl AppState {
     /// The loaded profile's channels that could not load: name and why.
     pub(crate) fn kept_channels(&self) -> &[(String, String)] {
         &self.kept
+    }
+
+    /// Whether the workspace has changes a Save would write (§67).
+    pub fn unsaved(&self) -> bool {
+        self.unsaved
     }
 
     /// The last profile Save/Load status line, if any (shown in the UI).
@@ -2048,6 +2057,18 @@ mod tests {
         state.apply(stats_with_state(id, ChannelState::Stopping, false));
         state.apply(stats_with_state(id, ChannelState::Stopped, false));
         assert!(state.channel(id).unwrap().renamable());
+    }
+
+    /// §67: the window holds what the driver last said about unsaved changes,
+    /// which decides the header's `*` and whether New asks first.
+    #[test]
+    fn the_window_keeps_the_drivers_unsaved_flag() {
+        let mut state = AppState::default();
+        assert!(!state.unsaved());
+        state.apply(UiUpdate::Unsaved(true));
+        assert!(state.unsaved());
+        state.apply(UiUpdate::Unsaved(false));
+        assert!(!state.unsaved());
     }
 
     /// A refused rename puts the kept name back and says why on the channel.

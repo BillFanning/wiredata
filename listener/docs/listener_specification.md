@@ -1,16 +1,15 @@
-# Listener Specification v2.7.1
+# Listener Specification v2.7.2
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-12-08) — a running Channel cannot be renamed:
+Revision note (2026-12-08) — the window shows unsaved changes:
 
-- **§6.** A Channel can be renamed only while it is Stopped. A Faulted
-  Channel keeps its run until it is stopped. At any other time a rename is
-  refused with the reason. A running Channel's name is
-  therefore always the name its recordings, their lock and its log lines carry.
+- **§67.** The window names the current profile and marks it when a Save
+  would write something other than the profile as last loaded or saved. New
+  asks before clearing the workspace only when it has such changes.
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -1537,6 +1536,16 @@ A Profile is a persisted collection of Listener configuration settings.
 A Profile represents a complete Listener workspace.
 
 Profiles shall not contain Runtime Objects.
+
+The GUI names the current profile under its channel list's header, or says
+"(unsaved profile)" before the first Save, and adds a `*` while the workspace
+has **unsaved changes**: while a Save would write something other than the
+profile as last loaded or saved. That is each Channel's applied settings, in
+order, and the channels kept aside because they could not load (§71); an edit
+not yet applied is not one, as Save does not write it. A change undone by
+hand is no longer unsaved. After New, and at launch, the empty workspace has
+none. New asks before it removes the Channels only when there are unsaved
+changes.
 
 ## 68. Profile Contents
 
