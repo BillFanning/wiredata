@@ -68,6 +68,9 @@ pub struct ChannelView {
     /// Updated on reconfigure.
     pub config: ChannelConfig,
     pub status: ChannelStatus,
+    /// Whether the latest snapshot or stats found the Channel Starting or
+    /// Stopping, which `status` does not show.
+    pub settling: bool,
     /// Total bytes received since start (the Stream-oriented liveness counter — §18,
     /// ADR-009; Stream Mode has no Message count). From the latest snapshot/stats.
     pub bytes_total: u64,
@@ -168,6 +171,13 @@ pub struct ChannelView {
 }
 
 impl ChannelView {
+    /// Whether the Channel can be renamed: only while it is Stopped (§6). A
+    /// rename sent in the moment before the runtime's state reaches the
+    /// window is refused there, and the kept name comes back.
+    pub fn renamable(&self) -> bool {
+        self.status == ChannelStatus::Stopped && !self.settling
+    }
+
     fn new(id: ChannelId, name: String, details: String, config: ChannelConfig) -> Self {
         let view_prefs = super::view_prefs::ViewPrefs::from_config(&config);
         Self {
@@ -177,6 +187,7 @@ impl ChannelView {
             config,
             view_prefs,
             status: ChannelStatus::Stopped,
+            settling: false,
             bytes_total: 0,
             bytes_per_sec: 0.0,
             info: 0,
@@ -842,6 +853,7 @@ fn reconcile_status(view: &mut ChannelView, state: ChannelState, reconnect_pendi
     if state != ChannelState::Running {
         view.control_lines = None;
     }
+    view.settling = matches!(state, ChannelState::Starting | ChannelState::Stopping);
     view.status = match state {
         ChannelState::Running => ChannelStatus::Running,
         ChannelState::Stopped => ChannelStatus::Stopped,
@@ -2010,6 +2022,32 @@ mod tests {
 
         state.clear_workspace_status();
         assert_eq!(state.workspace_status(), None, "New clears it");
+    }
+
+    /// §6: the Name box opens only for a Stopped channel, not one Starting,
+    /// Running, Faulted, Reconnecting or Stopping.
+    #[test]
+    fn only_a_stopped_channel_can_be_renamed() {
+        let mut state = AppState::default();
+        let id = ChannelId::new();
+        state.apply(added(id, "A", "UDP · test"));
+        assert!(state.channel(id).unwrap().renamable());
+        for (channel_state, reconnecting) in [
+            (ChannelState::Starting, false),
+            (ChannelState::Running, false),
+            (ChannelState::Stopping, false),
+            (ChannelState::Faulted, false),
+            (ChannelState::Faulted, true),
+        ] {
+            state.apply(stats_with_state(id, channel_state, reconnecting));
+            assert!(
+                !state.channel(id).unwrap().renamable(),
+                "{channel_state:?}, reconnecting: {reconnecting}"
+            );
+        }
+        state.apply(stats_with_state(id, ChannelState::Stopping, false));
+        state.apply(stats_with_state(id, ChannelState::Stopped, false));
+        assert!(state.channel(id).unwrap().renamable());
     }
 
     /// A refused rename puts the kept name back and says why on the channel.

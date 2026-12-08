@@ -3240,6 +3240,14 @@ refuses the same names a rename does, checked before a live Channel is stopped
 for it and again when it lands, and a refused rename puts the kept name back in
 the Name box too.
 
+**Correction (2026-12-08).** A running Channel kept the name it started under
+while a rename changed the name the window showed, so the window showed one
+name while the run recorded under another (seen in a hand check). Showing both
+was considered and dropped: a rename while running changed nothing until the
+next start anyway. A rename is now refused while a run holds the name, in the
+runtime and in the window. A Channel's name is then always its run's name, so
+the separate start-time name, and the rule keeping it taken, are removed.
+
 **Boundary:** Events stay advisory (ADR-006): they drive the live display, and
 nothing that must add up is counted from them. A Save may now wait for a slow
 open to land before it writes.

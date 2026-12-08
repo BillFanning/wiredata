@@ -94,7 +94,7 @@ pub enum UiCommand {
     /// Remove a channel from the runtime entirely (stops it first if live). Used to
     /// recover from a misconfigured channel (e.g. a bind conflict).
     RemoveChannel(ChannelId),
-    /// Rename a channel in place — instant, no restart (the name is a label only).
+    /// Rename a stopped channel (§6); a channel in any other state is refused.
     Rename(ChannelId, ChannelName),
     PauseDisplay(ChannelId),
     ResumeDisplay(ChannelId),
@@ -189,8 +189,8 @@ pub enum UiUpdate {
     /// A channel's configuration changed (§13): its new connection description and
     /// config, so the UI refreshes its editor and details.
     ChannelReconfigured(ChannelId, String, Box<ChannelConfig>),
-    /// A channel was renamed in place (§6) — its new display name. No restart and
-    /// no connection change, so only the label updates.
+    /// A channel was renamed (§6): its new display name. Only a stopped channel
+    /// is renamed, so nothing else changes.
     ChannelRenamed(ChannelId, String),
     /// A rename was refused (§6, LL-3): the name the channel keeps, and why.
     /// Apart from `ChannelRenamed`, which also echoes a rename that worked,
@@ -1969,17 +1969,13 @@ impl Driver {
                     self.push(UiUpdate::ChannelRenamed(id, name.as_str().to_string()));
                 }
                 // The window applied the name already; put the kept one back
-                // and say why (LL-3).
+                // and say why (§6, LL-3).
                 Err(error) => {
                     if let Some(kept) = self.listener.config(id).map(|c| c.name.to_string()) {
                         self.push(UiUpdate::RenameRefused(
                             id,
                             kept,
-                            format!(
-                                "the name \u{201C}{name}\u{201D} was not taken: {error}. A \
-                                 running channel keeps the name it started under for its \
-                                 recordings until it stops"
-                            ),
+                            format!("the name \u{201C}{name}\u{201D} was not taken: {error}"),
                         ));
                     }
                 }
@@ -4715,11 +4711,12 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
     }
 
-    /// LL-3 through the window's path: a running channel renamed away from
-    /// its start name keeps that name taken, so another channel's rename to
-    /// it is refused with the kept name put back.
+    /// §6 and LL-3 through the window's path: a running channel's rename is
+    /// refused, as is another channel's rename to a name in use, each with
+    /// the kept name put back; Apply & Restart with a new name still lands,
+    /// after its Stop.
     #[tokio::test]
-    async fn the_window_cannot_take_a_running_channels_start_name() {
+    async fn the_window_renames_only_a_stopped_channel_to_a_free_name() {
         let (cmd_tx, cmd_rx) = command_lanes(16);
         let (upd_tx, mut upd_rx) = update_lanes(64);
         let mut listener = Listener::with_default_capacities();
@@ -4766,22 +4763,25 @@ mod tests {
                 }
             }
         }
+        let refused = async |rx: &mut UpdateReceiver, want: ChannelId| loop {
+            if let UiUpdate::RenameRefused(id, kept, why) = next(rx).await {
+                if id == want {
+                    break (kept, why);
+                }
+            }
+        };
         cmd_tx
             .send(UiCommand::Rename(a_id, ChannelName::new("A1")))
             .await
             .unwrap();
+        let (kept, why) = refused(&mut upd_rx, a_id).await;
+        assert_eq!(kept, "A");
+        assert!(why.contains("only while it is stopped"), "{why}");
         cmd_tx
             .send(UiCommand::Rename(b_id, ChannelName::new("A")))
             .await
             .unwrap();
-        let kept = loop {
-            if let UiUpdate::RenameRefused(id, kept, _) = next(&mut upd_rx).await {
-                if id == b_id {
-                    break kept;
-                }
-            }
-        };
-        assert_eq!(kept, "B");
+        assert_eq!(refused(&mut upd_rx, b_id).await.0, "B");
 
         // A start carrying the refused name, as the Name box once kept it,
         // is refused too: the channel keeps its name and does not start.
@@ -4804,6 +4804,29 @@ mod tests {
                 UiUpdate::ChannelReconfigured(id, ..) if id == b_id => {
                     panic!("a taken name must not be committed")
                 }
+                _ => {}
+            }
+        }
+
+        // Apply & Restart stops the channel before its commit lands, so a
+        // new name goes through it.
+        let mut renamed = add("A2");
+        renamed.name = ChannelName::new("A2");
+        cmd_tx
+            .send(UiCommand::CommitAndStart {
+                id: a_id,
+                config: Some(Box::new(renamed)),
+                start: true,
+            })
+            .await
+            .unwrap();
+        loop {
+            match next(&mut upd_rx).await {
+                UiUpdate::ChannelReconfigured(id, _, config) if id == a_id => {
+                    assert_eq!(config.name.as_str(), "A2");
+                    break;
+                }
+                UiUpdate::ChannelError(id, why) if id == a_id => panic!("{why}"),
                 _ => {}
             }
         }

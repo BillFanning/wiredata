@@ -1,36 +1,16 @@
-# Listener Specification v2.7.0
+# Listener Specification v2.7.1
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-12-06) — a Stop takes effect at once, and blocked work is
-bounded:
+Revision note (2026-12-08) — a running Channel cannot be renamed:
 
-- **§8.2, §9.** A Stop during Starting withdraws the open: it may no longer
-  reach Running, and whatever it opens is closed. `Starting → Stopping` is a
-  permitted transition.
-- **§9.1.** A reconnect attempt reopens straight from Faulted, with no Stopped
-  between. A Stop, or turning reconnect off, withdraws an attempt for good.
-- **§99.** Stop, Stop all and Shutdown are never refused, however busy the
-  window's command queue is, and they cancel the Starts sent before them.
-- **§99.** Start all reports one result, in input order, with each Channel
-  started, failed or cancelled.
-- **§110.** A Stop has one deadline, which every wait inside it shares. The
-  runtime owns its outcome, so a caller that stops waiting loses nothing.
-- **§110.1 (new).** Work that may block is a fixed total, reserved when a
-  Channel starts: 256 units in all, 4 for a serial Channel and 3 for a UDP
-  Channel. A start that would not fit is refused, with the reason. The units,
-  and the Channel's hold on its port or address, return only when the last of
-  the run's work has ended, so a running Channel's port is refused to another
-  Channel.
-- **§110.1.** A file or port is always closed as part of its Channel's work,
-  never where it happens to be let go, and a recording reports finished only
-  once its files are closed.
-- **§113.** Shutdown also stops Channels still Starting and waits for Stops
-  already under way, within one deadline. An incomplete Stop earlier in the
-  session still makes the exit incomplete.
+- **§6.** A Channel can be renamed only while it is Stopped. A Faulted
+  Channel keeps its run until it is stopped. At any other time a rename is
+  refused with the reason. A running Channel's name is
+  therefore always the name its recordings, their lock and its log lines carry.
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -329,10 +309,12 @@ Channel Names are user configurable and shall be **unique** within a workspace
 (§71, ADR-014): the name appears in generated recording filenames (§59), so two
 Channels sharing a name could collide on a rotating recording destination.
 Uniqueness is enforced at add-channel, at rename, and on profile load. A
-running Channel keeps the name it started under for its recording files, their
-lock and its log lines until its next start, so that name stays taken until it
-stops: a rename to it is refused, and the window shows the kept name and why
-(ADR-089).
+Channel can be renamed only while it is Stopped. A Faulted Channel keeps its
+run until it is stopped. A run's recording
+files, their lock and its log lines carry the name it started under, so a
+rename at any other time is refused, and the window shows the kept name and
+why. In the window, the Name box can be edited only while the Channel is
+stopped (ADR-089).
 
 ## 7. Channel Kinds
 

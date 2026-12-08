@@ -702,10 +702,6 @@ struct ManagedChannel {
     faulted: Arc<AtomicBool>,
     /// Recording faults and gaps over every run of this Channel (LC-2).
     recording_faults: RecordingFaultTally,
-    /// The name the current run started under. Its pipeline keeps it for its
-    /// recording files, their lock and its log lines until the next start,
-    /// so another Channel may not take it while this one runs (LL-3).
-    run_name: Option<String>,
     /// The last status the running pipeline answered, served (restamped) when a
     /// later request times out, so a briefly slow pipeline does not make the
     /// counters jump back to the retained figures. Cleared when a new run
@@ -946,6 +942,13 @@ pub enum OrchestratorError {
     /// port or address, still holds it. Says which.
     #[error("{0}")]
     StillHeld(Holder),
+    /// A name change for a Channel that is not Stopped (§6); nothing was
+    /// changed.
+    #[error(
+        "a channel can be renamed only while it is stopped, because a run's \
+         recordings, their lock and its log lines carry the name it started under"
+    )]
+    RenameUntilStopped(ChannelId),
     /// The runs whose work has not all ended hold `outstanding` units, too
     /// many for this one to fit (`lifecycle::BLOCKED_WORK_LIMIT`).
     #[error("Could not start: Listener was already running as many channels as it can at once. Stop a channel, then start this one again.")]
@@ -1072,7 +1075,6 @@ impl Listener {
                 display_pause: None,
                 faulted: Arc::new(AtomicBool::new(false)),
                 recording_faults: RecordingFaultTally::default(),
-                run_name: None,
                 last_good: Mutex::new(LastGood::default()),
                 serial_control: None,
                 reconnect_state: None,
@@ -1610,7 +1612,6 @@ impl Listener {
         // on a spontaneous fault and `state()`/validation read it back.
         if let Some(channel) = self.channels.get_mut(&id) {
             channel.faulted = Arc::new(AtomicBool::new(false));
-            channel.run_name = Some(config.name.as_str().to_owned());
             channel.phase = Phase::Opening {
                 op,
                 withdrawn: Arc::clone(&withdrawn),
@@ -2265,6 +2266,7 @@ impl Listener {
         if !self.channels.contains_key(&id) {
             return Err(OrchestratorError::UnknownChannel(id));
         }
+        self.refuse_rename_unless_stopped(id, config.get().name.as_str())?;
         self.refuse_taken_name(id, config.get().name.as_str())?;
         let channel = self
             .channels
@@ -2275,20 +2277,17 @@ impl Listener {
         Ok(())
     }
 
-    /// Rename a Channel in place (§6), with no restart and no interface churn. A
-    /// queued pending config is renamed too, so applying it later does not revert
-    /// the name.
+    /// Rename a Channel (§6). A queued pending config is renamed too, so
+    /// applying it later does not revert the name.
     ///
-    /// A running Channel keeps the name it started under for its recording files,
-    /// their lock and its log lines until its next start (LL-3). So a rename is
-    /// refused when another Channel has the name, in its settings or as the name
-    /// its run started under: taking a running Channel's old name would make the
-    /// new owner's recording collide with the files and lock that run still holds.
+    /// Refused unless the Channel is Stopped, and when another Channel has the
+    /// name (§6, LL-3).
     pub fn rename(
         &mut self,
         id: ChannelId,
         name: crate::core::ChannelName,
     ) -> Result<(), OrchestratorError> {
+        self.refuse_rename_unless_stopped(id, name.as_str())?;
         self.refuse_taken_name(id, name.as_str())?;
         self.publish_checked(id, |config| config.name = name.clone())?;
         let channel = self
@@ -2301,21 +2300,37 @@ impl Listener {
         Ok(())
     }
 
-    /// Refuse `name` for Channel `id` when another Channel has it, in its
-    /// settings or as the name its run started under (LL-3). Every path that
-    /// sets a name goes through this: a rename, and a commit of whole settings,
-    /// which a Start, Apply & Restart or Start all carries; a commit once set
-    /// a name a rename had just refused.
+    /// Refuse a change of Channel `id`'s name unless it is Stopped (§6). A
+    /// run's recording files, their lock and its log lines carry the name it
+    /// started under, and a Faulted Channel keeps its run until it is stopped,
+    /// so a Channel's name is always its run's. A change of capitals only is a
+    /// change: the files carry the exact name. A commit of whole settings
+    /// lands after the Stop that Apply & Restart makes first.
+    fn refuse_rename_unless_stopped(
+        &self,
+        id: ChannelId,
+        name: &str,
+    ) -> Result<(), OrchestratorError> {
+        let channel = self
+            .channels
+            .get(&id)
+            .ok_or(OrchestratorError::UnknownChannel(id))?;
+        if channel.config.name.as_str() != name
+            && channel.effective_state() != ChannelState::Stopped
+        {
+            return Err(OrchestratorError::RenameUntilStopped(id));
+        }
+        Ok(())
+    }
+
+    /// Refuse `name` for Channel `id` when another Channel has it (LL-3).
+    /// Every path that sets a name goes through this: a rename, and a commit
+    /// of whole settings, which a Start, Apply & Restart or Start all carries;
+    /// a commit once set a name a rename had just refused.
     pub fn refuse_taken_name(&self, id: ChannelId, name: &str) -> Result<(), OrchestratorError> {
         let wanted = crate::config::name_key(name);
         let taken = self.channels.iter().any(|(other, channel)| {
-            *other != id
-                && (crate::config::name_key(channel.config.name.as_str()) == wanted
-                    || channel
-                        .run_name
-                        .as_deref()
-                        .filter(|_| channel.handle.is_some())
-                        .is_some_and(|run| crate::config::name_key(run) == wanted))
+            *other != id && crate::config::name_key(channel.config.name.as_str()) == wanted
         });
         if taken {
             return Err(OrchestratorError::Invalid(vec![
@@ -4077,29 +4092,47 @@ mod tests {
         assert_eq!(listener.state(id), Some(ChannelState::Stopped));
     }
 
+    /// A name change waits for a Stop, by rename or by a commit of whole
+    /// settings, and a change of capitals only counts; the same name is not a
+    /// change, so a commit of other settings still lands.
     #[tokio::test]
-    async fn rename_takes_effect_immediately_without_restarting() {
+    async fn a_channel_is_renamed_only_while_stopped() {
+        let name = |text: &str| crate::core::ChannelName::new(text);
         let mut listener = Listener::with_default_capacities();
         let _ = listener.take_events();
-        let id = listener.add_channel(checked(udp_channel()));
+        let mut gps = udp_channel();
+        gps.name = name("GPS");
+        let id = listener.add_channel(checked(gps));
         listener.start(id).await.unwrap();
 
-        listener
-            .rename(id, crate::core::ChannelName::new("Bridge feed"))
-            .unwrap();
-        // The label changed and the channel kept Running — no coordinated restart.
-        assert_eq!(listener.config(id).unwrap().name.as_str(), "Bridge feed");
+        for wanted in ["Bridge", "gps"] {
+            assert!(matches!(
+                listener.rename(id, name(wanted)),
+                Err(OrchestratorError::RenameUntilStopped(_))
+            ));
+            let mut renamed = listener.config(id).unwrap().clone();
+            renamed.name = name(wanted);
+            assert!(matches!(
+                listener.commit_config(id, checked(renamed)),
+                Err(OrchestratorError::RenameUntilStopped(_))
+            ));
+        }
+        assert_eq!(listener.config(id).unwrap().name.as_str(), "GPS");
         assert_eq!(listener.state(id), Some(ChannelState::Running));
+        let same = listener.config(id).unwrap().clone();
+        listener.commit_config(id, checked(same)).unwrap();
 
+        listener.stop(id).await.unwrap();
+        listener.rename(id, name("Bridge")).unwrap();
+        assert_eq!(listener.config(id).unwrap().name.as_str(), "Bridge");
         listener.shutdown().await;
     }
 
-    /// LL-3: a running Channel records and logs under the name it started
-    /// with, so another Channel cannot take that name until it stops; the
-    /// rename was accepted, and the new owner's recording then hit the lock
-    /// the run still held.
+    /// LL-3: a name another Channel has is refused, capitals aside, by a
+    /// rename and by a commit of whole settings, as a Start's commit once did
+    /// not.
     #[tokio::test]
-    async fn a_running_channels_start_name_is_not_free_until_it_stops() {
+    async fn a_name_another_channel_has_is_refused() {
         let name = |text: &str| crate::core::ChannelName::new(text);
         let mut listener = Listener::with_default_capacities();
         let _ = listener.take_events();
@@ -4111,19 +4144,12 @@ mod tests {
         let other = listener.add_channel(checked(other));
         listener.start(gps).await.unwrap();
 
-        listener.rename(gps, name("Bridge")).unwrap();
         assert!(matches!(
             listener.rename(other, name("gps")),
             Err(OrchestratorError::Invalid(_))
         ));
         assert_eq!(listener.config(other).unwrap().name.as_str(), "Other");
-        assert!(
-            listener.rename(other, name("Bridge")).is_err(),
-            "a name another Channel has is refused"
-        );
 
-        // Whole settings carry a name too, and a commit of them refuses the
-        // same names a rename does, as a Start's commit once did not.
         let mut taking = listener.config(other).unwrap().clone();
         taking.name = name("gps");
         assert!(matches!(
@@ -4136,6 +4162,7 @@ mod tests {
         listener.commit_config(gps, checked(own)).unwrap();
 
         listener.stop(gps).await.unwrap();
+        listener.rename(gps, name("Bridge")).unwrap();
         listener.rename(other, name("GPS")).unwrap();
         listener.shutdown().await;
     }

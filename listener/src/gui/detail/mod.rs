@@ -572,7 +572,7 @@ impl ListenerApp {
         bytes_total: u64,
         bps: f64,
     ) {
-        // Name row: status glyph + editable name (renames live, §6).
+        // Name row: status glyph + name, editable only while stopped (§6).
         ui.horizontal(|ui| {
             // Painted into a fixed cell so the glyph never drives the row height.
             let (glyph, scale) = status_glyph(status);
@@ -587,15 +587,29 @@ impl ListenerApp {
                  characters named in the warning that appears, no space or dot at \
                  the end, and not a device name such as CON.",
             );
+            const NAME_LOCKED: Hover = Hover::new(
+                "Stop this channel to rename it.\n\n\
+                 Its recordings, their lock and its log lines carry the name it \
+                 started under.",
+            );
             ui.label(bold("Name")).on_hover(&NAME_HINT);
+            let renamable = self.state.channel(id).is_some_and(|v| v.renamable());
             let mut renamed = None;
             if let Some((_, config)) = &mut self.edit_draft {
                 let mut name = config.name.as_str().to_string();
-                if ui
-                    .add(egui::TextEdit::singleline(&mut name).desired_width(180.0))
-                    .on_hover(&NAME_HINT)
-                    .changed()
-                {
+                let response = ui.add_enabled(
+                    renamable,
+                    egui::TextEdit::singleline(&mut name).desired_width(180.0),
+                );
+                let response = if renamable {
+                    response.on_hover(&NAME_HINT)
+                } else {
+                    response.on_disabled_hover_ui(|ui| {
+                        ui.set_max_width(ui.spacing().tooltip_width);
+                        ui.label(NAME_LOCKED.layout(ui.style()));
+                    })
+                };
+                if response.changed() {
                     config.name = crate::core::ChannelName::new(name.clone());
                     renamed = Some(name);
                 }

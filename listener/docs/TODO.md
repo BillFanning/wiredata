@@ -12,13 +12,6 @@ again. Remove an item when it is done: the commit says what changed.
 
 ## Features
 
-- [ ] **A running channel's tab shows the name it is running under.** Asked
-  for 2026-12-07: renamed while running, a channel keeps its start name for
-  its recordings, log lines and lock until it stops (ADR-089), but its card in
-  the channel list shows the new name at once. The card should show the start
-  name while it runs (the runtime's `run_name`, which the window does not yet
-  receive), and say the new name takes effect at the next start.
-
 - [ ] **Show when the profile has unsaved changes.** Asked for 2026-12-07:
   talker's channel-list header shows the profile's name, "(unsaved profile)"
   before its first save, and ` *` after an unsaved change. Listener tracks no

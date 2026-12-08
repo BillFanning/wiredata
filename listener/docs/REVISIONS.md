@@ -12,6 +12,35 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-06) — a Stop takes effect at once, and blocked work is
+bounded:
+
+- **§8.2, §9.** A Stop during Starting withdraws the open: it may no longer
+  reach Running, and whatever it opens is closed. `Starting → Stopping` is a
+  permitted transition.
+- **§9.1.** A reconnect attempt reopens straight from Faulted, with no Stopped
+  between. A Stop, or turning reconnect off, withdraws an attempt for good.
+- **§99.** Stop, Stop all and Shutdown are never refused, however busy the
+  window's command queue is, and they cancel the Starts sent before them.
+- **§99.** Start all reports one result, in input order, with each Channel
+  started, failed or cancelled.
+- **§110.** A Stop has one deadline, which every wait inside it shares. The
+  runtime owns its outcome, so a caller that stops waiting loses nothing.
+- **§110.1 (new).** Work that may block is a fixed total, reserved when a
+  Channel starts: 256 units in all, 4 for a serial Channel and 3 for a UDP
+  Channel. A start that would not fit is refused, with the reason. The units,
+  and the Channel's hold on its port or address, return only when the last of
+  the run's work has ended, so a running Channel's port is refused to another
+  Channel.
+- **§110.1.** A file or port is always closed as part of its Channel's work,
+  never where it happens to be let go, and a recording reports finished only
+  once its files are closed.
+- **§113.** Shutdown also stops Channels still Starting and waits for Stops
+  already under way, within one deadline. An incomplete Stop earlier in the
+  session still makes the exit incomplete.
+
+---
+
 Revision note (2026-12-05) — a Stop that ends a gap which lost accepted
 bytes fails:
 
