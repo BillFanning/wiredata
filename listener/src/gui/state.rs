@@ -13,19 +13,15 @@ use crate::core::{
     ChannelId, ChannelState, MatchRuleId, RecordingState, RecordingTap, RuntimeEvent,
 };
 use crate::diagnostics::Diagnostic;
-use crate::runtime::{ChannelSnapshot, ReconnectProgress, RecordingStatus, TriggeredMatch};
+use crate::runtime::{ChannelSnapshot, ReconnectProgress, RecordingStatus};
 use crate::transport::SerialControlLines;
 
 use super::bind_scope::LocalAddresses;
 use super::bridge::UiUpdate;
 
-/// One inline Mark timestamp pinned to a view-space byte offset (§50.2), owned by
-/// the GUI. The snapshot's `matches` is a bounded **rolling window** (the runtime
-/// keeps the last 256 firings): deriving the on-screen splices from it directly
-/// made a timestamp vanish as soon as its firing aged out — visibly, on a paused
-/// view, where the bytes stay frozen while firings keep churning off-screen. So
-/// firings are folded into this per-channel list instead, which lives exactly as
-/// long as the annotated byte is in `stream_bytes`.
+/// One inline Mark pinned to a view-space byte offset (§50.2), owned by the
+/// GUI. Marks arrive with the stream bytes they belong to (ADR-102), and each
+/// lives exactly as long as its byte is in `stream_bytes`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamMark {
     /// Absolute view-space offset of the annotated byte
@@ -144,10 +140,9 @@ pub struct ChannelView {
     /// `view_prefs.scroll_buffer_bytes` — the same value the runtime retains.
     pub stream_bytes: std::collections::VecDeque<u8>,
     /// Inline Mark annotations pinned to the accumulated bytes (§50.2), sorted by
-    /// `offset` (the renderer needs ascending annotations). Folded from snapshot
-    /// firings by `merge_marks`; trimmed with the window;
-    /// cleared on restart. See [`StreamMark`] for why this outlives the
-    /// snapshot's bounded `matches` window.
+    /// `offset` (the renderer needs ascending annotations). Folded from each
+    /// stream delta by `merge_marks`; trimmed with the window; cleared on
+    /// restart.
     pub marks: Vec<StreamMark>,
     /// Bumped on every change to `marks` (merge, trim, clear). The stream-view
     /// row cache compares this before hashing the mark history, so an idle
@@ -235,22 +230,18 @@ impl ChannelView {
         self.stream_generation = None;
     }
 
-    /// Fold a snapshot's recent firings into the persistent mark list. The
-    /// snapshot window is bounded and rolling, so this must be **idempotent** (a
-    /// firing appears in many consecutive snapshots — dedup on `(offset,
-    /// rule_id, text)`, since one firing can carry a timestamp and a marker
-    /// line) and **additive** (a firing evicted from the window must not take
-    /// its on-screen marks with it). Marks without a view position
-    /// (paused-view bytes) contribute nothing.
-    fn merge_marks(&mut self, matches: &[TriggeredMatch]) {
+    /// Fold a stream delta's Mark annotations into the persistent mark list
+    /// (§50.2, ADR-102). A delta can repeat one already sent, so this is
+    /// **idempotent** — dedup on `(offset, rule_id, text)`, since one firing
+    /// can carry a timestamp and a marker line. Marks on bytes the window no
+    /// longer holds are dropped.
+    fn merge_marks(&mut self, marks: &[crate::runtime::ViewMark]) {
         let mut changed = false;
-        for (m, mark) in matches
-            .iter()
-            .flat_map(|m| m.marks.iter().map(move |mark| (m, mark)))
-        {
-            let Some(offset) = mark.view_offset else {
+        for mark in marks {
+            let offset = mark.offset;
+            if offset < self.stream_base_offset {
                 continue;
-            };
+            }
             // Sorted by offset: binary-search the equal-offset run for the dedup
             // check, and insert at its end to keep arrival order stable.
             let lo = self.marks.partition_point(|s| s.offset < offset);
@@ -260,7 +251,7 @@ impl ChannelView {
                 .count();
             if self.marks[lo..lo + run]
                 .iter()
-                .any(|s| s.rule_id == m.rule_id && s.text == mark.text)
+                .any(|s| s.rule_id == mark.rule_id && s.text == mark.text)
             {
                 continue;
             }
@@ -268,7 +259,7 @@ impl ChannelView {
                 lo + run,
                 StreamMark {
                     offset,
-                    rule_id: m.rule_id,
+                    rule_id: mark.rule_id,
                     before: mark.before,
                     text: mark.text.clone(),
                 },
@@ -596,9 +587,6 @@ impl AppState {
                     view.raw_recording_status = snapshot.raw_recording_status.clone();
                     view.reconnect = snapshot.reconnect;
                     view.display_recording_status = snapshot.display_recording_status.clone();
-                    // Pin this window's Mark annotations before the snapshot is
-                    // replaced — the snapshot's matches roll over, the pins stay.
-                    view.merge_marks(&snapshot.matches);
                     // Flatten+sort once per poll; the detail pane reads per frame.
                     view.sorted_diagnostics = Rc::new(snapshot.diagnostics.to_sorted_vec());
                     view.snapshot = Some(*snapshot);
@@ -645,6 +633,9 @@ impl AppState {
                         &delta.bytes,
                         delta.end_offset,
                     );
+                    // Marks travel with their bytes (ADR-102), so a window
+                    // keeps every one the runtime still holds.
+                    view.merge_marks(&delta.marks);
                 }
             }
             UiUpdate::Unsaved(unsaved) => self.unsaved = unsaved,
@@ -1582,6 +1573,7 @@ mod tests {
             base_offset: base,
             bytes: bytes.to_vec().into(),
             end_offset: end,
+            marks: Vec::new(),
         }
     }
 
@@ -1687,38 +1679,43 @@ mod tests {
         assert_eq!(view.stream_cursor, 13);
     }
 
-    fn mark_match(rule: MatchRuleId, view_offset: u64, text: &str) -> TriggeredMatch {
-        TriggeredMatch {
+    fn view_mark(rule: MatchRuleId, offset: u64, text: &str) -> crate::runtime::ViewMark {
+        crate::runtime::ViewMark {
+            offset,
             rule_id: rule,
-            byte_offset: Some(view_offset),
-            view_offset: Some(view_offset),
-            marks: vec![crate::runtime::snapshot::MarkRender {
-                text: text.into(),
-                before: true,
-                view_offset: Some(view_offset),
-            }],
+            before: true,
+            text: text.into(),
         }
     }
 
-    /// A firing that carries a timestamp and a marker line pins both, once
-    /// each however many snapshots repeat it.
+    /// A delta that carries `marks` with its bytes.
+    fn marked(base: u64, bytes: &[u8], end: u64, marks: Vec<crate::runtime::ViewMark>) -> UiUpdate {
+        let mut d = delta(base, bytes, end);
+        d.marks = marks;
+        UiUpdate::StreamDelta(ChannelId::new(), Box::new(d))
+    }
+
+    fn to(id: ChannelId, update: UiUpdate) -> UiUpdate {
+        match update {
+            UiUpdate::StreamDelta(_, d) => UiUpdate::StreamDelta(id, d),
+            other => other,
+        }
+    }
+
+    /// A firing that carries a timestamp and a marker line keeps both, once
+    /// each however many deltas repeat them.
     #[test]
-    fn every_mark_of_a_firing_is_pinned_once() {
+    fn every_mark_of_a_firing_is_kept_once() {
         let mut state = AppState::default();
         let id = ChannelId::new();
         state.apply(added(id, "udp", "UDP · test"));
-        state.apply(UiUpdate::StreamDelta(id, Box::new(delta(0, b"abcdef", 6))));
-
-        let mut matched = mark_match(MatchRuleId::new(), 2, "[12:00:00]");
-        matched.marks.push(crate::runtime::snapshot::MarkRender {
-            text: "\n\u{2039}MARK rule='r' offset=2\u{203a}\n".into(),
-            before: true,
-            view_offset: Some(2),
-        });
+        let rule = MatchRuleId::new();
+        let marks = vec![
+            view_mark(rule, 2, "[12:00:00]"),
+            view_mark(rule, 2, "\n\u{2039}MARK rule='r' offset=2\u{203a}\n"),
+        ];
         for _ in 0..2 {
-            let mut snap = snapshot_with(id, 6, 0.0, 0);
-            snap.matches = vec![matched.clone()];
-            state.apply(UiUpdate::Snapshot(id, Box::new(snap)));
+            state.apply(to(id, marked(0, b"abcdef", 6, marks.clone())));
         }
         let texts: Vec<&str> = state
             .channel(id)
@@ -1733,59 +1730,24 @@ mod tests {
         );
     }
 
+    /// LR-5: marks come with the bytes they belong to, not from the
+    /// snapshot's newest firings, so a channel selected late shows every
+    /// timestamp the runtime still holds, and a snapshot changes none.
     #[test]
-    fn marks_outlive_the_snapshot_match_window() {
-        // The runtime's recent-matches ring is bounded and rolling: while a view
-        // is paused, firings on invisible bytes churn the ring and evict the
-        // visible firings — which used to make their on-screen timestamps vanish.
-        // The GUI pins marks to its accumulated bytes, so the splice survives.
+    fn every_mark_a_delta_carries_reaches_the_view() {
         let mut state = AppState::default();
         let id = ChannelId::new();
         state.apply(added(id, "udp", "UDP · test"));
-        state.apply(UiUpdate::StreamDelta(id, Box::new(delta(0, b"abcdef", 6))));
-
         let rule = MatchRuleId::new();
-        let mut snap = snapshot_with(id, 6, 0.0, 0);
-        snap.matches = vec![mark_match(rule, 2, "[12:00:00]")];
-        state.apply(UiUpdate::Snapshot(id, Box::new(snap)));
-        assert_eq!(state.channel(id).unwrap().marks.len(), 1);
-
-        // Re-delivering the same firing (it stays in the window across polls)
-        // must not duplicate the pin.
-        let mut again = snapshot_with(id, 6, 0.0, 0);
-        again.matches = vec![mark_match(rule, 2, "[12:00:00]")];
-        state.apply(UiUpdate::Snapshot(id, Box::new(again)));
-        assert_eq!(
-            state.channel(id).unwrap().marks.len(),
-            1,
-            "idempotent merge"
-        );
-
-        // Next poll: the firing has rolled out of the snapshot window (empty
-        // matches) — the pinned mark stays with its byte.
+        let bytes = vec![b'$'; 1000];
+        let marks = (0..1000).map(|i| view_mark(rule, i, "[t]")).collect();
+        state.apply(to(id, marked(0, &bytes, 1000, marks)));
+        assert_eq!(state.channel(id).unwrap().marks.len(), 1000);
         state.apply(UiUpdate::Snapshot(
             id,
-            Box::new(snapshot_with(id, 6, 0.0, 0)),
+            Box::new(snapshot_with(id, 1000, 0.0, 0)),
         ));
-        let view = state.channel(id).unwrap();
-        assert_eq!(view.marks.len(), 1, "the mark outlives the rolling window");
-        assert_eq!(view.marks[0].offset, 2);
-    }
-
-    #[test]
-    fn mark_merge_uses_the_annotation_anchor_not_the_match_start() {
-        let mut state = AppState::default();
-        let id = ChannelId::new();
-        state.apply(added(id, "udp", "UDP · test"));
-        state.apply(UiUpdate::StreamDelta(id, Box::new(delta(0, b"xABCy", 5))));
-
-        let mut matched = mark_match(MatchRuleId::new(), 1, "[after]");
-        matched.marks[0].view_offset = Some(3);
-        let mut snapshot = snapshot_with(id, 5, 0.0, 0);
-        snapshot.matches = vec![matched];
-        state.apply(UiUpdate::Snapshot(id, Box::new(snapshot)));
-
-        assert_eq!(state.channel(id).unwrap().marks[0].offset, 3);
+        assert_eq!(state.channel(id).unwrap().marks.len(), 1000);
     }
 
     #[test]
@@ -1803,16 +1765,12 @@ mod tests {
         state.apply(UiUpdate::StreamDelta(id, Box::new(delta(6, b"gh", 8))));
         assert_eq!(state.channel(id).unwrap().marks_version, v0);
 
-        // A merged mark bumps; re-delivering the same firing (no-op merge) doesn't.
+        // A merged mark bumps; the same mark again (no-op merge) doesn't.
         let rule = MatchRuleId::new();
-        let mut snap = snapshot_with(id, 8, 0.0, 0);
-        snap.matches = vec![mark_match(rule, 2, "[t]")];
-        state.apply(UiUpdate::Snapshot(id, Box::new(snap)));
+        state.apply(to(id, marked(8, b"i", 9, vec![view_mark(rule, 2, "[t]")])));
         let v1 = state.channel(id).unwrap().marks_version;
         assert_ne!(v1, v0, "merge bumps");
-        let mut again = snapshot_with(id, 8, 0.0, 0);
-        again.matches = vec![mark_match(rule, 2, "[t]")];
-        state.apply(UiUpdate::Snapshot(id, Box::new(again)));
+        state.apply(to(id, marked(9, b"", 9, vec![view_mark(rule, 2, "[t]")])));
         assert_eq!(
             state.channel(id).unwrap().marks_version,
             v1,
@@ -1830,10 +1788,11 @@ mod tests {
         let mut state = AppState::default();
         let id = ChannelId::new();
         state.apply(added(id, "udp", "UDP · test"));
-        state.apply(UiUpdate::StreamDelta(id, Box::new(delta(0, b"abc", 3))));
-        let mut snap = snapshot_with(id, 3, 0.0, 0);
-        snap.matches = vec![mark_match(MatchRuleId::new(), 1, "[t]")];
-        state.apply(UiUpdate::Snapshot(id, Box::new(snap)));
+        let rule = MatchRuleId::new();
+        state.apply(to(
+            id,
+            marked(0, b"abc", 3, vec![view_mark(rule, 1, "[t]")]),
+        ));
         assert_eq!(state.channel(id).unwrap().marks.len(), 1);
 
         // An eviction reset (base jumped past our cursor) replaces the window;
@@ -1844,10 +1803,11 @@ mod tests {
             "trimmed with its byte"
         );
 
-        // A pinned mark in the new window is dropped by a restart, like the bytes.
-        let mut snap = snapshot_with(id, 13, 0.0, 0);
-        snap.matches = vec![mark_match(MatchRuleId::new(), 11, "[t]")];
-        state.apply(UiUpdate::Snapshot(id, Box::new(snap)));
+        // A mark in the new window is dropped by a restart, like the bytes.
+        state.apply(to(
+            id,
+            marked(13, b"w", 14, vec![view_mark(rule, 11, "[t]")]),
+        ));
         assert_eq!(state.channel(id).unwrap().marks.len(), 1);
         state.apply(UiUpdate::Event(RuntimeEvent::ChannelStarted(id)));
         assert!(

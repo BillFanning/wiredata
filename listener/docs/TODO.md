@@ -17,6 +17,11 @@ again. Remove an item when it is done: the commit says what changed.
   Windows logoff should stop it and finalize the recordings already running.
   An automated test covers the code path; this checks the real OS. Optional:
   do it when convenient.
+- [ ] **Check Mark placement on serial, by hand (§50.2 Placement, ADR-102).**
+  With a Display recording on and a Timestamp rule (Before) on `$GPGGA`, feed
+  NMEA over serial, where reads are short. Every `$GPGGA` line should have its
+  timestamp right before the `$`, in the view and in the `.disp` alike. The
+  split property test covers the logic; this checks a real port's reads.
 - [ ] **RS-422 and RS-485 (§14.5).** They follow RS-232; nothing is specific to
   them yet beyond the RTS line of §14.3.
 

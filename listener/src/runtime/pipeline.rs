@@ -17,7 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::matchrule::{FiredRule, MatchRuleSet};
-use super::snapshot::{MarkRender, TriggeredMatch};
+use super::release::{Anchor, Piece, Release, Released};
+use super::snapshot::{MarkRender, TriggeredMatch, ViewMark};
 
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::task::JoinSet;
@@ -58,25 +59,12 @@ use wiredata_ui::format::{compact_duration, thousands};
 use super::lifecycle::{Lane, Run};
 use super::queue::DropOldestQueue;
 
-/// An inline Mark annotation produced by a firing this chunk (§50.2): the
-/// **absolute** stream-space anchor (first match byte for `Before`, final byte for
-/// `After`), its placement around that byte, and already-formatted text. The
-/// pipeline rebases the anchor onto the current chunk for `.disp` and ships the
-/// same text to the snapshot for the live view.
-#[derive(Clone, Debug)]
-struct MarkAnnotation {
-    offset: u64,
-    before: bool,
-    text: String,
-}
-
-/// Rebase this chunk's Mark annotations (absolute offsets) onto within-chunk byte
-/// offsets for the `.disp` render. An anchor in a *prior* chunk (for example a
-/// `Before` annotation on a boundary-split match) cannot be spliced into this
-/// chunk's already-recorded text and is dropped from `.disp`; an `After` anchor on
-/// the completing byte still lands. Offsets past the chunk are ignored.
+/// Rebase the Mark annotations (absolute offsets) that fall on the bytes
+/// `chunk_offset..chunk_offset + chunk_len` onto offsets within them, for a
+/// render (§50.2). An annotation belongs to a span only if its byte is in
+/// it: one on the byte just past a Stop cut is not in the stopped span.
 fn render_annotations_for_chunk(
-    marks: &[MarkAnnotation],
+    marks: &[Anchor],
     chunk_offset: u64,
     chunk_len: usize,
 ) -> Vec<RenderAnnotation> {
@@ -84,7 +72,7 @@ fn render_annotations_for_chunk(
         .iter()
         .filter_map(|m| {
             let within = m.offset.checked_sub(chunk_offset)? as usize;
-            (within <= chunk_len).then(|| RenderAnnotation {
+            (within < chunk_len).then(|| RenderAnnotation {
                 offset: within,
                 placement: if m.before {
                     AnnotationPlacement::Before
@@ -356,6 +344,19 @@ pub struct ChannelPipeline {
     pending_record_controls: Vec<PendingRecord>,
     /// The read the queued `Record` actions fired in, when they fired in one.
     held_read: Option<HeldRead>,
+    /// Bytes not yet given to the view and the Display recording, because
+    /// they could still start a match that places something before it
+    /// (§50.2, ADR-102).
+    release: Release,
+    /// Whether this read lets go of every held byte: it fired a Pause.
+    release_now: bool,
+    /// The view offset the next read's first byte gets, counting bytes still
+    /// held: a byte's place in the view is fixed when it arrives.
+    view_assigned: u64,
+    /// The view's Mark annotations, oldest first, each with the view's end
+    /// when it was placed, so a delta sends those placed since its cursor
+    /// (ADR-102). Dropped with their bytes, and at most [`MAX_VIEW_MARKS`].
+    view_marks: VecDeque<(u64, ViewMark)>,
     /// Whether the warning for a read cut off at the firing limit has been
     /// recorded this run; later ones are counted only.
     match_limit_noted: bool,
@@ -452,8 +453,12 @@ struct HeldRead {
     /// The stream just before the read, ending at `offset`: the start of a
     /// trigger that began in an earlier read.
     before: Vec<u8>,
-    /// The read's Mark annotations, for the Display recording.
-    marks: Vec<MarkAnnotation>,
+    /// The Mark annotations on the bytes released with the read, for the
+    /// Display recording.
+    marks: Vec<Anchor>,
+    /// Where in `before` followed by the read the released bytes begin:
+    /// bytes an earlier read held come first (ADR-102).
+    display_start: usize,
     /// Whether the Raw recording waits for this read's actions.
     raw: bool,
     /// Whether the Display recording does.
@@ -535,6 +540,9 @@ const RETIRE_WAIT: Duration = Duration::from_secs(2);
 
 /// Bound on the retained recent-match log (§165) — generous but constant (§124).
 const RECENT_MATCHES_CAP: usize = 256;
+
+/// How many Mark annotations the view keeps, as the window does.
+const MAX_VIEW_MARKS: usize = 4096;
 static NEXT_STREAM_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 impl ChannelPipeline {
@@ -576,6 +584,10 @@ impl ChannelPipeline {
             recent_matches: DropOldestQueue::with_capacity(RECENT_MATCHES_CAP),
             pending_record_controls: Vec::new(),
             held_read: None,
+            release: Release::default(),
+            release_now: false,
+            view_assigned: 0,
+            view_marks: VecDeque::new(),
             match_limit_noted: false,
             retiring: JoinSet::new(),
             finalization_abandoned: false,
@@ -770,78 +782,38 @@ impl ChannelPipeline {
             }
         }
 
-        // 2. Stream scrollback (§87): keep the most recent bytes exactly as
-        // received — the wire, regardless of read-chunk boundaries. A byte ring,
-        // trimmed from the front. Honors the view's pause (§50): a paused
-        // view freezes its display while reception and recording keep going.
-        let bytes = &data.payload[..];
-        let view_paused = self.display_pause.is_paused();
-        if !view_paused {
-            if bytes.len() >= self.stream_cap {
-                // A single chunk already exceeds the cap: keep only its tail. Every
-                // currently-buffered byte plus the dropped prefix of this chunk is
-                // evicted; account for all of it in the absolute offset.
-                let dropped = self.stream_buf.len() as u64 + (bytes.len() - self.stream_cap) as u64;
-                self.stream_dropped += dropped;
-                self.stream_buf.clear();
-                self.stream_buf
-                    .extend(bytes[bytes.len() - self.stream_cap..].iter().copied());
-            } else {
-                self.stream_buf.extend(bytes.iter().copied());
-                let overflow = self.stream_buf.len().saturating_sub(self.stream_cap);
-                if overflow > 0 {
-                    self.stream_buf.drain(..overflow);
-                    self.stream_dropped += overflow as u64;
-                }
-            }
+        // 2. Where the read's bytes go in the view (§87): fixed now, since a
+        // paused view (§50) never takes bytes that arrived while it was
+        // paused, even once they are released.
+        let len = data.payload.len();
+        let view_base = (!self.display_pause.is_paused()).then_some(self.view_assigned);
+        if view_base.is_some() {
+            self.view_assigned += len as u64;
         }
 
-        // Where chunk[0] sits in **view (scrollback) space** after the append —
-        // the space `StreamDelta` offsets live in. `None` while the view is
-        // paused: those bytes never enter the view, so a firing on them has no
-        // view position (§50). Stream offsets (`chunk_offset`, from the activity
-        // total) count *every* byte, so the two spaces diverge after any pause;
-        // firings are translated so the live viewer's splice stays aligned.
-        let view_chunk_base = (!view_paused).then(|| self.stream_end_offset() - bytes.len() as u64);
-
-        // 3. Apply the firings **before** rendering for Display Recording, so
-        // a `Mark` timestamp can be spliced into this same chunk's `.disp`
-        // render.
-        let mark_annotations = if fired.is_empty() {
+        // 3. Apply the firings, placing their Mark annotations.
+        let marks = if fired.is_empty() {
             Vec::new()
         } else {
-            self.apply_fired_rules(fired, data.received_at, view_chunk_base, chunk_offset)
+            self.apply_fired_rules(fired, data.received_at, view_base, chunk_offset)
         };
 
-        // 4. Display Recording (§54, §58): render this chunk per recording view and
-        // record it — regardless of pause (pausing presentation never pauses
-        // recording). Non-blocking; a full queue gaps that recording only. Mark
-        // timestamps for this chunk are spliced inline at their within-chunk offset
-        // (§50.2) — the `.disp` mirrors what the live display shows, never `.raw`.
-        let channel_id = self.channel_id;
-        let chunk_marks =
-            render_annotations_for_chunk(&mark_annotations, chunk_offset, bytes.len());
-        if hold_display {
-            // Rendered and recorded once this read's `Record` actions apply.
-        } else if let Some(rec) = self.display_recorder.as_mut() {
-            // Streaming render (ADR-018): the concatenated .disp is the exact
-            // rendered stream — read boundaries leave no trace. Possibly
-            // empty (a chunk held back as an incomplete multi-byte tail).
-            // The chunk's arrival time rides in `pos`, so a rotating
-            // recording picks its period file from arrival, not write time
-            // (§59) — the two differ under a backlog.
-            let text = rec.renderer.render_chunk(bytes, &chunk_marks);
-            if !text.is_empty() {
-                rec.recording.try_record(
-                    RenderedOutput {
-                        channel_id,
-                        text,
-                        timestamp: Some(data.received_at),
-                    },
-                    pos,
-                );
-            }
-        }
+        // 4. Release the stream to the view and the Display recording
+        // (§50.2, ADR-102), all but the bytes that could still start a match
+        // placing something before it. A read whose `Record` actions drive
+        // the Display recording, or that fired a Pause, keeps nothing back.
+        let released_from = self.release.start(chunk_offset);
+        let keep = if hold_display || std::mem::take(&mut self.release_now) {
+            0
+        } else {
+            self.match_rules.before_hold(self.release.held_len() + len)
+        };
+        let released = self.release.take(
+            Piece::whole(Arc::clone(&data), chunk_offset, view_base),
+            marks,
+            keep,
+        );
+        let display_marks = self.deliver(released, !hold_display);
 
         if hold_raw || hold_display {
             let (carry_offset, mut before) = before;
@@ -850,11 +822,17 @@ impl ChannelPipeline {
             if carry_offset + before.len() as u64 != chunk_offset {
                 before.clear();
             }
+            // Bytes an earlier read held are released with this one, and
+            // are in the carry, which is never shorter than a hold.
+            let held = (chunk_offset - released_from) as usize;
+            debug_assert!(held <= before.len(), "a hold is inside the carry");
+            let display_start = before.len().saturating_sub(held);
             self.held_read = Some(HeldRead {
                 data: Arc::clone(&data),
                 offset: chunk_offset,
                 before,
-                marks: mark_annotations,
+                marks: display_marks,
+                display_start,
                 raw: hold_raw,
                 display: hold_display,
             });
@@ -1089,10 +1067,11 @@ impl ChannelPipeline {
         arrival: ChunkTime,
         view_base: Option<u64>,
         chunk_offset: u64,
-    ) -> Vec<MarkAnnotation> {
+    ) -> Vec<Anchor> {
         let mut annotations = Vec::new();
         for rule in fired {
             let byte_offset = rule.match_offset;
+            let rank = self.match_rules.rank(rule.id);
             // The match-start byte's position in view space (§50): stream offsets count
             // every received byte, but the view skips bytes that arrived while
             // paused, so the spaces diverge after any pause — translate here so the
@@ -1183,8 +1162,11 @@ impl ChannelPipeline {
                                 let anchor_view_offset = view_base.and_then(|base| {
                                     (base + anchor_offset).checked_sub(chunk_offset)
                                 });
-                                annotations.push(MarkAnnotation {
+                                annotations.push(Anchor {
                                     offset: anchor_offset,
+                                    start: offset,
+                                    rank,
+                                    rule_id: rule.id,
                                     before,
                                     text: text.clone(),
                                 });
@@ -1197,18 +1179,21 @@ impl ChannelPipeline {
                         }
                     }
                     // A bare Mark in a read is placed before its match, like
-                    // a Before timestamp, so it goes wherever the read's
+                    // a Before timestamp, so it goes wherever the match's
                     // bytes go: into the same recording span, in order. A
-                    // match that began in an earlier read is marked at the
-                    // start of this one, since that read is already recorded.
-                    // The view gets the same line at the same byte.
+                    // match whose first byte was already released is marked
+                    // at the start of this read instead (ADR-102). The view
+                    // gets the same line at the same byte.
                     MatchAction::Mark { timestamp: None } => {
                         let text = mark_line(&rule.name, byte_offset);
                         match byte_offset {
                             Some(start) => {
                                 let anchor = start.max(chunk_offset);
-                                annotations.push(MarkAnnotation {
-                                    offset: anchor,
+                                annotations.push(Anchor {
+                                    offset: start,
+                                    start,
+                                    rank,
+                                    rule_id: rule.id,
                                     before: true,
                                     text: text.clone(),
                                 });
@@ -1225,17 +1210,30 @@ impl ChannelPipeline {
                             None => {
                                 self.write_mark(&text);
                                 let view_end = self.stream_end_offset();
+                                let view_offset = (!self.display_pause.is_paused())
+                                    .then(|| view_end.checked_sub(1))
+                                    .flatten();
+                                if let Some(offset) = view_offset {
+                                    self.place_view_mark(ViewMark {
+                                        offset,
+                                        rule_id: rule.id,
+                                        before: false,
+                                        text: text.clone(),
+                                    });
+                                }
                                 marks.push(MarkRender {
                                     text,
                                     before: false,
-                                    view_offset: (!self.display_pause.is_paused())
-                                        .then(|| view_end.checked_sub(1))
-                                        .flatten(),
+                                    view_offset,
                                 });
                             }
                         }
                     }
-                    MatchAction::PauseDisplay {} => self.display_pause.pause(),
+                    MatchAction::PauseDisplay {} => {
+                        // What arrived before the pause is shown now.
+                        self.release_now = true;
+                        self.display_pause.pause();
+                    }
                     MatchAction::Record { target, control } => {
                         let at = byte_offset.map(|start| match control {
                             RecordControl::Begin => start,
@@ -1291,6 +1289,8 @@ impl ChannelPipeline {
         let idle_for = now.saturating_duration_since(last);
         let fired = self.match_rules.evaluate_idle(idle_for);
         if !fired.is_empty() {
+            // What arrived before the quiet goes before what it places.
+            self.release_held();
             // Idle firings carry no byte offset, so they produce no inline Mark
             // timestamp (and no view offset); the returned annotations are empty.
             let _ = self.apply_fired_rules(fired, ChunkTime::now(), None, 0);
@@ -1397,7 +1397,7 @@ impl ChannelPipeline {
         }
 
         if read.display {
-            let mut from = read_start;
+            let mut from = read.display_start;
             for &(at, control, target) in &cuts {
                 if !matches!(target, RecordTarget::Display | RecordTarget::Both) {
                     continue;
@@ -1806,6 +1806,8 @@ impl ChannelPipeline {
     /// is already on; no destination reports a fault rather than a silent
     /// no-op; the first file opens in the recorder's task, as for Raw.
     async fn begin_display_recording(&mut self, origin: BeginOrigin) {
+        // Bytes that arrived before the begin are not recorded by it.
+        self.release_held();
         if !self.begin_allowed(RecordingTap::Display, origin) {
             return;
         }
@@ -1841,6 +1843,8 @@ impl ChannelPipeline {
     /// loop never waits on the drain. A no-op if none is active. Clears a
     /// prior begin-fault so the state reads "off" again, not ⚠.
     async fn stop_display_recording(&mut self) {
+        // Bytes that arrived before the stop are recorded by it.
+        self.release_held();
         self.display.begin_faulted = false;
         if let Some(rec) = self.take_display_recorder() {
             let channel_id = self.channel_id;
@@ -2154,6 +2158,8 @@ impl ChannelPipeline {
     }
 
     async fn finalize_recordings(&mut self) {
+        // The run is ending: nothing is held back any more.
+        self.release_held();
         // Land any detached stops first: a channel stop reports every
         // recording outcome before the final snapshot is taken (§56.1).
         self.drain_retiring().await;
@@ -2387,6 +2393,108 @@ impl ChannelPipeline {
 
     /// Absolute stream offset just past the last retained byte (§87): total bytes
     /// accepted into the scrollback since Start.
+    /// When the oldest held byte must be released by (ADR-102), if any is
+    /// held.
+    pub fn release_deadline(&self) -> Option<Instant> {
+        self.release.deadline()
+    }
+
+    /// Release every held byte to the view and the Display recording now
+    /// (§50.2): at the hold's time limit, before a quiet-time firing, and
+    /// when a recording begins or stops or the run ends.
+    pub fn release_held(&mut self) {
+        let released = self.release.take_all();
+        let _ = self.deliver(released, true);
+    }
+
+    /// Give released pieces to the view and, when `record` is set, to the
+    /// Display recording, each with the annotations on its bytes. Returns
+    /// those annotations, for a read the Display recording takes later.
+    fn deliver(&mut self, released: Vec<Released>, record: bool) -> Vec<Anchor> {
+        let mut all = Vec::new();
+        for Released { piece, marks } in released {
+            if let Some(view) = piece.view {
+                debug_assert_eq!(view, self.stream_end_offset(), "view bytes in order");
+                self.append_view(piece.bytes());
+                for mark in &marks {
+                    self.place_view_mark(ViewMark {
+                        offset: view + (mark.offset - piece.offset),
+                        rule_id: mark.rule_id,
+                        before: mark.before,
+                        text: mark.text.clone(),
+                    });
+                }
+            }
+            if record {
+                let channel_id = self.channel_id;
+                if let Some(rec) = self.display_recorder.as_mut() {
+                    // Streaming render (ADR-018): the concatenated .disp is
+                    // the exact rendered stream, read boundaries leaving no
+                    // trace. A piece keeps its read's arrival time, so a
+                    // rotating recording files it by arrival (§59).
+                    let annotations =
+                        render_annotations_for_chunk(&marks, piece.offset, piece.len());
+                    let text = rec.renderer.render_chunk(piece.bytes(), &annotations);
+                    if !text.is_empty() {
+                        let arrival = piece.data.received_at;
+                        rec.recording.try_record(
+                            RenderedOutput {
+                                channel_id,
+                                text,
+                                timestamp: Some(arrival),
+                            },
+                            StreamPos {
+                                offset: piece.offset,
+                                at: arrival.wall_clock,
+                            },
+                        );
+                    }
+                }
+            }
+            all.extend(marks);
+        }
+        all
+    }
+
+    /// Keep `bytes` in the stream scrollback (§87), exactly as received,
+    /// trimmed from the front.
+    fn append_view(&mut self, bytes: &[u8]) {
+        if bytes.len() >= self.stream_cap {
+            // One piece already exceeds the cap: keep only its tail. Every
+            // buffered byte plus the dropped prefix is evicted; account for
+            // all of it in the absolute offset.
+            let dropped = self.stream_buf.len() as u64 + (bytes.len() - self.stream_cap) as u64;
+            self.stream_dropped += dropped;
+            self.stream_buf.clear();
+            self.stream_buf
+                .extend(bytes[bytes.len() - self.stream_cap..].iter().copied());
+        } else {
+            self.stream_buf.extend(bytes.iter().copied());
+            let overflow = self.stream_buf.len().saturating_sub(self.stream_cap);
+            if overflow > 0 {
+                self.stream_buf.drain(..overflow);
+                self.stream_dropped += overflow as u64;
+            }
+        }
+        // A mark lives as long as its byte.
+        while self
+            .view_marks
+            .front()
+            .is_some_and(|(_, mark)| mark.offset < self.stream_dropped)
+        {
+            self.view_marks.pop_front();
+        }
+    }
+
+    /// Keep a Mark annotation for the view, sent with the next delta.
+    fn place_view_mark(&mut self, mark: ViewMark) {
+        if self.view_marks.len() == MAX_VIEW_MARKS {
+            self.view_marks.pop_front();
+        }
+        let placed = self.stream_end_offset();
+        self.view_marks.push_back((placed, mark));
+    }
+
     pub fn stream_end_offset(&self) -> u64 {
         self.stream_dropped + self.stream_buf.len() as u64
     }
@@ -2416,11 +2524,18 @@ impl ChannelPipeline {
             out.extend_from_slice(&back[skip - front.len()..]);
         }
         let bytes: Arc<[u8]> = out.into();
+        let marks = self
+            .view_marks
+            .iter()
+            .filter(|(placed, _)| *placed >= from)
+            .map(|(_, mark)| mark.clone())
+            .collect();
         StreamDelta {
             generation: self.stream_generation,
             base_offset: from,
             bytes,
             end_offset: end,
+            marks,
         }
     }
 
@@ -2653,6 +2768,7 @@ pub async fn run_channel(
         pipeline.reap_retired_recordings();
         pipeline.reap_disk_checks().await;
         let idle_deadline = pipeline.next_idle_deadline(Instant::now());
+        let release_deadline = pipeline.release_deadline();
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
@@ -2688,6 +2804,8 @@ pub async fn run_channel(
             },
             _ = disk_check.tick() => pipeline.check_recording_disks(),
             _ = recorder_check.tick() => pipeline.poll_recorders(),
+            // A held byte is shown at the latest by its time limit (ADR-102).
+            () = wait_for_idle_deadline(release_deadline) => pipeline.release_held(),
             () = wait_for_idle_deadline(idle_deadline) => {
                 pipeline.evaluate_idle_rules(Instant::now());
                 pipeline.apply_pending_records().await;
@@ -6015,5 +6133,459 @@ mod tests {
             1,
             "{text}"
         );
+    }
+}
+
+/// Step 11 (ADR-102): one annotated stream. The view and the Display
+/// recording take bytes only once they are released, so a Mark lands in the
+/// same place in both, however the input was split into reads.
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    use crate::config::{MarkTimestamp, MatchCondition};
+    use crate::core::TimestampConfig;
+    use crate::record::{start_display_recording, start_raw_recording, DisplayRecorder};
+    use proptest::prelude::*;
+    use std::sync::Mutex;
+    use std::time::SystemTime;
+
+    /// Every write a Display recording was given, with its arrival time.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<Write>>>);
+
+    /// One write: its text and its arrival time.
+    type Write = (String, Option<SystemTime>);
+
+    impl Captured {
+        fn text(&self) -> String {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect()
+        }
+        fn writes(&self) -> Vec<Write> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DisplayRecorder for Captured {
+        async fn write_rendered(
+            &mut self,
+            output: &RenderedOutput,
+        ) -> Result<(), crate::core::RecordError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((output.text.clone(), output.timestamp.map(|t| t.wall_clock)));
+            Ok(())
+        }
+        async fn flush(&mut self) -> Result<(), crate::core::RecordError> {
+            Ok(())
+        }
+        async fn finalize(&mut self) -> Result<(), crate::core::RecordError> {
+            Ok(())
+        }
+    }
+
+    /// The bytes a Raw recording was given.
+    #[derive(Clone, Default)]
+    struct RawCaptured(Arc<Mutex<Vec<u8>>>);
+
+    #[async_trait::async_trait]
+    impl crate::record::RawRecorder for RawCaptured {
+        async fn write_chunk(
+            &mut self,
+            chunk: &ReceivedData,
+        ) -> Result<(), crate::core::RecordError> {
+            self.0.lock().unwrap().extend_from_slice(&chunk.payload);
+            Ok(())
+        }
+        async fn flush(&mut self) -> Result<(), crate::core::RecordError> {
+            Ok(())
+        }
+        async fn finalize(&mut self) -> Result<(), crate::core::RecordError> {
+            Ok(())
+        }
+    }
+
+    fn rule(name: &str, pattern: &[u8], actions: Vec<MatchAction>) -> MatchRule {
+        MatchRule {
+            name: name.to_owned(),
+            condition: MatchCondition::BytePattern {
+                pattern: pattern.to_vec(),
+            },
+            actions,
+            enabled: true,
+        }
+    }
+
+    fn timestamp(position: MarkPosition) -> MatchAction {
+        MatchAction::Mark {
+            timestamp: Some(MarkTimestamp {
+                position,
+                style: Default::default(),
+                format: TimestampConfig::default(),
+                separator: "|".to_owned(),
+            }),
+        }
+    }
+
+    fn marker() -> MatchAction {
+        MatchAction::Mark { timestamp: None }
+    }
+
+    fn read(cid: ChannelId, bytes: &[u8], at: ChunkTime) -> ReceivedData {
+        ReceivedData {
+            channel_id: cid,
+            payload: bytes.to_vec(),
+            received_at: at,
+        }
+    }
+
+    /// A pipeline with `rules` and a Display recording captured in memory.
+    fn recorded(cid: ChannelId, rules: &[MatchRule]) -> (ChannelPipeline, Captured) {
+        let captured = Captured::default();
+        let mut p = ChannelPipeline::new(
+            cid,
+            PipelineCapacities::default(),
+            crate::record::physical::test_run(),
+        )
+        .with_match_rules(rules);
+        p.set_display_recorder(
+            DisplayView::default(),
+            start_display_recording(captured.clone(), DEFAULT_QUEUE_BUDGET),
+        );
+        (p, captured)
+    }
+
+    /// What the view shows: its bytes with their marks, rendered as the
+    /// Display recording renders them.
+    fn view_text(p: &ChannelPipeline) -> String {
+        let delta = p.stream_delta(0);
+        let mut marks = delta.marks.clone();
+        marks.sort_by_key(|m| m.offset);
+        let annotations: Vec<RenderAnnotation> = marks
+            .iter()
+            .map(|m| RenderAnnotation {
+                offset: (m.offset - delta.base_offset) as usize,
+                placement: if m.before {
+                    AnnotationPlacement::Before
+                } else {
+                    AnnotationPlacement::After
+                },
+                text: m.text.clone(),
+            })
+            .collect();
+        let mut renderer = StreamRenderer::new(DisplayView::default());
+        let mut text = renderer.render_chunk(&delta.bytes, &annotations);
+        text.push_str(&renderer.finish());
+        text
+    }
+
+    /// Feed `stream` in reads of the given sizes (the last size repeats),
+    /// all arriving at `at`, and end the run: what the Display recording
+    /// and the view hold.
+    async fn split_run(
+        rules: &[MatchRule],
+        stream: &[u8],
+        sizes: &[usize],
+        at: ChunkTime,
+    ) -> (String, String) {
+        let cid = ChannelId::new();
+        let (mut p, captured) = recorded(cid, rules);
+        let mut rest = stream;
+        let mut i = 0;
+        while !rest.is_empty() {
+            let size = sizes.get(i).or(sizes.last()).copied().unwrap_or(1).max(1);
+            let (now, later) = rest.split_at(size.min(rest.len()));
+            p.ingest(read(cid, now, at));
+            p.apply_pending_records().await;
+            rest = later;
+            i += 1;
+        }
+        p.finish().await;
+        (captured.text(), view_text(&p))
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Test 1: for any split into reads, the Display recording holds what
+        /// one whole read gives it, and the view shows the same text.
+        #[test]
+        fn any_split_places_every_annotation_as_one_read_does(
+            stream in proptest::collection::vec(prop::sample::select(b"$GAx\n".to_vec()), 0..48),
+            rules in proptest::collection::vec(
+                (proptest::collection::vec(prop::sample::select(b"$GA".to_vec()), 1..4), 0u8..3),
+                1..4,
+            ),
+            sizes in proptest::collection::vec(1usize..6, 1..24),
+        ) {
+            let rules: Vec<MatchRule> = rules
+                .iter()
+                .enumerate()
+                .map(|(i, (pattern, kind))| {
+                    let action = match kind {
+                        0 => timestamp(MarkPosition::Before),
+                        1 => timestamp(MarkPosition::After),
+                        _ => marker(),
+                    };
+                    rule(&format!("r{i}"), pattern, vec![action])
+                })
+                .collect();
+            let at = ChunkTime::now();
+            let (whole, _) = block_on(split_run(&rules, &stream, &[stream.len().max(1)], at));
+            let (disp, view) = block_on(split_run(&rules, &stream, &sizes, at));
+            prop_assert_eq!(&disp, &whole, "the split moved an annotation");
+            prop_assert_eq!(&view, &disp, "the view and the .disp differ");
+        }
+    }
+
+    /// Test 2 (LR-1): a Before timestamp on a match split across reads is in
+    /// the `.disp` where the view shows it, before the match's first byte.
+    #[tokio::test]
+    async fn a_before_timestamp_on_a_split_match_is_in_the_disp() {
+        let rules = [rule(
+            "gga",
+            b"$GPGGA",
+            vec![timestamp(MarkPosition::Before)],
+        )];
+        let at = ChunkTime::now();
+        let (disp, view) = split_run(&rules, b"x$GPGGA,1\n", &[5, 5], at).await;
+        let (whole, _) = split_run(&rules, b"x$GPGGA,1\n", &[10], at).await;
+        assert_eq!(disp, whole);
+        assert_eq!(view, disp);
+        assert!(
+            disp.starts_with('x') && disp.contains("|$GPGGA"),
+            "{disp:?}"
+        );
+    }
+
+    /// Test 3: a match whose first bytes were released before it completed
+    /// puts its Before timestamp at the start of the read that completed
+    /// it: released at the hold's time limit, by a Pause, or by a quiet-time
+    /// firing.
+    #[tokio::test]
+    async fn a_match_released_early_is_marked_where_it_completed() {
+        let gga = rule("gga", b"$GPGGA", vec![timestamp(MarkPosition::Before)]);
+
+        // The time limit.
+        let cid = ChannelId::new();
+        let (mut p, captured) = recorded(cid, std::slice::from_ref(&gga));
+        let first = ChunkTime::now();
+        p.ingest(read(cid, b"$GPG", first));
+        assert_eq!(
+            p.release_deadline(),
+            Some(first.monotonic + super::super::release::HOLD_LIMIT)
+        );
+        p.release_held();
+        p.ingest(read(cid, b"GA", ChunkTime::now()));
+        p.finish().await;
+        let disp = captured.text();
+        assert!(
+            disp.starts_with("$GPG") && disp.ends_with("|GA"),
+            "{disp:?}"
+        );
+        assert_eq!(view_text(&p), disp);
+
+        // A Pause.
+        let pause = rule("pause", b"x", vec![MatchAction::PauseDisplay {}]);
+        let (mut p, captured) = recorded(cid, &[pause, gga.clone()]);
+        p.ingest(read(cid, b"x$GPG", ChunkTime::now()));
+        p.ingest(read(cid, b"GA", ChunkTime::now()));
+        p.finish().await;
+        let disp = captured.text();
+        assert!(
+            disp.starts_with("x$GPG") && disp.ends_with("|GA"),
+            "{disp:?}"
+        );
+
+        // A quiet-time firing, whose marker line follows the held bytes.
+        let quiet = MatchRule {
+            name: "quiet".to_owned(),
+            condition: MatchCondition::Idle { timeout_ms: 100 },
+            actions: vec![marker()],
+            enabled: true,
+        };
+        let (mut p, captured) = recorded(cid, &[quiet, gga]);
+        p.ingest(read(cid, b"$GPG", ChunkTime::now()));
+        p.evaluate_idle_rules(Instant::now() + Duration::from_secs(1));
+        p.ingest(read(cid, b"GA", ChunkTime::now()));
+        p.finish().await;
+        let disp = captured.text();
+        let line = disp.find("MARK").expect("the quiet-time line");
+        assert!(disp.starts_with("$GPG") && line > 4, "{disp:?}");
+        assert!(disp.ends_with("|GA"), "{disp:?}");
+    }
+
+    /// Test 4: nothing is held forever. Held bytes are not shown until
+    /// released, the run loop releases them by their time limit, and the
+    /// end of the run writes them.
+    #[tokio::test]
+    async fn held_bytes_are_released_by_the_limit_and_by_the_end_of_the_run() {
+        let rules = [rule(
+            "gga",
+            b"$GPGGA",
+            vec![timestamp(MarkPosition::Before)],
+        )];
+        let cid = ChannelId::new();
+        let (mut p, captured) = recorded(cid, &rules);
+        p.ingest(read(cid, b"ab$GP", ChunkTime::now()));
+        assert_eq!(
+            &p.stream_delta(0).bytes[..],
+            b"ab",
+            "the possible start waits"
+        );
+        assert!(p.release_deadline().is_some());
+        p.release_held();
+        assert_eq!(&p.stream_delta(0).bytes[..], b"ab$GP");
+        assert_eq!(p.release_deadline(), None);
+
+        p.ingest(read(cid, b"x$G", ChunkTime::now()));
+        p.finish().await;
+        assert_eq!(captured.text(), "ab$GPx$G", "the end of the run lets go");
+    }
+
+    /// Test 4, through the run loop: a held byte reaches the view within
+    /// the time limit, with no further read to release it.
+    #[tokio::test]
+    async fn the_run_loop_releases_held_bytes_at_their_time_limit() {
+        let rules = [rule(
+            "gga",
+            b"$GPGGA",
+            vec![timestamp(MarkPosition::Before)],
+        )];
+        let cid = ChannelId::new();
+        let p = ChannelPipeline::new(
+            cid,
+            PipelineCapacities::default(),
+            crate::record::physical::test_run(),
+        )
+        .with_match_rules(&rules);
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let (req_tx, req_rx) = tokio::sync::mpsc::channel(4);
+        let (_notice_tx, notice_rx) = tokio::sync::mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_channel(rx, req_rx, notice_rx, p, cancel.clone()));
+        tx.send(read(cid, b"$GP", ChunkTime::now())).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            req_tx
+                .send(PipelineRequest::StreamDelta { since: 0, reply })
+                .await
+                .unwrap();
+            if &answer.await.unwrap().bytes[..] == b"$GP" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "never released");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        cancel.cancel();
+        let _ = task.await;
+    }
+
+    /// Test 5 (LR-5): marks travel with their bytes, so every timestamp the
+    /// view still holds bytes for reaches it, not just the newest 256.
+    #[tokio::test]
+    async fn every_mark_the_view_holds_bytes_for_is_sent_with_them() {
+        let rules = [rule(
+            "gga",
+            b"$GPGGA",
+            vec![timestamp(MarkPosition::Before)],
+        )];
+        let cid = ChannelId::new();
+        let (mut p, _) = recorded(cid, &rules);
+        for _ in 0..1000 {
+            p.ingest(read(cid, b"$GPGGA\n", ChunkTime::now()));
+        }
+        assert_eq!(p.stream_delta(0).marks.len(), 1000);
+        p.finish().await;
+    }
+
+    /// Test 6 (LR-7): a mark on the byte just after a Display Stop trigger
+    /// is not written at the end of the stopped `.disp`.
+    #[tokio::test]
+    async fn a_mark_after_a_stop_trigger_is_not_in_the_stopped_disp() {
+        let stop = rule(
+            "stop",
+            b"END",
+            vec![MatchAction::Record {
+                target: RecordTarget::Display,
+                control: RecordControl::Stop,
+            }],
+        );
+        let dollar = rule("dollar", b"$", vec![timestamp(MarkPosition::Before)]);
+        let cid = ChannelId::new();
+        let (mut p, captured) = recorded(cid, &[stop, dollar]);
+        p.ingest(read(cid, b"a END$GPGGA", ChunkTime::now()));
+        p.apply_pending_records().await;
+        p.finish().await;
+        assert_eq!(captured.text(), "a END");
+    }
+
+    /// Test 7: released bytes keep their own arrival time, so a rotating
+    /// recording files them in the period they arrived in.
+    #[tokio::test]
+    async fn held_bytes_keep_the_arrival_time_of_their_read() {
+        let rules = [rule(
+            "gga",
+            b"$GPGGA",
+            vec![timestamp(MarkPosition::Before)],
+        )];
+        let cid = ChannelId::new();
+        let (mut p, captured) = recorded(cid, &rules);
+        let first = ChunkTime::now();
+        let mut second = ChunkTime::now();
+        second.wall_clock = first.wall_clock + Duration::from_secs(3600);
+        p.ingest(read(cid, b"$GP", first));
+        p.ingest(read(cid, b"GGA", second));
+        p.finish().await;
+        let writes = captured.writes();
+        assert!(writes[0].0.ends_with("|$GP"), "{writes:?}");
+        assert_eq!(writes[0].1, Some(first.wall_clock));
+        assert_eq!(writes[1], ("GGA".to_owned(), Some(second.wall_clock)));
+    }
+
+    /// Test 8: the `.raw` never waits, and an After timestamp never holds
+    /// anything back.
+    #[tokio::test]
+    async fn the_raw_and_an_after_timestamp_are_never_held() {
+        let cid = ChannelId::new();
+        let raw = RawCaptured::default();
+        let rules = [rule(
+            "gga",
+            b"$GPGGA",
+            vec![timestamp(MarkPosition::Before)],
+        )];
+        let mut p = ChannelPipeline::new(
+            cid,
+            PipelineCapacities::default(),
+            crate::record::physical::test_run(),
+        )
+        .with_match_rules(&rules)
+        .with_raw_recorder(start_raw_recording(raw.clone(), DEFAULT_QUEUE_BUDGET));
+        p.ingest(read(cid, b"x$G", ChunkTime::now()));
+        p.ingest(read(cid, b"PGGA", ChunkTime::now()));
+        p.finish().await;
+        assert_eq!(&raw.0.lock().unwrap()[..], b"x$GPGGA");
+
+        let rules = [rule("gga", b"$GPGGA", vec![timestamp(MarkPosition::After)])];
+        let (mut p, _) = recorded(cid, &rules);
+        p.ingest(read(cid, b"x$G", ChunkTime::now()));
+        assert_eq!(&p.stream_delta(0).bytes[..], b"x$G");
+        assert_eq!(p.release_deadline(), None);
+        p.finish().await;
     }
 }

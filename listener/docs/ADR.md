@@ -3774,6 +3774,66 @@ A run with timestamps off no longer leaves an index that describes bytes
 that are gone. A reader of an index after a crash must allow for bytes past
 its last entry that have no timestamp of their own.
 
+## ADR-102 — Annotations are placed once, on a released stream
+
+**Status:** Proposed 2026-12-08. Core redesign step 11 (annotated stream),
+closing the review's LR-1, LR-5 and LR-7.
+
+**Context:** Marks were placed twice: once for the `.disp` as each read was
+rendered, and once for the view, which redrew its history to fit one in.
+A Before timestamp on a match split across reads landed in the view but was
+dropped from the `.disp`, whose earlier read was already written (LR-1).
+The view took its marks from the Channel's newest 256 firings in the
+snapshot, so older lines lost their timestamps when a busy Channel was
+selected (LR-5). And an annotation on the byte just after a Display Stop
+trigger was admitted to the stopped span and written at the end of the
+stopped file (LR-7).
+
+**Decision:**
+
+- **One released stream.** The view and the Display recording take bytes
+  only once they are released, with the Marks on them, from the same place.
+- **Hold only what could start a marked match.** At the end of a read, the
+  shortest tail that could begin a match of a rule placing something before
+  its match (a Before timestamp or a marker line) is held: at most that
+  pattern's length minus one byte. After timestamps, Notify, Pause and
+  Record need no hold, and the `.raw` never waits.
+- **Nothing is held for long.** The next read releases held bytes. A
+  quiet-time firing, a Pause, a Record action on the Display recording, the
+  Display recording beginning or stopping, and the end of the run release
+  them sooner. The run loop releases them at the latest 200 ms after they
+  arrived.
+- **A match released early is marked where it completed**, at the start of
+  that read, as a marker line already was.
+- **Released bytes keep their arrival time and their view.** Each released
+  piece is recorded with its own read's arrival time, so rotation needs no
+  special case. A byte's place in the view is fixed when it arrives, so a
+  view paused then never takes it.
+- **The Marks on one byte keep whole-read order**: by byte, then match
+  start, then rule order, however the matches split.
+- **Marks travel with their bytes.** The pipeline keeps the view's Marks,
+  dropped with their bytes and at most 4,096, and each stream delta carries
+  those placed since its cursor. The snapshot's firing list no longer feeds
+  the view.
+- **A Mark belongs to a span only if its byte does** (LR-7).
+
+**Boundary:** This changes no file format, the `.raw`, the matcher's carry
+or its firings. The per-Channel pop-out (Linemon) shows no Marks, as
+before. A read cut off at the firing limit still depends on read
+boundaries (ADR-065).
+
+**Alternatives:** Placing a split match's Before timestamp at the start of
+the read that completed it, as a marker line was, would have kept the view
+and the `.disp` in step without a hold, but always away from the match.
+Holding a fixed number of bytes after every read would delay the view for
+streams no rule marks.
+
+**Consequences:** The view and the `.disp` agree for every split, which a
+property test checks against one whole read. The last few bytes of a read
+that could start a marked match appear up to 200 ms late. A Record action
+on the Display recording releases held bytes in its read, so a Mark on a
+match that straddles that read can still fall back.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_

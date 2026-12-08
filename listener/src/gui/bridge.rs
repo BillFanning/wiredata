@@ -5701,6 +5701,7 @@ mod tests {
             base_offset: 0,
             bytes: std::sync::Arc::from(&[][..]),
             end_offset: 0,
+            marks: Vec::new(),
         })));
         assert!(stream.is_periodic());
         let error = UiUpdate::Linemon(LinemonUpdate::Error("x".to_string()));

@@ -1980,6 +1980,7 @@ mod tests {
             base_offset: 0,
             bytes: b"abc".to_vec().into(),
             end_offset: 3,
+            marks: Vec::new(),
         });
         l.settings.serial.baud_rate = 115_200;
         l.sync(&mut out);
@@ -2049,6 +2050,7 @@ mod tests {
                 base_offset: 0,
                 bytes: b"abc".to_vec().into(),
                 end_offset: 3,
+                marks: Vec::new(),
             });
             l.settings.serial.port = "COM5".into();
             l.sync(&mut out);
@@ -2066,6 +2068,7 @@ mod tests {
             base_offset: 0,
             bytes: b"old".to_vec().into(),
             end_offset: 3,
+            marks: Vec::new(),
         });
         let mut out = Vec::new();
         l.sync(&mut out);
@@ -2115,6 +2118,7 @@ mod tests {
                 base_offset: base,
                 bytes: bytes.to_vec().into(),
                 end_offset: base + bytes.len() as u64,
+                marks: Vec::new(),
             }))
         };
         l.handle(delta(0, b"ab"));

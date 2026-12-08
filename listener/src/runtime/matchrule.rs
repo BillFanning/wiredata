@@ -191,6 +191,15 @@ impl MatchRuleSet {
             .min()
     }
 
+    /// A rule's place in config order: matches that start on the same byte
+    /// fire in this order (§50.2).
+    pub fn rank(&self, id: MatchRuleId) -> usize {
+        self.rules
+            .iter()
+            .position(|r| r.id == id)
+            .unwrap_or(usize::MAX)
+    }
+
     /// The ids of every rule, in config order, so a test can name the rules.
     #[cfg(test)]
     fn ids(&self) -> Vec<MatchRuleId> {
@@ -215,6 +224,42 @@ impl MatchRuleSet {
     /// read is made of. At most `max_pattern_len - 1` bytes.
     pub fn carry(&self) -> (u64, &[u8]) {
         (self.carry_offset, &self.carry)
+    }
+
+    /// How many of the newest stream bytes, at most `limit`, could still be
+    /// the start of a match that puts something before its first byte: a
+    /// Before timestamp or a marker line (§50.2, ADR-102). The longest proper
+    /// prefix of such a rule's pattern that the stream ends with. Zero when
+    /// nothing the stream ends with could start one.
+    pub fn before_hold(&self, limit: usize) -> usize {
+        let places_before = |actions: &[MatchAction]| {
+            actions.iter().any(|action| match action {
+                MatchAction::Mark { timestamp: None } => true,
+                MatchAction::Mark {
+                    timestamp: Some(ts),
+                } => matches!(ts.position, crate::config::MarkPosition::Before),
+                _ => false,
+            })
+        };
+        let mut hold = 0;
+        for rule in self.rules.iter().filter(|r| r.enabled) {
+            let MatchCondition::BytePattern { pattern } = &rule.condition else {
+                continue;
+            };
+            if !places_before(&rule.actions) {
+                continue;
+            }
+            let longest = (pattern.len().saturating_sub(1))
+                .min(limit)
+                .min(self.carry.len());
+            if let Some(k) = (hold + 1..=longest)
+                .rev()
+                .find(|&k| self.carry.ends_with(&pattern[..k]))
+            {
+                hold = k;
+            }
+        }
+        hold
     }
 
     /// Evaluate the `BytePattern` conditions against one received chunk (§50.2),

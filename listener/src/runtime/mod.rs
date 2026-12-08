@@ -28,6 +28,7 @@ pub mod listener;
 pub mod matchrule;
 pub mod pipeline;
 pub mod queue;
+mod release;
 pub mod run_summary;
 pub mod snapshot;
 pub mod telemetry;
@@ -47,7 +48,7 @@ pub use queue::DropOldestQueue;
 pub use run_summary::{ListenerRunSummary, RunEndReason, RunId};
 pub use snapshot::{
     ChannelSnapshot, ChannelStats, DiagnosticsSnapshot, PipelineRequest, Provenance, QueueDepth,
-    ReconnectProgress, RecordingStatus, StreamDelta, TriggeredMatch,
+    ReconnectProgress, RecordingStatus, StreamDelta, TriggeredMatch, ViewMark,
 };
 pub use telemetry::{
     ArrivalTimestampSummary, ByteHistogram, ChunkShape, CounterAvailability, DurationHistogram,

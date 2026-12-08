@@ -365,6 +365,7 @@ mod tests {
             base_offset: base,
             bytes: bytes.to_vec().into(),
             end_offset: base + bytes.len() as u64,
+            marks: Vec::new(),
         }
     }
 

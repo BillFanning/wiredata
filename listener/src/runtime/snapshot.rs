@@ -91,6 +91,26 @@ pub struct StreamDelta {
     /// Absolute offset just past the last retained byte (`base_offset + bytes.len()`
     /// for a fresh fetch). The consumer stores this as its next cursor.
     pub end_offset: u64,
+    /// The Mark annotations placed since `base_offset`'s bytes were (§50.2,
+    /// ADR-102), oldest first: every one when the window was reset. One that
+    /// was already sent can come again, so a consumer keeps each once.
+    pub marks: Vec<ViewMark>,
+}
+
+/// A Mark annotation in the view (§50.2): a timestamp or a marker line, at
+/// a byte of the view's stream. It travels with the bytes it belongs to
+/// (ADR-102) and lives as long as they do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewMark {
+    /// View-space offset of the byte it is attached to, as in
+    /// [`StreamDelta::base_offset`].
+    pub offset: u64,
+    /// The rule that placed it.
+    pub rule_id: MatchRuleId,
+    /// Before the byte, or after it.
+    pub before: bool,
+    /// The text, already formatted.
+    pub text: String,
 }
 
 /// Occupancy of one bounded pipeline queue (§99, §124) — for stress testing and

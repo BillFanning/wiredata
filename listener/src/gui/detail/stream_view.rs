@@ -822,10 +822,9 @@ fn refresh_rows(cache: &mut Option<super::super::StreamRenderCache>, p: StreamRe
 fn rebuild_rows(p: &StreamRefresh, window_start: u64) -> super::super::StreamRenderCache {
     // Rebase each pinned mark's view-space offset onto the window and splice
     // its text before/after the annotated byte — exactly as the Display
-    // Recording does. The source is the channel's persistent `marks` (folded
-    // from snapshot firings, lifetime tied to the bytes), NOT the snapshot's
-    // bounded rolling `matches` window — deriving from that made timestamps
-    // vanish from a paused view as firings churned.
+    // Recording does. The source is the channel's persistent `marks`, which
+    // arrive with the bytes they belong to and live as long as they do
+    // (ADR-102).
     //
     // The bound is half-open, matching `delta_annotations`. A mark at exactly
     // one past the window's end is a `Before` whose byte has not arrived yet —

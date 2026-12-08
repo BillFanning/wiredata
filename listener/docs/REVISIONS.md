@@ -12,6 +12,17 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-08) — a failed begin leaves a recording's files as it found them:
+
+- **§57.** A begin that fails leaves the `.raw` and its `.raw.idx` as it
+  found them; a `.raw.idx` it created is removed. With timestamps off, an
+  overwrite removes a stale `.raw.idx`, and an append keeps it and reports
+  that the new bytes have no timestamp. After a crash the `.raw` can run past
+  the last index entry with nothing to show it; this is now a stated limit,
+  where before the repair was said to report it.
+- **§59.** A segment number is taken if either its `.raw` or its `.raw.idx`
+  exists.
+
 Revision note (2026-12-08) — the window shows unsaved changes:
 
 - **§67.** The window names the current profile and marks it when a Save
