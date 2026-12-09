@@ -3505,6 +3505,36 @@ what counts as refused stays with each app.
 the start, since they are what blocks it. A refused value never sits in an
 unmarked box.
 
+## ADR-088 — RS-422 and RS-485 through the adapter, with no RTS direction control
+
+**Status:** Accepted 2026-12-08. Covers listener §14.5 as well.
+
+**Context:** Both specifications said RS-422 and RS-485 "follow" RS-232, and a
+listener TODO item kept the question open, without saying what support would
+add. An RS-422 or RS-485 adapter converts the signals in hardware and appears
+to the system as an ordinary serial port.
+
+**Decision:** Both programs use such an adapter as an ordinary serial port and
+add nothing for it. RS-422, and RS-485 through an adapter that switches
+direction by itself, work as they are. Talker does not drive RS-485 transmit
+direction from RTS.
+
+**Boundary:** Listener only receives. Its RTS control (listener §14.3) holds
+an adapter that takes its direction from RTS in receive; that is a setting,
+not direction switching.
+
+**Alternatives considered:**
+
+- **RTS direction control in Talker:** raise RTS, send, and drop RTS once the
+  last byte has left the wire. Linux has a driver setting that times this
+  exactly. Windows has no general equivalent: waiting for the transmit buffer
+  to drain is good to about a millisecond, which either cuts off the last byte
+  or talks over the device's reply.
+
+**Consequences:** An RS-485 adapter that needs RTS-driven direction cannot
+send from Talker; one that switches by itself can, and many do. If the first
+kind is ever needed, the Linux driver setting is where to start.
+
 ## Open questions
 
 The following decisions are deferred until the relevant module is written. They are recorded here so they are not forgotten and so the eventual decision (in a future ADR or commit) can reference the context.

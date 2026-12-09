@@ -16,11 +16,6 @@ found again. Remove an item when it is done: the commit says what changed.
 
 ## GUI
 
-- [ ] **Recently used UDP destinations.** The Destination drop-down
-  (`destination_choices`, §4.1) offers this computer's addresses. Asked for
-  2026-11-30: it should also offer the destinations used recently. That means
-  keeping a history somewhere, so it needs a spec amendment to §4.1 first.
-
 - [ ] **A freeze not yet explained (Windows, FTDI).** On 2026-11-22 talker
   stopped responding while flow control was changed in both talker and Linemon
   during a CTS stall, over a null-modem pair. After it was force-closed, a

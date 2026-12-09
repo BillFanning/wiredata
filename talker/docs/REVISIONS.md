@@ -13,6 +13,15 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-08) — every refused box is outlined:
+
+- **§3.2** — a box is outlined whenever the value in it would be refused,
+  except while it has the keyboard cursor. The outline comes from the check
+  that disables Start, so a half-typed destination is outlined once the
+  cursor leaves it, with no Enter needed first (ADR-087).
+
+---
+
 Revision note (2026-12-08) — a change before the open restarts it:
 
 - **§3.2, §5.6** — a change to the interface or an interval made before a

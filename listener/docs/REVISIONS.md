@@ -12,6 +12,13 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-08) — every refused box is outlined:
+
+- **§71.** In a Channel's editor, a box is outlined whenever the value in it
+  would be refused, except while it has the keyboard cursor. The outline
+  comes from the same check that refuses the commit. A port is outlined
+  while it is unset, not only once a Start has needed it.
+
 Revision note (2026-12-08) — Marks are placed once, for the view and the Display recording alike:
 
 - **§50.2.** The view and the Display recording take the stream's bytes once

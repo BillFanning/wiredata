@@ -1,16 +1,15 @@
-# Listener Specification v2.7.5
+# Listener Specification v2.7.6
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-12-08) — every refused box is outlined:
+Revision note (2026-12-08) — RS-422 and RS-485:
 
-- **§71.** In a Channel's editor, a box is outlined whenever the value in it
-  would be refused, except while it has the keyboard cursor. The outline
-  comes from the same check that refuses the commit. A port is outlined
-  while it is unset, not only once a Start has needed it.
+- **§14.5.** An RS-422 or RS-485 adapter is used as an ordinary serial port,
+  which is all receiving needs. They no longer "follow" RS-232 as future work
+  (talker ADR-088).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -665,10 +664,13 @@ at runtime (USB-serial adapters): a port that vanishes faults its Channel (§94)
 
 ### 14.5 Electrical Standards
 
-RS-232 is supported first; RS-422 and RS-485 follow. RS-485 is half-duplex and may
-require RTS-driven transmit-direction control; Listener is receive-side, so this is
-minimal, but the RTS control of §14.3 accommodates adapters that share a direction
-line.
+An RS-422 or RS-485 adapter converts the signals in hardware and appears to the
+system as an ordinary serial port, so Listener uses it as it uses an RS-232 port
+(talker ADR-088). RS-422 receives on a pair of its own. RS-485 shares one pair
+between sending and receiving, and Listener only receives: an adapter that
+switches direction by itself needs nothing, and one that takes its direction from
+RTS is held in receive with the RTS control of §14.3. Some such adapters stop
+receiving while RTS is high.
 
 ## 15. UDP Channels
 

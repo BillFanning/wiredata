@@ -22,8 +22,6 @@ again. Remove an item when it is done: the commit says what changed.
   NMEA over serial, where reads are short. Every `$GPGGA` line should have its
   timestamp right before the `$`, in the view and in the `.disp` alike. The
   split property test covers the logic; this checks a real port's reads.
-- [ ] **RS-422 and RS-485 (§14.5).** They follow RS-232; nothing is specific to
-  them yet beyond the RTS line of §14.3.
 
 ## UDP modes
 

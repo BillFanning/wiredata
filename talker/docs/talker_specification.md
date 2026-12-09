@@ -1,14 +1,13 @@
 # Talker — Program Specification
-**Version:** 2.6.14
+**Version:** 2.6.15
 **Language:** Rust
 **Target Platforms:** Windows, macOS, Linux
 
-Revision note (2026-12-08) — every refused box is outlined:
+Revision note (2026-12-08) — RS-422 and RS-485:
 
-- **§3.2** — a box is outlined whenever the value in it would be refused,
-  except while it has the keyboard cursor. The outline comes from the check
-  that disables Start, so a half-typed destination is outlined once the
-  cursor leaves it, with no Enter needed first (ADR-087).
+- **§4.1** — an RS-422 or RS-485 adapter is used as an ordinary serial port.
+  RS-485 sending works with an adapter that switches direction by itself;
+  Talker does not drive the direction from RTS (ADR-088).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -530,7 +529,7 @@ Each channel has exactly one interface port. The supported interface types are:
 
 | Type | Notes |
 |------|-------|
-| RS-232 Serial | Full parameter configuration (see 4.2) |
+| Serial (RS-232; RS-422 and RS-485 through an adapter) | Full parameter configuration (see 4.2) |
 | UDP Unicast | Host (IPv4 or IPv6) and port configurable |
 | UDP Broadcast | Broadcast address (IPv4) and port configurable |
 | UDP Multicast | Group address (IPv4, 224.0.0.0–239.255.255.255), port, outgoing interface, and TTL (0–255) configurable |
@@ -538,6 +537,14 @@ Each channel has exactly one interface port. The supported interface types are:
 A UDP destination port runs from 1 to 65535. A serial channel needs a port
 chosen and a baud rate above 0. A channel that breaks one of these rules, or
 has no messages, cannot be saved or started, and the CLI refuses it (§3.1).
+
+**RS-422 and RS-485** (ADR-088). An RS-422 or RS-485 adapter converts the
+signals in hardware and appears to the system as an ordinary serial port, so a
+serial channel uses it as it uses an RS-232 port. RS-422 sends and receives on
+separate pairs, and nothing differs. RS-485 sends and receives on one pair in
+turn: an adapter that switches direction by itself works as it is. Talker does
+not drive the direction from RTS, which an adapter without automatic switching
+needs, so such an adapter cannot send from Talker.
 
 In the window, a Unicast or Broadcast destination can be typed, or chosen from
 a list beside the box; choosing one applies it as Enter does. For Unicast the
