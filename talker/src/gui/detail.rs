@@ -33,11 +33,12 @@ use wiredata_ui::{
 
 use super::draft::{ConnKind, PayloadKind, ScheduleDraft};
 use super::widgets::{
-    checksum_label, code_page_label, hex_valid, invalid_parse, lifecycle_indicator, live_lines,
-    marker_aware_text_edit, message_editor_max_height, output_request, plain_text_edit_with_cursor,
+    checksum_label, code_page_label, lifecycle_indicator, live_lines, marker_aware_text_edit,
+    message_editor_max_height, message_refusals, output_request, plain_text_edit_with_cursor,
     preview_ascii_layout_job, red_bordered, retry_status_words, rts_by_flow, serial_editor_id,
     show_display_pane, show_insert_byte_button, show_insert_unit_button, show_interface_summary,
-    show_serial_fields, show_udp_fields, start_button, LiveUpdateQueueGauge, UppercaseHex,
+    show_serial_fields, show_udp_fields, start_button, Field, LiveUpdateQueueGauge, Refusals,
+    UppercaseHex,
 };
 use super::{MessageAnalysisCache, MessageDraftAnalysis, MessagePreview, TalkerApp};
 use wiredata_ui::hover::{Hover, ShowHover};
@@ -1328,18 +1329,29 @@ fn show_schedule_section(
                             .num_columns(2)
                             .spacing([8.0, 4.0])
                             .show(ui, |ui| {
+                                // Each box is outlined while Start's
+                                // reasons name it (ADR-087).
+                                let refused = analysis_cache
+                                    .analysis
+                                    .as_ref()
+                                    .map(|analysis| message_refusals(i, entry, analysis))
+                                    .unwrap_or_default();
                                 content_changed |= show_payload_fields(
                                     ui,
                                     entry,
                                     analysis_cache.analysis.as_ref(),
+                                    &MessageRefused {
+                                        refused: &refused,
+                                        idx: i,
+                                    },
                                 );
 
-                                let bad_interval = invalid_parse::<u64>(&entry.interval_ms);
+                                let bad_interval = refused.get(Field::Interval(i));
                                 ui.label("Interval (ms)");
                                 let interval_resp = red_bordered(
                                     ui,
-                                    bad_interval,
-                                    "must be a whole number",
+                                    bad_interval.is_some(),
+                                    bad_interval.as_deref().unwrap_or_default(),
                                     |ui| {
                                         ui.add(
                                             egui::TextEdit::singleline(&mut entry.interval_ms)
@@ -1366,6 +1378,9 @@ fn show_schedule_section(
                         if content_changed {
                             entry.mark_changed();
                             *dirty = true;
+                            // The outlines were decided before the edit:
+                            // draw again so they follow it (ADR-087).
+                            ui.ctx().request_repaint();
                         }
                         let analysis = analysis_cache.refresh(entry);
                         show_message_preview(ui, analysis);
@@ -1398,17 +1413,24 @@ fn show_schedule_section(
 
 /// Render the payload-format fields for one message into the surrounding grid.
 /// Each `PayloadKind` arm has its own renderer below.
+/// A message's refused boxes, and the message's index their [`Field`]s carry.
+struct MessageRefused<'a> {
+    refused: &'a Refusals,
+    idx: usize,
+}
+
 fn show_payload_fields(
     ui: &mut egui::Ui,
     entry: &mut ScheduleDraft,
     analysis: Option<&MessageDraftAnalysis>,
+    refused: &MessageRefused,
 ) -> bool {
     match entry.payload_kind {
-        PayloadKind::Hex => show_hex_payload(ui, entry),
+        PayloadKind::Hex => show_hex_payload(ui, entry, refused),
         PayloadKind::Utf8 => show_utf8_payload(ui, entry),
         PayloadKind::Utf16 => show_utf16_payload(ui, entry),
         PayloadKind::Ascii => show_ascii_payload(ui, entry, analysis),
-        PayloadKind::Nmea => show_nmea_payload(ui, entry),
+        PayloadKind::Nmea => show_nmea_payload(ui, entry, refused),
     }
 }
 
@@ -1430,13 +1452,17 @@ fn top_aligned_grid_cell<R>(
     .inner
 }
 
-fn show_hex_payload(ui: &mut egui::Ui, entry: &mut ScheduleDraft) -> bool {
-    let bad_hex = !entry.hex_data.is_empty() && !hex_valid(&entry.hex_data);
+fn show_hex_payload(
+    ui: &mut egui::Ui,
+    entry: &mut ScheduleDraft,
+    refused: &MessageRefused,
+) -> bool {
+    let bad_hex = refused.refused.get(Field::Hex(refused.idx));
     ui.label("Data (hex)");
     let response = red_bordered(
         ui,
-        bad_hex,
-        "invalid hex — use byte pairs like DE AD BE EF",
+        bad_hex.is_some(),
+        bad_hex.as_deref().unwrap_or_default(),
         |ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut UppercaseHex(&mut entry.hex_data))
@@ -1618,15 +1644,28 @@ fn show_ascii_payload(
     text_changed || entry.ascii_code_page != code_page_before
 }
 
-fn show_nmea_payload(ui: &mut egui::Ui, entry: &mut ScheduleDraft) -> bool {
+fn show_nmea_payload(
+    ui: &mut egui::Ui,
+    entry: &mut ScheduleDraft,
+    refused: &MessageRefused,
+) -> bool {
     let mut changed = false;
+    let bad_talker = refused.refused.get(Field::NmeaTalker(refused.idx));
+    let bad_sentence = refused.refused.get(Field::NmeaSentence(refused.idx));
     ui.label("Talker / Sentence");
     ui.horizontal(|ui| {
-        let r = ui.add(
-            egui::TextEdit::singleline(&mut entry.nmea_talker)
-                .id_salt("payload_nmea_talker")
-                .desired_width(40.0)
-                .hint_text("GP"),
+        let r = red_bordered(
+            ui,
+            bad_talker.is_some(),
+            bad_talker.as_deref().unwrap_or_default(),
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut entry.nmea_talker)
+                        .id_salt("payload_nmea_talker")
+                        .desired_width(40.0)
+                        .hint_text("GP"),
+                )
+            },
         );
         if r.changed() {
             entry.nmea_talker = entry.nmea_talker.to_ascii_uppercase();
@@ -1642,11 +1681,18 @@ fn show_nmea_payload(ui: &mut egui::Ui, entry: &mut ScheduleDraft) -> bool {
             );
         });
         ui.separator();
-        let r = ui.add(
-            egui::TextEdit::singleline(&mut entry.nmea_sentence_type)
-                .id_salt("payload_nmea_sentence")
-                .desired_width(50.0)
-                .hint_text("GGA"),
+        let r = red_bordered(
+            ui,
+            bad_sentence.is_some(),
+            bad_sentence.as_deref().unwrap_or_default(),
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut entry.nmea_sentence_type)
+                        .id_salt("payload_nmea_sentence")
+                        .desired_width(50.0)
+                        .hint_text("GGA"),
+                )
+            },
         );
         if r.changed() {
             entry.nmea_sentence_type = entry.nmea_sentence_type.to_ascii_uppercase();

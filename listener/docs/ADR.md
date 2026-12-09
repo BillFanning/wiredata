@@ -3836,6 +3836,44 @@ that could start a marked match appear up to 200 ms late. A Record action
 on the Display recording releases held bytes in its read, so a Mark on a
 match that straddles that read can still fall back.
 
+## ADR-103 — A box is outlined whenever its value would be refused
+
+**Status:** Accepted 2026-12-08. Matches talker (talker ADR-087).
+
+**Context:** Raised in a hand check on 2026-11-30. The editor outlined one
+box, the port, and only once a Start had needed it. An invalid or duplicate
+name, an empty pattern, an address the check refuses or a ZDA talker ID it
+does not allow showed nothing until Apply & Restart refused the commit, and
+then only as a reason on the Channel. The check's errors named a rule by its
+name, which need not be unique, or named no rule at all, so they could not
+point at a box.
+
+**Decision:** The window runs the one check (ADR-088) on the edited settings
+whenever they or another Channel's name change, and adds a name another
+Channel has and a port not yet chosen, which Start refuses. Each error names
+the settings it is about (`ChannelConfigError::fields`, `LimitError::fields`),
+with a rule's place in the list, and a Mark's place in the rule's actions,
+for those inside a rule. A box is outlined whenever an error names it, with
+the error's words in its hover, except while it has the keyboard cursor. Two
+overlapping Record triggers name both patterns.
+
+**Boundary:** Errors about the Channel as a whole name no setting: a kind
+that does not match the interface, a Channel that cannot be read, too many
+rules, a queue's capacity. Some settings have no box that can hold a refused
+value: the retention limits, the size caps, the shared port, which switching
+to unicast clears, the multicast interface, and the font size, which the
+view keeps within its limits. They name their setting and outline nothing.
+Linemon is its own program, with no profile check behind it, and outlines
+nothing. The existing words beside a box, such as "⚠ empty", stay.
+
+**Alternatives:** Checking a box only as it is edited would have needed a
+second set of rules beside the check, which is what let the two disagree.
+Outlining only after a refused Apply & Restart would leave the box unmarked
+while the value is being chosen.
+
+**Consequences:** A new UDP Channel shows its port outlined until one is
+set. What is outlined and what Apply & Restart refuses cannot disagree.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_

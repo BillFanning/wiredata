@@ -3466,6 +3466,45 @@ names are not checked on load.
 **Consequences:** The window and the log always name a running channel the same
 way, in both programs.
 
+## ADR-087 — A box is outlined whenever its value would be refused
+
+**Status:** Accepted 2026-12-08. Matches listener (listener ADR-103).
+
+**Context:** Raised in a hand check on 2026-11-30: a UDP Destination holding a
+half-typed address was not outlined, though Start was blocked. Seven boxes
+were outlined, each by a rule of its own. The destination's address and port
+were held to a lenient rule until a first Enter, Start or load, and a value
+only the core refused (ADR-078) was outlined nowhere: the core was asked only
+once the whole draft converted, so a port of 0 beside a half-typed address
+went unreported until the address was fixed.
+
+**Decision:** Start's list of reasons is the one source. Each reason, whether
+from the editor's own checks of what does not read yet or from the core,
+names the box it is about (`ChannelProblem::field` for the core's), or none
+for a problem about the channel as a whole. A box is outlined whenever a
+reason names it, with the reason's words in its hover, except while it has
+the keyboard cursor. The interface summary's `?` marks the same boxes. The
+core checks every box that reads beside an accepted value in place of each
+box that does not, so its refusals do not wait for the rest of the draft.
+
+**Boundary:** The exception while typing is the only one: nothing records
+whether a box was submitted. A message's text is not outlined; a malformed
+‹XX› marker in it is given only as a reason. The exception lives in the
+shared outline (`wiredata_ui::field`), so both apps apply it the same way;
+what counts as refused stays with each app.
+
+**Alternatives considered:**
+
+- **Keep the lenient rule until a first submit:** what hid the 2026-11-30
+  case. A box that will be refused should say so whether or not Enter was
+  pressed.
+- **Outline while typing too:** a half-typed address would be outlined at
+  every keystroke until it was complete.
+
+**Consequences:** A new channel shows its empty required boxes outlined from
+the start, since they are what blocks it. A refused value never sits in an
+unmarked box.
+
 ## Open questions
 
 The following decisions are deferred until the relevant module is written. They are recorded here so they are not forgotten and so the eventual decision (in a future ADR or commit) can reference the context.

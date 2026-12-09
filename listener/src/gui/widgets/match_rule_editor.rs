@@ -9,13 +9,31 @@
 
 use crate::config::limits::{MAX_MATCH_ACTIONS, MAX_MATCH_RULES};
 use crate::config::{
-    ChannelConfig, MarkPosition, MarkTimestamp, MarkTimestampStyle, MatchAction, MatchCondition,
-    MatchRule, RecordControl, RecordTarget,
+    ChannelConfig, ConfigField, MarkPosition, MarkTimestamp, MarkTimestampStyle, MatchAction,
+    MatchCondition, MatchRule, RecordControl, RecordTarget, RulePart,
 };
 use crate::core::{validate_zda_talker_id, TimestampConfig, MAX_ZDA_TALKER_ID_BYTES};
 use crate::diagnostics::DiagnosticSeverity;
 use crate::display::valid_utf8_prefix;
 use wiredata_ui::hover::{Hover, ShowHover};
+
+use super::{Field, Refusals};
+
+/// One rule's refused boxes: the channel's refusals, and the rule's place in
+/// its list.
+#[derive(Clone, Copy)]
+struct RuleRefused<'a> {
+    refused: &'a Refusals,
+    position: usize,
+}
+
+impl RuleRefused<'_> {
+    /// Why this rule's `part` is refused, if it is (ADR-103).
+    fn get(self, part: RulePart) -> Option<String> {
+        self.refused
+            .get(Field::Config(ConfigField::Rule(self.position, part)))
+    }
+}
 
 const RULES_HOVER: Hover = Hover::new(
     "A rule is a trigger and the actions it initiates.\n\n\
@@ -338,14 +356,21 @@ fn timestamp_without_pattern(condition: &MatchCondition, action: &MatchAction) -
 /// Edit the channel's match rules (§50.2): one group per rule, then a button
 /// that adds one. Edits land in `config.match_rules`; the caller's Apply &
 /// Restart path picks them up.
-pub(crate) fn edit_match_rules(ui: &mut egui::Ui, config: &mut ChannelConfig) {
+pub(crate) fn edit_match_rules(ui: &mut egui::Ui, config: &mut ChannelConfig, refused: &Refusals) {
     ui.label("A rule is a trigger and the actions it initiates.")
         .on_hover(&RULES_HOVER);
     let mut delete = None;
     for (i, rule) in config.match_rules.iter_mut().enumerate() {
         ui.push_id(("rule", i), |ui| {
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                if edit_rule(ui, rule) {
+                if edit_rule(
+                    ui,
+                    rule,
+                    RuleRefused {
+                        refused,
+                        position: i,
+                    },
+                ) {
                     delete = Some(i);
                 }
             });
@@ -369,7 +394,7 @@ pub(crate) fn edit_match_rules(ui: &mut egui::Ui, config: &mut ChannelConfig) {
 }
 
 /// One rule's group. Returns whether its delete button was clicked.
-fn edit_rule(ui: &mut egui::Ui, rule: &mut MatchRule) -> bool {
+fn edit_rule(ui: &mut egui::Ui, rule: &mut MatchRule, refused: RuleRefused) -> bool {
     let mut delete = false;
     ui.horizontal_wrapped(|ui| {
         // The enabled flag is honored when the channel (re)starts, so the
@@ -378,18 +403,24 @@ fn edit_rule(ui: &mut egui::Ui, rule: &mut MatchRule) -> bool {
         // deferred ADR-012 seam; this is not that.)
         ui.checkbox(&mut rule.enabled, "")
             .on_hover(&RULE_ENABLED_HOVER);
-        ui.add(egui::TextEdit::singleline(&mut rule.name).desired_width(140.0))
-            .on_hover(&RULE_NAME_HOVER);
+        let name_refused = refused.get(RulePart::Name);
+        wiredata_ui::field::red_bordered(
+            ui,
+            name_refused.is_some(),
+            name_refused.as_deref().unwrap_or_default(),
+            |ui| ui.add(egui::TextEdit::singleline(&mut rule.name).desired_width(140.0)),
+        )
+        .on_hover(&RULE_NAME_HOVER);
         if ui.button("🗑").on_hover_text("Deletes this rule.").clicked() {
             delete = true;
         }
     });
-    edit_condition(ui, &mut rule.condition);
-    edit_actions(ui, &rule.condition, &mut rule.actions);
+    edit_condition(ui, &mut rule.condition, refused);
+    edit_actions(ui, &rule.condition, &mut rule.actions, refused);
     delete
 }
 
-fn edit_condition(ui: &mut egui::Ui, condition: &mut MatchCondition) {
+fn edit_condition(ui: &mut egui::Ui, condition: &mut MatchCondition, refused: RuleRefused) {
     ui.horizontal_wrapped(|ui| {
         ui.label("When");
         let current = ConditionKind::of(condition);
@@ -408,9 +439,15 @@ fn edit_condition(ui: &mut egui::Ui, condition: &mut MatchCondition) {
             *condition = kind.new_condition();
         }
         match condition {
-            MatchCondition::BytePattern { pattern } => pattern_field(ui, pattern),
-            MatchCondition::AnyByte { bytes } => byte_set_field(ui, bytes),
-            MatchCondition::Idle { timeout_ms } => quiet_field(ui, timeout_ms),
+            MatchCondition::BytePattern { pattern } => {
+                pattern_field(ui, pattern, refused.get(RulePart::Pattern).as_deref());
+            }
+            MatchCondition::AnyByte { bytes } => {
+                byte_set_field(ui, bytes, refused.get(RulePart::ByteSet).as_deref());
+            }
+            MatchCondition::Idle { timeout_ms } => {
+                quiet_field(ui, timeout_ms, refused.get(RulePart::Quiet).as_deref());
+            }
         }
     });
 }
@@ -418,19 +455,25 @@ fn edit_condition(ui: &mut egui::Ui, condition: &mut MatchCondition) {
 /// The byte set as hex bytes and ranges in a box, with a Presets menu. Like
 /// the quiet time, the box keeps the text as typed while it has focus, and
 /// text that is not a set is flagged and changes nothing.
-fn byte_set_field(ui: &mut egui::Ui, bytes: &mut Vec<u8>) {
+fn byte_set_field(ui: &mut egui::Ui, bytes: &mut Vec<u8>, kept_refused: Option<&str>) {
     let typed = ui.make_persistent_id("set_typed");
     let mut text = ui
         .data(|d| d.get_temp::<String>(typed))
         .unwrap_or_else(|| byte_set_text(bytes));
-    let response = ui
-        .add(
-            egui::TextEdit::singleline(&mut text)
-                .id_salt("byte_set")
-                .desired_width(160.0)
-                .hint_text("00-08 0B 0C 0E-1F 7F"),
-        )
-        .on_hover(&BYTE_SET_HOVER);
+    let response = wiredata_ui::field::red_bordered(
+        ui,
+        kept_refused.is_some(),
+        kept_refused.unwrap_or_default(),
+        |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .id_salt("byte_set")
+                    .desired_width(160.0)
+                    .hint_text("00-08 0B 0C 0E-1F 7F"),
+            )
+        },
+    )
+    .on_hover(&BYTE_SET_HOVER);
     if response.changed() {
         if let Some(set) = parse_byte_set(&text) {
             *bytes = set;
@@ -464,7 +507,7 @@ fn byte_set_field(ui: &mut egui::Ui, bytes: &mut Vec<u8>) {
 /// focus it keeps the text as typed, so "1." can become "1.5"; text out of
 /// range is flagged and changes nothing, and the box shows the kept time again
 /// once it loses focus.
-fn quiet_field(ui: &mut egui::Ui, timeout_ms: &mut u64) {
+fn quiet_field(ui: &mut egui::Ui, timeout_ms: &mut u64, kept_refused: Option<&str>) {
     ui.horizontal(|ui| {
         if ui
             .small_button("\u{2212}")
@@ -477,13 +520,19 @@ fn quiet_field(ui: &mut egui::Ui, timeout_ms: &mut u64) {
         let mut text = ui
             .data(|d| d.get_temp::<String>(typed))
             .unwrap_or_else(|| quiet_text(*timeout_ms));
-        let response = ui
-            .add(
-                egui::TextEdit::singleline(&mut text)
-                    .id_salt("quiet_secs")
-                    .desired_width(56.0),
-            )
-            .on_hover(&IDLE_HOVER);
+        let response = wiredata_ui::field::red_bordered(
+            ui,
+            kept_refused.is_some(),
+            kept_refused.unwrap_or_default(),
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut text)
+                        .id_salt("quiet_secs")
+                        .desired_width(56.0),
+                )
+            },
+        )
+        .on_hover(&IDLE_HOVER);
         if response.changed() {
             if let Some(ms) = parse_quiet(&text) {
                 *timeout_ms = ms;
@@ -509,7 +558,12 @@ fn quiet_field(ui: &mut egui::Ui, timeout_ms: &mut u64) {
     });
 }
 
-fn edit_actions(ui: &mut egui::Ui, condition: &MatchCondition, actions: &mut Vec<MatchAction>) {
+fn edit_actions(
+    ui: &mut egui::Ui,
+    condition: &MatchCondition,
+    actions: &mut Vec<MatchAction>,
+    refused: RuleRefused,
+) {
     let mut remove = None;
     for (i, action) in actions.iter_mut().enumerate() {
         ui.push_id(("action", i), |ui| {
@@ -530,7 +584,7 @@ fn edit_actions(ui: &mut egui::Ui, condition: &MatchCondition, actions: &mut Vec
             } = action
             {
                 ui.indent("timestamp_options", |ui| {
-                    ui.horizontal_wrapped(|ui| edit_timestamp_options(ui, timestamp));
+                    ui.horizontal_wrapped(|ui| edit_timestamp_options(ui, timestamp, refused, i));
                 });
             }
             if timestamp_without_pattern(condition, action) {
@@ -659,16 +713,30 @@ fn severity_label(severity: DiagnosticSeverity) -> &'static str {
 }
 
 /// A timestamp's format settings and separator, on the row under its action.
-fn edit_timestamp_options(ui: &mut egui::Ui, timestamp: &mut MarkTimestamp) {
+/// `action` is the Mark's place in the rule's actions.
+fn edit_timestamp_options(
+    ui: &mut egui::Ui,
+    timestamp: &mut MarkTimestamp,
+    refused: RuleRefused,
+    action: usize,
+) {
     match &mut timestamp.style {
         MarkTimestampStyle::Plain {} => mark_format_toggles(ui, &mut timestamp.format),
         MarkTimestampStyle::NmeaZda { talker } => {
-            mark_zda_talker_field(ui, talker);
+            mark_zda_talker_field(
+                ui,
+                talker,
+                refused.get(RulePart::ZdaTalker { action }).as_deref(),
+            );
             ui.checkbox(&mut timestamp.format.include_millis, "ms")
                 .on_hover_text("Adds milliseconds to the UTC time field of the ZDA sentence.");
         }
     }
-    mark_separator_field(ui, &mut timestamp.separator);
+    mark_separator_field(
+        ui,
+        &mut timestamp.separator,
+        refused.get(RulePart::Separator { action }).as_deref(),
+    );
 }
 
 /// Parse editor text into bytes, interpreting `<XX>` (exactly two hex digits —
@@ -740,15 +808,21 @@ fn format_escaped_bytes(bytes: &[u8]) -> String {
 /// notation — so a CRLF-anchored pattern is typed as e.g. `GGA<0D><0A>`. A
 /// non-UTF-8 pattern from a profile round-trips through edits instead of being
 /// lossily replaced.
-fn pattern_field(ui: &mut egui::Ui, pattern: &mut Vec<u8>) {
+fn pattern_field(ui: &mut egui::Ui, pattern: &mut Vec<u8>, refused: Option<&str>) {
     let mut text = format_escaped_bytes(pattern);
-    let resp = ui
-        .add(
-            egui::TextEdit::singleline(&mut text)
-                .desired_width(120.0)
-                .hint_text("pattern e.g. $GPGGA"),
-        )
-        .on_hover(&PATTERN_HOVER);
+    let resp = wiredata_ui::field::red_bordered(
+        ui,
+        refused.is_some(),
+        refused.unwrap_or_default(),
+        |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .desired_width(120.0)
+                    .hint_text("pattern e.g. $GPGGA"),
+            )
+        },
+    )
+    .on_hover(&PATTERN_HOVER);
     if resp.changed() {
         *pattern = parse_escaped_bytes(&text);
     }
@@ -789,13 +863,20 @@ fn mark_style_selector(ui: &mut egui::Ui, style: &mut MarkTimestampStyle) {
     }
 }
 
-fn mark_zda_talker_field(ui: &mut egui::Ui, talker: &mut String) {
+fn mark_zda_talker_field(ui: &mut egui::Ui, talker: &mut String, refused: Option<&str>) {
     ui.label("talker");
-    let response = ui.add(
-        egui::TextEdit::singleline(talker)
-            .desired_width(112.0)
-            .char_limit(MAX_ZDA_TALKER_ID_BYTES)
-            .hint_text("GP"),
+    let response = wiredata_ui::field::red_bordered(
+        ui,
+        refused.is_some(),
+        refused.unwrap_or_default(),
+        |ui| {
+            ui.add(
+                egui::TextEdit::singleline(talker)
+                    .desired_width(112.0)
+                    .char_limit(MAX_ZDA_TALKER_ID_BYTES)
+                    .hint_text("GP"),
+            )
+        },
     );
     if response.changed() {
         *talker = talker.to_ascii_uppercase();
@@ -814,16 +895,22 @@ fn mark_zda_talker_field(ui: &mut egui::Ui, talker: &mut String) {
 /// Free-text separator appended right after the timestamp — a space, `", "`, or
 /// a control byte as a `<XX>` hex escape (`<0A>` puts the data on a new line) —
 /// so the time stands apart from the adjacent data in the view and `.disp`.
-fn mark_separator_field(ui: &mut egui::Ui, separator: &mut String) {
+fn mark_separator_field(ui: &mut egui::Ui, separator: &mut String, refused: Option<&str>) {
     ui.label("sep");
     let mut text = format_escaped_bytes(separator.as_bytes());
-    let resp = ui
-        .add(
-            egui::TextEdit::singleline(&mut text)
-                .desired_width(100.0)
-                .hint_text("␣ ,"),
-        )
-        .on_hover(&SEPARATOR_HOVER);
+    let resp = wiredata_ui::field::red_bordered(
+        ui,
+        refused.is_some(),
+        refused.unwrap_or_default(),
+        |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .desired_width(100.0)
+                    .hint_text("␣ ,"),
+            )
+        },
+    )
+    .on_hover(&SEPARATOR_HOVER);
     if resp.changed() {
         // The separator is spliced into rendered text, so it stays a String;
         // escapes that don't decode to valid UTF-8 become U+FFFD.

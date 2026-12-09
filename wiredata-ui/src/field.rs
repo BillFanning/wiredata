@@ -1,11 +1,14 @@
 //! An input field drawn as invalid: the chrome both apps give a field whose
 //! value cannot be used (talker ADR-016 / listener ADR-019). What counts as
-//! invalid, and when to say so, stays with each app.
+//! invalid stays with each app; both outline a box whenever the value in it
+//! would be refused, except while it has the keyboard cursor (talker ADR-087 /
+//! listener ADR-103).
 
 /// "Broken value" red-box for any text-input field. Calls `add` to
 /// render the field, and when `invalid` is true tints the fill pink,
-/// paints a 2-px red outline just outside the widget rect, and
-/// attaches `msg` as the hover tooltip. Returns the field's
+/// paints a red outline [`OUTLINE_WIDTH`] wide just outside the widget rect, and
+/// attaches `msg` as the hover tooltip — except while the field has the
+/// keyboard cursor, so a value being typed does not flash. Returns the field's
 /// [`egui::Response`] unchanged so callers can still chain `lost_focus()`,
 /// `changed()`, etc.
 ///
@@ -28,11 +31,20 @@ where
     // theme and deep on the dark one without a second constant.
     let tint = crate::palette::tint(ui, red, TINT_ALPHA);
 
+    // The field's id is known only once it is drawn, so whether it has the
+    // cursor before then comes from the id it had last frame, kept under its
+    // place in the layout. The fill can lag the cursor by a frame; the
+    // outline and the hover, decided after drawing, cannot.
+    let key = ui.next_auto_id().with("red_bordered");
+    let typing = ui
+        .data(|d| d.get_temp::<egui::Id>(key))
+        .is_some_and(|id| ui.memory(|m| m.has_focus(id)));
+
     // No `ui.scope`: a scope inherits a wrapping layout, and a field inside
     // it then shrinks to the room left on the row instead of wrapping to the
     // next one. The fill is set on the caller's own `Ui` and put back, so the
     // field's id never depends on whether it is invalid either.
-    let resp = if invalid {
+    let resp = if invalid && !typing {
         let v = ui.visuals_mut();
         let saved = (v.text_edit_bg_color, v.extreme_bg_color);
         // Pink fill via the two fields TextEdit might read:
@@ -47,13 +59,19 @@ where
     } else {
         add(ui)
     };
-    if invalid {
+    ui.data_mut(|d| d.insert_temp(key, resp.id));
+    if invalid && !resp.has_focus() {
         outline_invalid(ui, resp.rect);
         resp.on_hover_text(msg)
     } else {
         resp
     }
 }
+
+/// How wide the invalid outline is, in points: heavier than a box's own
+/// border, so it reads as a mark rather than a frame, but not so heavy that it
+/// crowds the controls beside it.
+pub const OUTLINE_WIDTH: f32 = 4.0 / 3.0;
 
 /// The red outline alone, for a field that is not a text box (a drop-down),
 /// where [`red_bordered`]'s fill does not apply. Painted just outside
@@ -63,7 +81,7 @@ pub fn outline_invalid(ui: &egui::Ui, rect: egui::Rect) {
     ui.painter().rect_stroke(
         rect,
         egui::CornerRadius::same(2),
-        egui::Stroke::new(2.0_f32, crate::palette::active(ui).fault),
+        egui::Stroke::new(OUTLINE_WIDTH, crate::palette::active(ui).fault),
         egui::StrokeKind::Outside,
     );
 }
@@ -104,5 +122,46 @@ mod tests {
                 "and the tint is taken off after it"
             );
         });
+    }
+
+    /// Whether a frame painted the invalid outline: an [`OUTLINE_WIDTH`] stroke in the
+    /// fault colour.
+    fn outlined(output: &egui::FullOutput, fault: egui::Color32) -> bool {
+        output.shapes.iter().any(|clipped| match &clipped.shape {
+            egui::Shape::Rect(rect) => {
+                rect.stroke.width == OUTLINE_WIDTH && rect.stroke.color == fault
+            }
+            _ => false,
+        })
+    }
+
+    /// A refused value is not outlined while its box has the keyboard
+    /// cursor, so a half-typed value does not flash, and is outlined as soon
+    /// as the cursor leaves.
+    #[test]
+    fn an_invalid_field_is_not_outlined_while_it_is_being_typed_in() {
+        let ctx = egui::Context::default();
+        let mut text = "192.168.1.".to_owned();
+        let mut frame = || {
+            let mut seen = None;
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let fault = crate::palette::active(ui).fault;
+                let resp = red_bordered(ui, true, "bad", |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut text).id_salt("field"))
+                });
+                seen = Some((resp.id, fault));
+            });
+            let (id, fault) = seen.expect("the frame ran");
+            (id, outlined(&output, fault))
+        };
+        let (id, before) = frame();
+        assert!(before, "outlined while the cursor is elsewhere");
+        ctx.memory_mut(|m| m.request_focus(id));
+        let _ = frame();
+        let (_, typing) = frame();
+        assert!(!typing, "not outlined while the cursor is in it");
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        let (_, after) = frame();
+        assert!(after, "outlined again once the cursor leaves");
     }
 }

@@ -5,6 +5,7 @@ use std::{net::Ipv4Addr, ops::ControlFlow};
 
 use wiredata_ui::hover::{Hover, ShowHover};
 
+use crate::core::channel::ChannelField;
 use crate::gui::draft::{
     multicast_ttl, ConnDraft, ConnKind, PayloadKind, ScheduleDraft, UdpModeDraft,
 };
@@ -71,28 +72,22 @@ pub(in crate::gui) fn show_interface_summary(ui: &mut egui::Ui, conn: &ConnDraft
 /// config is visible at a glance without expanding the editor. Uses the
 /// draft's current strings — invalid or missing parts show as `?`.
 pub(in crate::gui) fn interface_summary(conn: &ConnDraft) -> String {
-    /// Show `s` if it's non-empty AND `valid(s)` is true; otherwise
-    /// the `?` placeholder — which [`show_interface_summary`] paints
-    /// as a red pill. Drives the at-a-glance "this channel can't
-    /// start yet" cue for both missing AND malformed values.
-    fn or_q(s: &str, valid: impl Fn(&str) -> bool) -> &str {
-        if s.is_empty() || !valid(s) {
-            "?"
+    // The `?`s are the boxes Start's reasons name, so the two cannot
+    // disagree (ADR-087).
+    let refused = channel_refusals(conn);
+    // `s`, or the `?` [`show_interface_summary`] paints as a red pill when
+    // the box is refused.
+    let or_q = |s: &'_ str, field: Field| -> String {
+        if refused.get(field).is_some() {
+            "?".to_owned()
         } else {
-            s
+            s.to_owned()
         }
-    }
-    // Validators line up with `channel_blockers` so the summary's `?`s
-    // match the disabled-Start tooltip exactly.
-    let ok_ipv4 = |s: &str| s.parse::<Ipv4Addr>().is_ok();
-    let ok_ip = |s: &str| s.parse::<std::net::IpAddr>().is_ok();
-    let ok_group = |s: &str| ok_ipv4(s) && !not_a_multicast_group(s);
-    let ok_port = |s: &str| usable_port(s);
-    let ok_any = |_: &str| true;
+    };
     let lp = if conn.local_port.is_empty() {
         String::new()
     } else {
-        format!(" (local {})", conn.local_port)
+        format!(" (local {})", or_q(&conn.local_port, Field::LocalPort))
     };
     match conn.kind() {
         ConnKind::Serial => {
@@ -114,8 +109,8 @@ pub(in crate::gui) fn interface_summary(conn: &ConnDraft) -> String {
             let baud = conn.baud_rate.to_string();
             format!(
                 "Serial: {} {},{},{},{} flow:{}",
-                or_q(&conn.serial_port, ok_any),
-                or_q(&baud, |s| s != "0"),
+                or_q(&conn.serial_port, Field::SerialPort),
+                or_q(&baud, Field::BaudRate),
                 data,
                 parity,
                 stop,
@@ -128,27 +123,119 @@ pub(in crate::gui) fn interface_summary(conn: &ConnDraft) -> String {
                 UdpModeDraft::Broadcast => ("broadcast", &conn.udp_broadcast),
                 UdpModeDraft::Multicast => ("multicast", &conn.udp_multicast),
             };
-            let addr = match conn.udp_mode {
-                UdpModeDraft::Unicast => or_q(&pair.addr, ok_ip),
-                UdpModeDraft::Broadcast => or_q(&pair.addr, ok_ipv4),
-                UdpModeDraft::Multicast => or_q(&pair.addr, ok_group),
-            };
+            let addr = or_q(&pair.addr, Field::Address);
             // An IPv6 address is bracketed, as in a socket address, so its
             // last group does not read as the port.
             let addr = if addr.contains(':') {
                 format!("[{addr}]")
             } else {
-                addr.to_owned()
+                addr
             };
-            format!("UDP {label} {addr}:{}{lp}", or_q(&pair.port, ok_port))
+            format!("UDP {label} {addr}:{}{lp}", or_q(&pair.port, Field::Port))
         }
     }
 }
 
-/// A start-blocker sink: receives each blocker as a **lazy** formatter (so a
-/// caller that only asks "is there any?" never formats or allocates) and can
-/// stop the walk early by returning `Break`.
-type BlockerSink<'s> = dyn FnMut(&dyn Fn() -> String) -> ControlFlow<()> + 's;
+/// A start-blocker sink: receives each blocker as the box it is about, if
+/// one, and a **lazy** formatter (so a caller that only asks "is there any?"
+/// never formats or allocates), and can stop the walk early by returning
+/// `Break`.
+type BlockerSink<'s> = dyn FnMut(Option<Field>, &dyn Fn() -> String) -> ControlFlow<()> + 's;
+
+/// A box in a channel's editor that a reason Start is disabled can be about.
+/// A message's boxes carry the message's index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::gui) enum Field {
+    SerialPort,
+    BaudRate,
+    /// The destination address, or the multicast group.
+    Address,
+    /// The destination port.
+    Port,
+    LocalPort,
+    Ttl,
+    Interval(usize),
+    Hex(usize),
+    NmeaTalker(usize),
+    NmeaSentence(usize),
+}
+
+impl From<ChannelField> for Field {
+    fn from(field: ChannelField) -> Self {
+        match field {
+            ChannelField::SerialPort => Self::SerialPort,
+            ChannelField::BaudRate => Self::BaudRate,
+            ChannelField::Address => Self::Address,
+            ChannelField::Port => Self::Port,
+            ChannelField::Ttl => Self::Ttl,
+        }
+    }
+}
+
+/// The boxes a check refuses, each with the check's words: what the editor
+/// outlines (ADR-087). A box is in it whenever its value would be refused;
+/// whether it has the keyboard cursor is the outline's concern.
+#[derive(Debug, Default)]
+pub(in crate::gui) struct Refusals(Vec<(Field, String)>);
+
+impl Refusals {
+    /// Why `field` is refused, each reason on its own line; `None` when it
+    /// is not.
+    pub(in crate::gui) fn get(&self, field: Field) -> Option<String> {
+        let reasons: Vec<&str> = self
+            .0
+            .iter()
+            .filter(|(f, _)| *f == field)
+            .map(|(_, why)| why.as_str())
+            .collect();
+        (!reasons.is_empty()).then(|| reasons.join("\n"))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &(Field, String)> {
+        self.0.iter()
+    }
+
+    /// The boxes a walk names, with the reason's words as a hover: without
+    /// the "Channel: " or "Message N: " the list of reasons puts first.
+    fn collect(walk: impl FnOnce(&mut BlockerSink) -> ControlFlow<()>) -> Self {
+        let mut out = Vec::new();
+        let _ = walk(&mut |field, blocker| {
+            if let Some(field) = field {
+                let line = blocker();
+                let words = line.split_once(": ").map_or(line.as_str(), |(_, w)| w);
+                let mut chars = words.chars();
+                let hover = chars
+                    .next()
+                    .map(|first| first.to_uppercase().chain(chars).collect())
+                    .unwrap_or_default();
+                out.push((field, hover));
+            }
+            ControlFlow::Continue(())
+        });
+        Self(out)
+    }
+}
+
+/// The channel's interface boxes that Start's reasons name.
+pub(in crate::gui) fn channel_refusals(conn: &ConnDraft) -> Refusals {
+    Refusals::collect(|sink| channel_blockers(conn, sink))
+}
+
+/// A message's boxes that Start's reasons name. `idx` is the message's
+/// index, as its [`Field`]s carry it.
+pub(in crate::gui) fn message_refusals(
+    idx: usize,
+    entry: &ScheduleDraft,
+    analysis: &MessageDraftAnalysis,
+) -> Refusals {
+    Refusals::collect(|sink| message_blockers(idx, entry, analysis, sink))
+}
 
 /// Enumerate the specific reasons the Start button is disabled for a
 /// channel — one human-readable line per problem. Returned in the same
@@ -160,7 +247,7 @@ pub(in crate::gui) fn start_blockers_analyzed(
     analyses: &[MessageAnalysisCache],
 ) -> Vec<String> {
     let mut out = Vec::new();
-    let _ = visit_start_blockers(conn, messages, analyses, &mut |blocker| {
+    let _ = visit_start_blockers(conn, messages, analyses, &mut |_, blocker| {
         out.push(blocker());
         ControlFlow::Continue(())
     });
@@ -176,7 +263,7 @@ pub(in crate::gui) fn any_start_blocker_analyzed(
     messages: &[ScheduleDraft],
     analyses: &[MessageAnalysisCache],
 ) -> bool {
-    visit_start_blockers(conn, messages, analyses, &mut |_| ControlFlow::Break(())).is_break()
+    visit_start_blockers(conn, messages, analyses, &mut |_, _| ControlFlow::Break(())).is_break()
 }
 
 /// Why this channel's interface fields cannot run, without the "Channel: "
@@ -185,7 +272,7 @@ pub(in crate::gui) fn any_start_blocker_analyzed(
 /// generic line).
 pub(in crate::gui) fn interface_blockers(conn: &ConnDraft) -> Vec<String> {
     let mut out = Vec::new();
-    let _ = channel_blockers(conn, &mut |blocker| {
+    let _ = channel_blockers(conn, &mut |_, blocker| {
         let line = blocker();
         out.push(
             line.strip_prefix("Channel: ")
@@ -205,18 +292,20 @@ fn visit_start_blockers(
 ) -> ControlFlow<()> {
     channel_blockers(conn, sink)?;
     if messages.is_empty() {
-        sink(&|| "No messages defined — add at least one".to_string())?;
+        sink(None, &|| {
+            "No messages defined — add at least one".to_string()
+        })?;
     } else {
         let mut any_complete = false;
         for (i, message) in messages.iter().enumerate() {
             let Some(analysis) = analyses.get(i).and_then(|cached| cached.analysis.as_ref()) else {
-                return sink(&|| "Message analysis is not ready".to_string());
+                return sink(None, &|| "Message analysis is not ready".to_string());
             };
             any_complete |= analysis.config.is_some();
             message_blockers(i, message, analysis, sink)?;
         }
         if !any_complete {
-            sink(&|| "No message is fully filled in".to_string())?;
+            sink(None, &|| "No message is fully filled in".to_string())?;
         }
     }
     ControlFlow::Continue(())
@@ -226,7 +315,9 @@ fn channel_blockers(conn: &ConnDraft, sink: &mut BlockerSink) -> ControlFlow<()>
     match conn.kind() {
         ConnKind::Serial => {
             if conn.serial_port.is_empty() {
-                sink(&|| "Channel: select a serial port".to_string())?;
+                sink(Some(Field::SerialPort), &|| {
+                    "Channel: select a serial port".to_string()
+                })?;
             }
         }
         ConnKind::Udp => {
@@ -246,28 +337,38 @@ fn channel_blockers(conn: &ConnDraft, sink: &mut BlockerSink) -> ControlFlow<()>
                 } else {
                     "IPv4"
                 };
-                sink(&|| format!("Channel: {mode_label} {addr_label} must be {what}"))?;
+                sink(Some(Field::Address), &|| {
+                    format!("Channel: {mode_label} {addr_label} must be {what}")
+                })?;
             }
-            if pair.port.is_empty() || pair.port.parse::<u16>().is_err() {
-                sink(&|| format!("Channel: {mode_label} port must be 1–65535"))?;
+            if pair.port.parse::<u16>().is_err() {
+                sink(Some(Field::Port), &|| {
+                    format!("Channel: {mode_label} port must be 1–65535")
+                })?;
             }
             if invalid_parse::<u16>(&conn.local_port) {
-                sink(&|| "Channel: local port must be 1–65535".to_string())?;
+                sink(Some(Field::LocalPort), &|| {
+                    "Channel: local port must be 1–65535".to_string()
+                })?;
             }
             if conn.udp_mode == UdpModeDraft::Multicast
                 && multicast_ttl(&conn.udp_multicast_ttl).is_none()
             {
-                sink(&|| "Channel: multicast TTL must be 0–255".to_string())?;
+                sink(Some(Field::Ttl), &|| {
+                    "Channel: multicast TTL must be 0–255".to_string()
+                })?;
             }
         }
     }
     // What the core refuses, said once and in the core's words: the same
-    // rules the CLI and Save apply (TI-4, TD-5). A draft that does not yet
-    // convert was reported above.
-    if let Some(interface) = conn.to_config() {
-        for problem in interface.problems() {
-            sink(&|| format!("Channel: {problem}"))?;
-        }
+    // rules the CLI and Save apply (TI-4, TD-5). A box that does not read
+    // yet was reported above, and the core checks the rest beside a value
+    // it accepts in its place, so a port of 0 is refused even while the
+    // address is half-typed.
+    for problem in conn.readable_config().problems() {
+        sink(problem.field().map(Field::from), &|| {
+            format!("Channel: {problem}")
+        })?;
     }
     ControlFlow::Continue(())
 }
@@ -283,25 +384,35 @@ fn message_blockers(
     // analysis-level fallbacks below only apply to messages whose fields
     // all individually pass (same precedence the Vec-building code had).
     let mut any = false;
-    let mut emit = |blocker: &dyn Fn() -> String| -> ControlFlow<()> {
+    let mut emit = |field: Field, blocker: &dyn Fn() -> String| -> ControlFlow<()> {
         any = true;
-        sink(blocker)
+        sink(Some(field), blocker)
     };
     if entry.interval_ms.is_empty() {
-        emit(&|| format!("Message {n}: interval is empty"))?;
+        emit(Field::Interval(idx), &|| {
+            format!("Message {n}: interval is empty")
+        })?;
     } else if entry.interval_ms.parse::<u64>().is_err() {
-        emit(&|| format!("Message {n}: interval must be a whole number"))?;
+        emit(Field::Interval(idx), &|| {
+            format!("Message {n}: interval must be a whole number")
+        })?;
     }
     match entry.payload_kind {
         PayloadKind::Hex if !hex_valid(&entry.hex_data) => {
-            emit(&|| format!("Message {n}: hex is empty or invalid"))?;
+            emit(Field::Hex(idx), &|| {
+                format!("Message {n}: hex is empty or invalid")
+            })?;
         }
         PayloadKind::Nmea => {
             if entry.nmea_talker.is_empty() {
-                emit(&|| format!("Message {n}: NMEA talker is empty"))?;
+                emit(Field::NmeaTalker(idx), &|| {
+                    format!("Message {n}: NMEA talker is empty")
+                })?;
             }
             if entry.nmea_sentence_type.is_empty() {
-                emit(&|| format!("Message {n}: NMEA sentence type is empty"))?;
+                emit(Field::NmeaSentence(idx), &|| {
+                    format!("Message {n}: NMEA sentence type is empty")
+                })?;
             }
         }
         // UTF-8 / UTF-16 / ASCII payloads accept any string at this layer.
@@ -309,9 +420,11 @@ fn message_blockers(
     }
     if !any {
         match (&analysis.config, &analysis.validation_error) {
-            (Some(_), Some(error)) => sink(&|| format!("Message {n}: {error}"))?,
+            (Some(_), Some(error)) => sink(None, &|| format!("Message {n}: {error}"))?,
             (Some(_), None) => {}
-            (None, _) => sink(&|| format!("Message {n}: configuration is incomplete or invalid"))?,
+            (None, _) => sink(None, &|| {
+                format!("Message {n}: configuration is incomplete or invalid")
+            })?,
         }
     }
     ControlFlow::Continue(())
@@ -332,7 +445,7 @@ mod tests {
 
         let analysis = MessageDraftAnalysis::build(&draft);
         let mut blockers = Vec::new();
-        let _ = message_blockers(0, &draft, &analysis, &mut |blocker| {
+        let _ = message_blockers(0, &draft, &analysis, &mut |_, blocker| {
             blockers.push(blocker());
             ControlFlow::Continue(())
         });
@@ -409,7 +522,7 @@ mod tests {
 
     fn channel_blocker_texts(conn: &ConnDraft) -> Vec<String> {
         let mut texts = Vec::new();
-        let _ = channel_blockers(conn, &mut |blocker| {
+        let _ = channel_blockers(conn, &mut |_, blocker| {
             texts.push(blocker());
             ControlFlow::Continue(())
         });
@@ -465,6 +578,170 @@ mod tests {
         serial.serial_port = "COM1".to_owned();
         serial.baud_rate = 0;
         assert!(interface_summary(&serial).starts_with("Serial: COM1 ?,"));
+    }
+
+    /// A spread of channel drafts: every kind and mode, with each box empty,
+    /// half-typed, refused by the core, or good.
+    fn generated_conns() -> Vec<ConnDraft> {
+        let mut out = Vec::new();
+        for port in ["", "COM1"] {
+            for baud in [0, 9600] {
+                let mut conn = ConnDraft::new(ConnKind::Serial);
+                conn.serial_port = port.to_owned();
+                conn.baud_rate = baud;
+                out.push(conn);
+            }
+        }
+        let addrs = ["", "192.168.1.", "192.168.1.5", "239.0.0.1", "fe80::1", "x"];
+        let ports = ["", "0", "5000", "99999"];
+        let locals = ["", "4000", "abc"];
+        let ttls = ["", "1", "256"];
+        for mode in [
+            UdpModeDraft::Unicast,
+            UdpModeDraft::Broadcast,
+            UdpModeDraft::Multicast,
+        ] {
+            for addr in addrs {
+                for port in ports {
+                    for local in locals {
+                        for ttl in ttls {
+                            let mut conn = ConnDraft::new(ConnKind::Udp);
+                            conn.udp_mode = mode;
+                            let pair = match mode {
+                                UdpModeDraft::Unicast => &mut conn.udp_unicast,
+                                UdpModeDraft::Broadcast => &mut conn.udp_broadcast,
+                                UdpModeDraft::Multicast => &mut conn.udp_multicast,
+                            };
+                            pair.addr = addr.to_owned();
+                            pair.port = port.to_owned();
+                            conn.local_port = local.to_owned();
+                            conn.udp_multicast_ttl = ttl.to_owned();
+                            out.push(conn);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// ADR-087: every reason Start gives about the channel names the box it
+    /// is about, and that box is outlined with the reason's words, so the
+    /// outlines and the reasons cannot disagree. The summary's `?`s come from
+    /// the same list.
+    #[test]
+    fn outlined_equals_refused() {
+        for conn in generated_conns() {
+            let reasons = channel_blocker_texts(&conn);
+            let refused = channel_refusals(&conn);
+            assert_eq!(
+                refused.len(),
+                reasons.len(),
+                "every channel reason names a box: {reasons:?}"
+            );
+            for reason in &reasons {
+                let words = reason.strip_prefix("Channel: ").expect("a channel reason");
+                assert!(
+                    refused
+                        .iter()
+                        .any(|(_, why)| why.to_lowercase() == words.to_lowercase()),
+                    "{reason:?} is some box's hover"
+                );
+            }
+            let summary = interface_summary(&conn);
+            let shown = [
+                Field::SerialPort,
+                Field::BaudRate,
+                Field::Address,
+                Field::Port,
+            ]
+            .into_iter()
+            .filter(|field| refused.get(*field).is_some())
+            .count()
+                + usize::from(
+                    !conn.local_port.is_empty() && refused.get(Field::LocalPort).is_some(),
+                );
+            assert_eq!(
+                summary.matches('?').count(),
+                shown,
+                "the summary {summary:?} marks each refused box it shows"
+            );
+        }
+    }
+
+    /// The 2026-11-30 case: a destination left half-typed, never submitted,
+    /// is refused, so its box is outlined.
+    #[test]
+    fn a_half_typed_destination_is_refused() {
+        let mut conn = ConnDraft::new(ConnKind::Udp);
+        conn.udp_mode = UdpModeDraft::Unicast;
+        conn.udp_unicast.addr = "192.168.1.".to_owned();
+        conn.udp_unicast.port = "5000".to_owned();
+        let refused = channel_refusals(&conn);
+        assert_eq!(
+            refused.get(Field::Address).as_deref(),
+            Some("Destination address must be an IPv4 or IPv6 address")
+        );
+        assert_eq!(refused.get(Field::Port), None);
+
+        // The core checks the boxes that do read beside it.
+        conn.udp_unicast.port = "0".to_owned();
+        let refused = channel_refusals(&conn);
+        assert!(refused.get(Field::Address).is_some());
+        assert_eq!(
+            refused.get(Field::Port).as_deref(),
+            Some("The destination port is 0; choose port number from 1 to 65535")
+        );
+    }
+
+    /// A message's own boxes are outlined with the words Start gives for
+    /// them, and a whole message that does not compile names no box.
+    #[test]
+    fn a_message_box_is_refused_with_the_reasons_words() {
+        let entry = ScheduleDraft {
+            payload_kind: PayloadKind::Nmea,
+            interval_ms: String::new(),
+            nmea_talker: String::new(),
+            nmea_sentence_type: "GGA".to_owned(),
+            ..ScheduleDraft::default()
+        };
+        let analysis = MessageDraftAnalysis::build(&entry);
+        let refused = message_refusals(2, &entry, &analysis);
+        assert_eq!(
+            refused.get(Field::Interval(2)).as_deref(),
+            Some("Interval is empty")
+        );
+        assert_eq!(
+            refused.get(Field::NmeaTalker(2)).as_deref(),
+            Some("NMEA talker is empty")
+        );
+        assert_eq!(refused.get(Field::NmeaSentence(2)), None);
+        assert_eq!(refused.len(), 2);
+
+        let marker = ScheduleDraft {
+            payload_kind: PayloadKind::Ascii,
+            ascii_text: "active‹replacement".to_owned(),
+            ..ScheduleDraft::default()
+        };
+        let analysis = MessageDraftAnalysis::build(&marker);
+        assert_eq!(message_refusals(0, &marker, &analysis).len(), 0);
+    }
+
+    /// A channel that can start outlines nothing.
+    #[test]
+    fn a_valid_channel_outlines_nothing() {
+        let mut conn = ConnDraft::new(ConnKind::Udp);
+        conn.udp_unicast.addr = "127.0.0.1".to_owned();
+        conn.udp_unicast.port = "9000".to_owned();
+        assert_eq!(channel_refusals(&conn).len(), 0);
+        let entry = ScheduleDraft {
+            payload_kind: PayloadKind::Utf8,
+            utf8_text: "hello".to_owned(),
+            interval_ms: "100".to_owned(),
+            ..ScheduleDraft::default()
+        };
+        let analysis = MessageDraftAnalysis::build(&entry);
+        assert_eq!(message_refusals(0, &entry, &analysis).len(), 0);
     }
 
     /// The shared baud box applies only a positive rate, so a rate of zero can

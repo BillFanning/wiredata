@@ -121,6 +121,14 @@ pub enum RtsByFlow {
     Paced,
 }
 
+/// Why the app would refuse the port or the baud rate, if it would. Each
+/// outlines its drop-down, with these words in the hover.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Refused<'a> {
+    pub port: Option<&'a str>,
+    pub baud: Option<&'a str>,
+}
+
 /// What the first line reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SettingsResponse {
@@ -144,14 +152,14 @@ pub struct LinesResponse {
 /// The first line: Port (with its refresh button), Baud, Data bits, Parity and
 /// Stop bits. `ports` is the port list, `None` until one has been read. `id`
 /// keeps this instance's drop-downs and typed text apart from any other's.
-/// `port_wanted` outlines the Port drop-down as invalid while no port is
-/// chosen: the app sets it once a start has needed one.
+/// `refused` outlines the Port or Baud drop-down as invalid, with the app's
+/// words for why in its hover.
 pub fn settings_line(
     ui: &mut egui::Ui,
     id: egui::Id,
     settings: &mut SerialSettings,
     ports: Option<&[String]>,
-    port_wanted: bool,
+    refused: Refused,
 ) -> SettingsResponse {
     let before = settings.clone();
     let mut refresh_ports = false;
@@ -219,17 +227,19 @@ pub fn settings_line(
             }
         });
     ui.data_mut(|d| d.insert_temp(text_id, typed));
-    if port_wanted && settings.port.is_empty() {
-        crate::field::outline_invalid(ui, combo.response.rect);
+    let mut port = combo.response;
+    if let Some(why) = refused.port {
+        crate::field::outline_invalid(ui, port.rect);
+        port = port.on_hover_text(why);
     }
     // Listed again as the drop-down opens: a port may have come or gone.
-    refresh_ports |= combo.response.on_hover(&PORT_HOVER).clicked();
+    refresh_ports |= port.on_hover(&PORT_HOVER).clicked();
     refresh_ports |= ui
         .small_button(REFRESH_GLYPH)
         .on_hover_text("Refresh port list")
         .clicked();
 
-    baud_combo(ui, id, &mut settings.baud);
+    baud_combo(ui, id, &mut settings.baud, refused.baud);
     option_combo(
         ui,
         ("Data bits", &DATA_BITS_HOVER),
@@ -429,7 +439,7 @@ const BAUD_DIGITS: usize = 8;
 
 /// Baud and its drop-down: the offered rates, then a box for any other. The
 /// list stays open while the box is typed in, and closes itself after a choice.
-fn baud_combo(ui: &mut egui::Ui, id: egui::Id, baud: &mut u32) {
+fn baud_combo(ui: &mut egui::Ui, id: egui::Id, baud: &mut u32, refused: Option<&str>) {
     let text_id = id.with("baud_text");
     let mut typed = ui
         .data(|d| d.get_temp::<String>(text_id))
@@ -439,7 +449,7 @@ fn baud_combo(ui: &mut egui::Ui, id: egui::Id, baud: &mut u32) {
     let widest = "9".repeat(BAUD_DIGITS);
     let width = combo_width(ui, [widest.as_str(), "custom"]);
     label_for_combo(ui, "Baud", &BAUD_HOVER, width);
-    egui::ComboBox::from_id_salt(id.with("baud"))
+    let combo = egui::ComboBox::from_id_salt(id.with("baud"))
         .selected_text(baud.to_string())
         .width(width)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -466,8 +476,15 @@ fn baud_combo(ui: &mut egui::Ui, id: egui::Id, baud: &mut u32) {
                 typed.clear();
             }
         })
-        .response
-        .on_hover(&BAUD_HOVER);
+        .response;
+    let combo = match refused {
+        Some(why) => {
+            crate::field::outline_invalid(ui, combo.rect);
+            combo.on_hover_text(why)
+        }
+        None => combo,
+    };
+    combo.on_hover(&BAUD_HOVER);
     ui.data_mut(|d| d.insert_temp(text_id, typed));
 }
 
@@ -834,7 +851,7 @@ mod tests {
                 }
             };
             let first = line(ui, &mut |ui| {
-                settings_line(ui, id, &mut s, Some(&ports), false);
+                settings_line(ui, id, &mut s, Some(&ports), Refused::default());
             });
             let mut flow = s.flow;
             let second = line(ui, &mut |ui| {
@@ -888,7 +905,9 @@ mod tests {
                     ..settings()
                 };
                 width = ui
-                    .horizontal(|ui| settings_line(ui, egui::Id::new("w"), &mut s, ports, false))
+                    .horizontal(|ui| {
+                        settings_line(ui, egui::Id::new("w"), &mut s, ports, Refused::default())
+                    })
                     .response
                     .rect
                     .width();

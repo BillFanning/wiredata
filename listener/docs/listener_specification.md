@@ -1,19 +1,16 @@
-# Listener Specification v2.7.4
+# Listener Specification v2.7.5
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-12-08) — Marks are placed once, for the view and the Display recording alike:
+Revision note (2026-12-08) — every refused box is outlined:
 
-- **§50.2.** The view and the Display recording take the stream's bytes once
-  they are released, and place each Mark on that one stream. A Before
-  timestamp on a match split across reads is now in the `.disp` where the
-  view shows it. The few bytes at the end of a read that could start a
-  marked match wait for the next read, for at most 200 ms.
-- **§87.** The view keeps the Mark of every byte it still holds, up to
-  4,096, rather than only those of the Channel's newest 256 firings.
+- **§71.** In a Channel's editor, a box is outlined whenever the value in it
+  would be refused, except while it has the keyboard cursor. The outline
+  comes from the same check that refuses the commit. A port is outlined
+  while it is unset, not only once a Start has needed it.
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -1645,6 +1642,17 @@ passes, so two valid edits cannot combine into an invalid Channel. The GUI's
 commit is checked before anything is queued: one that fails changes nothing,
 and its reasons are shown on the Channel. Save therefore writes only Channels
 that passed, and those it kept (below).
+
+**Refused values are outlined (ADR-103).** In the GUI's Channel editor, a box
+is outlined whenever the value in it would be refused, except while it has the
+keyboard cursor. The outline comes from the same check, run on the edited
+settings whenever they change, together with a name another Channel has and a
+port not yet chosen, which Start refuses. It is the outline both apps share:
+a thin line in the fault colour, a little heavier than a box's border, over a
+tinted fill, with the check's words in the box's hover. A drop-down gets the outline without the fill. Two
+overlapping Record triggers outline both patterns. A problem with no box in
+the editor, such as a kind that does not match the interface, a Channel that
+cannot be read or too many rules, is given only where the refusal is.
 
 **Channels that could not load (ADR-088).** A Channel that cannot be read is
 kept exactly as the profile wrote it; one that reads but fails the check is kept

@@ -13,6 +13,14 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-08) — a change before the open restarts it:
+
+- **§3.2, §5.6** — a change to the interface or an interval made before a
+  channel's interface opens restarts the open at once with the new settings,
+  so the newest change is the one used (ADR-080).
+
+---
+
 Revision note (2026-12-08) — a running channel cannot be renamed:
 
 - **§2.4** — a channel can be renamed only while it is stopped. A running

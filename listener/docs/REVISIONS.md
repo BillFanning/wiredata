@@ -12,6 +12,16 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-08) — Marks are placed once, for the view and the Display recording alike:
+
+- **§50.2.** The view and the Display recording take the stream's bytes once
+  they are released, and place each Mark on that one stream. A Before
+  timestamp on a match split across reads is now in the `.disp` where the
+  view shows it. The few bytes at the end of a read that could start a
+  marked match wait for the next read, for at most 200 ms.
+- **§87.** The view keeps the Mark of every byte it still holds, up to
+  4,096, rather than only those of the Channel's newest 256 firings.
+
 Revision note (2026-12-08) — a failed begin leaves a recording's files as it found them:
 
 - **§57.** A begin that fails leaves the `.raw` and its `.raw.idx` as it

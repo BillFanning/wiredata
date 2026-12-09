@@ -488,18 +488,18 @@ fn channel_errors(channel: &ChannelConfig) -> Vec<ChannelConfigError> {
 
     // Match Rules (§50.2, §165). A `BytePattern` with an empty pattern would match
     // everywhere (an empty needle is always found) — reject it.
-    for rule in &channel.match_rules {
+    for (position, rule) in channel.match_rules.iter().enumerate() {
         match &rule.condition {
             MatchCondition::BytePattern { pattern } if pattern.is_empty() => {
-                errors.push(ChannelConfigError::EmptyMatchPattern);
+                errors.push(ChannelConfigError::EmptyMatchPattern { position });
             }
             // An empty set can never fire: a rule that does nothing is a mistake.
             MatchCondition::AnyByte { bytes } if bytes.is_empty() => {
-                errors.push(ChannelConfigError::EmptyByteSet);
+                errors.push(ChannelConfigError::EmptyByteSet { position });
             }
             _ => {}
         }
-        for action in &rule.actions {
+        for (index, action) in rule.actions.iter().enumerate() {
             if let MatchAction::Mark {
                 timestamp:
                     Some(MarkTimestamp {
@@ -509,7 +509,11 @@ fn channel_errors(channel: &ChannelConfig) -> Vec<ChannelConfigError> {
             } = action
             {
                 if let Err(error) = crate::core::validate_zda_talker_id(talker) {
-                    errors.push(ChannelConfigError::InvalidZdaTalkerId(error));
+                    errors.push(ChannelConfigError::InvalidZdaTalkerId {
+                        position,
+                        action: index,
+                        error,
+                    });
                 }
             }
         }
@@ -663,20 +667,117 @@ pub enum ChannelConfigError {
     InvalidChannelName,
     #[error("another channel has this name; names must be unique")]
     DuplicateChannelName,
+    /// `position` is the rule's place in the channel's list, from 0.
     #[error("a match rule's byte pattern is empty; it would match at every byte")]
-    EmptyMatchPattern,
+    EmptyMatchPattern { position: usize },
     #[error("a match rule's byte set is empty; it would never match")]
-    EmptyByteSet,
+    EmptyByteSet { position: usize },
     #[error("the {field} \"{value}\" is not a valid address here")]
     InvalidAddress { field: &'static str, value: String },
     /// The channel's TOML could not be read as a channel at all.
     #[error("{0}")]
     Unreadable(String),
-    #[error("invalid NMEA ZDA Mark talker ID: {0}")]
-    InvalidZdaTalkerId(crate::core::ZdaTalkerIdError),
+    /// `action` is the Mark's place in the rule's actions, from 0.
+    #[error("invalid NMEA ZDA Mark talker ID: {error}")]
+    InvalidZdaTalkerId {
+        position: usize,
+        action: usize,
+        error: crate::core::ZdaTalkerIdError,
+    },
     /// A setting outside its limit (ADR-048, §71).
     #[error(transparent)]
     Limit(LimitError),
+}
+
+/// A setting a [`ChannelConfigError`] is about, for the window to outline
+/// (ADR-103).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigField {
+    Name,
+    BindAddress,
+    MulticastGroup,
+    MulticastInterface,
+    SharedPort,
+    Retention,
+    FontSize,
+    RawSizeCap,
+    DisplaySizeCap,
+    /// A part of the match rule at this place in the channel's list, from 0.
+    Rule(usize, RulePart),
+}
+
+/// A part of a match rule. A Mark's settings carry the action's place in the
+/// rule's actions, from 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RulePart {
+    Name,
+    Pattern,
+    ByteSet,
+    Quiet,
+    Actions,
+    ZdaTalker { action: usize },
+    Separator { action: usize },
+}
+
+impl ChannelConfigError {
+    /// The settings this problem is about; none for one about the channel as
+    /// a whole. Two overlapping rules name both patterns.
+    pub fn fields(&self) -> Vec<ConfigField> {
+        use ConfigField as F;
+        match self {
+            Self::KindInterfaceMismatch | Self::Unreadable(_) => vec![],
+            Self::MissingMulticastGroup => vec![F::MulticastGroup],
+            Self::SharedPortUnicast => vec![F::SharedPort],
+            Self::UnboundedRetention => vec![F::Retention],
+            Self::InvalidChannelName | Self::DuplicateChannelName => vec![F::Name],
+            Self::EmptyMatchPattern { position } => vec![F::Rule(*position, RulePart::Pattern)],
+            Self::EmptyByteSet { position } => vec![F::Rule(*position, RulePart::ByteSet)],
+            Self::InvalidAddress { field, .. } => match *field {
+                "bind address" => vec![F::BindAddress],
+                "multicast group" => vec![F::MulticastGroup],
+                "multicast interface" => vec![F::MulticastInterface],
+                _ => vec![],
+            },
+            Self::InvalidZdaTalkerId {
+                position, action, ..
+            } => vec![F::Rule(*position, RulePart::ZdaTalker { action: *action })],
+            Self::Limit(limit) => limit.fields(),
+        }
+    }
+}
+
+impl LimitError {
+    /// The settings this limit is about; none for a count of the channel's
+    /// rules, or a queue's capacity.
+    pub fn fields(&self) -> Vec<ConfigField> {
+        use ConfigField as F;
+        let part = |position: &usize, part| vec![F::Rule(*position, part)];
+        match self {
+            Self::Scrollback { .. } | Self::Diagnostics { .. } => vec![F::Retention],
+            Self::MatchRules { .. } | Self::Capacity { .. } => vec![],
+            Self::MatchPattern { position, .. } => part(position, RulePart::Pattern),
+            Self::MatchActions { position, .. } => part(position, RulePart::Actions),
+            Self::MatchByteSet { position, .. } => part(position, RulePart::ByteSet),
+            Self::MarkSeparator {
+                position, action, ..
+            } => part(position, RulePart::Separator { action: *action }),
+            Self::RuleName { position, .. } => part(position, RulePart::Name),
+            Self::IdleTimeout { position, .. } => part(position, RulePart::Quiet),
+            Self::FontSize { .. } => vec![F::FontSize],
+            Self::TriggerOverlap {
+                stop_position,
+                begin_position,
+                ..
+            } => vec![
+                F::Rule(*stop_position, RulePart::Pattern),
+                F::Rule(*begin_position, RulePart::Pattern),
+            ],
+            Self::SizeCap { recording, .. } => match *recording {
+                "raw" => vec![F::RawSizeCap],
+                _ => vec![F::DisplaySizeCap],
+            },
+        }
+    }
 }
 
 /// A Channel's problems as one line for a person to read: each message, joined
@@ -692,6 +793,167 @@ pub fn describe_channel_errors(errors: &[ChannelConfigError]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every problem either names the settings it is about, which the window
+    /// outlines, or is on the short list of problems with none, which only
+    /// the refusal gives (ADR-103). A new variant does not compile until
+    /// [`ChannelConfigError::fields`] or [`LimitError::fields`] decides which.
+    #[test]
+    fn every_problem_names_its_settings_or_has_none() {
+        use ConfigField as F;
+        use RulePart as P;
+        let limit = |error| ChannelConfigError::Limit(error);
+        let rule = || "r".to_owned();
+        let cases: Vec<(ChannelConfigError, Vec<ConfigField>)> = vec![
+            (ChannelConfigError::KindInterfaceMismatch, vec![]),
+            (
+                ChannelConfigError::MissingMulticastGroup,
+                vec![F::MulticastGroup],
+            ),
+            (ChannelConfigError::SharedPortUnicast, vec![F::SharedPort]),
+            (ChannelConfigError::UnboundedRetention, vec![F::Retention]),
+            (ChannelConfigError::InvalidChannelName, vec![F::Name]),
+            (ChannelConfigError::DuplicateChannelName, vec![F::Name]),
+            (
+                ChannelConfigError::EmptyMatchPattern { position: 2 },
+                vec![F::Rule(2, P::Pattern)],
+            ),
+            (
+                ChannelConfigError::EmptyByteSet { position: 2 },
+                vec![F::Rule(2, P::ByteSet)],
+            ),
+            (
+                ChannelConfigError::InvalidAddress {
+                    field: "bind address",
+                    value: "x".to_owned(),
+                },
+                vec![F::BindAddress],
+            ),
+            (
+                ChannelConfigError::InvalidAddress {
+                    field: "multicast group",
+                    value: "x".to_owned(),
+                },
+                vec![F::MulticastGroup],
+            ),
+            (
+                ChannelConfigError::InvalidAddress {
+                    field: "multicast interface",
+                    value: "x".to_owned(),
+                },
+                vec![F::MulticastInterface],
+            ),
+            (ChannelConfigError::Unreadable("x".to_owned()), vec![]),
+            (
+                ChannelConfigError::InvalidZdaTalkerId {
+                    position: 2,
+                    action: 1,
+                    error: crate::core::ZdaTalkerIdError::Empty,
+                },
+                vec![F::Rule(2, P::ZdaTalker { action: 1 })],
+            ),
+            (
+                limit(LimitError::Scrollback { found: 0 }),
+                vec![F::Retention],
+            ),
+            (
+                limit(LimitError::Diagnostics {
+                    severity: "event",
+                    found: 0,
+                }),
+                vec![F::Retention],
+            ),
+            (
+                limit(LimitError::MatchPattern {
+                    rule: rule(),
+                    position: 2,
+                    found: 0,
+                }),
+                vec![F::Rule(2, P::Pattern)],
+            ),
+            (limit(LimitError::MatchRules { found: 0 }), vec![]),
+            (
+                limit(LimitError::MatchActions {
+                    rule: rule(),
+                    position: 2,
+                    found: 0,
+                }),
+                vec![F::Rule(2, P::Actions)],
+            ),
+            (
+                limit(LimitError::MatchByteSet {
+                    rule: rule(),
+                    position: 2,
+                    found: 0,
+                }),
+                vec![F::Rule(2, P::ByteSet)],
+            ),
+            (
+                limit(LimitError::MarkSeparator {
+                    rule: rule(),
+                    position: 2,
+                    action: 1,
+                    found: 0,
+                }),
+                vec![F::Rule(2, P::Separator { action: 1 })],
+            ),
+            (
+                limit(LimitError::RuleName {
+                    position: 2,
+                    found: 0,
+                }),
+                vec![F::Rule(2, P::Name)],
+            ),
+            (
+                limit(LimitError::IdleTimeout {
+                    rule: rule(),
+                    position: 2,
+                    found: 0,
+                }),
+                vec![F::Rule(2, P::Quiet)],
+            ),
+            (
+                limit(LimitError::FontSize {
+                    found: "99".to_owned(),
+                }),
+                vec![F::FontSize],
+            ),
+            (
+                limit(LimitError::TriggerOverlap {
+                    stop: rule(),
+                    begin: rule(),
+                    stop_position: 3,
+                    begin_position: 1,
+                }),
+                vec![F::Rule(3, P::Pattern), F::Rule(1, P::Pattern)],
+            ),
+            (
+                limit(LimitError::SizeCap {
+                    recording: "raw",
+                    found: 0,
+                }),
+                vec![F::RawSizeCap],
+            ),
+            (
+                limit(LimitError::SizeCap {
+                    recording: "display",
+                    found: 0,
+                }),
+                vec![F::DisplaySizeCap],
+            ),
+            (
+                limit(LimitError::Capacity {
+                    what: "x",
+                    found: 0,
+                    max: 1,
+                }),
+                vec![],
+            ),
+        ];
+        for (error, fields) in cases {
+            assert_eq!(error.fields(), fields, "{error}");
+        }
+    }
 
     /// Temp files a save left beside `path`.
     fn temp_siblings(path: &Path) -> Vec<std::path::PathBuf> {
@@ -797,7 +1059,7 @@ mod tests {
             enabled: true,
         }];
         let errs = validate_channel(&channel, &DefaultConfig::default()).unwrap_err();
-        assert!(errs.contains(&ChannelConfigError::EmptyMatchPattern));
+        assert!(errs.contains(&ChannelConfigError::EmptyMatchPattern { position: 0 }));
 
         // A non-empty pattern validates.
         channel.match_rules[0].condition = MatchCondition::BytePattern {
@@ -818,7 +1080,7 @@ mod tests {
             enabled: true,
         }];
         let errs = validate_channel(&channel, &DefaultConfig::default()).unwrap_err();
-        assert!(errs.contains(&ChannelConfigError::EmptyByteSet));
+        assert!(errs.contains(&ChannelConfigError::EmptyByteSet { position: 0 }));
 
         channel.match_rules[0].condition = MatchCondition::AnyByte { bytes: vec![0x1B] };
         assert!(validate_channel(&channel, &DefaultConfig::default()).is_ok());
@@ -989,9 +1251,10 @@ mod tests {
         let errors = validate_channel(&channel, &DefaultConfig::default()).unwrap_err();
         assert!(errors.iter().any(|error| matches!(
             error,
-            ChannelConfigError::InvalidZdaTalkerId(
-                crate::core::ZdaTalkerIdError::InvalidCharacter(',')
-            )
+            ChannelConfigError::InvalidZdaTalkerId {
+                error: crate::core::ZdaTalkerIdError::InvalidCharacter(','),
+                ..
+            }
         )));
     }
 

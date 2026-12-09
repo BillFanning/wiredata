@@ -64,13 +64,6 @@ pub struct PortHold {
 pub struct AddrPortPair {
     pub addr: String,
     pub port: String,
-    /// `true` once the user has explicitly committed this pair —
-    /// either by pressing Enter on a field, starting the channel
-    /// with this mode active, or loading from a saved profile.
-    /// Switches the field-level red-box validation from *lenient*
-    /// (no red on empty or partial typing) to *strict* (red on
-    /// empty too, plus any malformed value). Not serialized.
-    pub submitted: bool,
 }
 
 /// Detect the local machine's primary IPv4 and return its first three
@@ -220,18 +213,12 @@ impl From<&InterfaceConfig> for ConnDraft {
                     local_port: u.local_port.map(|p| p.to_string()).unwrap_or_default(),
                     ..Default::default()
                 };
-                // A loaded profile's config is treated as already
-                // committed (`submitted = true`) — the user saved it
-                // explicitly, so any empty / malformed fields surface
-                // as red right away rather than waiting for a fresh
-                // Enter press to switch the field into strict mode.
                 match &u.mode {
                     UdpMode::Unicast { destination } => {
                         draft.udp_mode = UdpModeDraft::Unicast;
                         draft.udp_unicast = AddrPortPair {
                             addr: destination.ip().to_string(),
                             port: destination.port().to_string(),
-                            submitted: true,
                         };
                     }
                     UdpMode::Broadcast { destination } => {
@@ -239,7 +226,6 @@ impl From<&InterfaceConfig> for ConnDraft {
                         draft.udp_broadcast = AddrPortPair {
                             addr: destination.ip().to_string(),
                             port: destination.port().to_string(),
-                            submitted: true,
                         };
                     }
                     UdpMode::Multicast {
@@ -252,7 +238,6 @@ impl From<&InterfaceConfig> for ConnDraft {
                         draft.udp_multicast = AddrPortPair {
                             addr: group.to_string(),
                             port: port.to_string(),
-                            submitted: true,
                         };
                         draft.udp_multicast_interface = *interface;
                         draft.udp_multicast_ttl =
@@ -343,22 +328,43 @@ impl ConnDraft {
     }
 
     pub fn to_config(&self) -> Option<InterfaceConfig> {
+        let pair = self.active_pair();
+        self.build_config(Typed {
+            serial_port: &self.serial_port,
+            addr: &pair.addr,
+            port: &pair.port,
+            local_port: &self.local_port,
+            ttl: &self.udp_multicast_ttl,
+        })
+    }
+
+    /// The active UDP mode's address and port.
+    fn active_pair(&self) -> &AddrPortPair {
+        match self.udp_mode {
+            UdpModeDraft::Unicast => &self.udp_unicast,
+            UdpModeDraft::Broadcast => &self.udp_broadcast,
+            UdpModeDraft::Multicast => &self.udp_multicast,
+        }
+    }
+
+    /// The interface built from `typed` and the draft's other settings.
+    fn build_config(&self, typed: Typed) -> Option<InterfaceConfig> {
         // Empty local_port = "let the OS pick". Non-empty but unparseable
         // (e.g. "444444444" > u16::MAX) is a user mistake; fail the whole
         // build so the channel can't start and the disabled-Start tooltip
         // surfaces the error. (Previously we silently fell back to None.)
-        let local_port = if self.local_port.is_empty() {
+        let local_port = if typed.local_port.is_empty() {
             None
         } else {
-            Some(self.local_port.parse::<u16>().ok()?)
+            Some(typed.local_port.parse::<u16>().ok()?)
         };
         match self.kind {
             ConnKind::Serial => {
-                if self.serial_port.is_empty() {
+                if typed.serial_port.is_empty() {
                     return None;
                 }
                 Some(InterfaceConfig::Serial(SerialConfig {
-                    port: self.serial_port.clone(),
+                    port: typed.serial_port.to_owned(),
                     baud_rate: self.baud_rate,
                     data_bits: match self.data_bits {
                         5 => DataBits::Five,
@@ -386,19 +392,14 @@ impl ConnDraft {
                 }))
             }
             ConnKind::Udp => {
-                let pair = match self.udp_mode {
-                    UdpModeDraft::Unicast => &self.udp_unicast,
-                    UdpModeDraft::Broadcast => &self.udp_broadcast,
-                    UdpModeDraft::Multicast => &self.udp_multicast,
-                };
-                let port: u16 = pair.port.parse().ok()?;
+                let port: u16 = typed.port.parse().ok()?;
                 // Unicast takes IPv6 too, as the core and the CLI always did
                 // (TI-6); IPv6 has no broadcast, and the transport joins
                 // multicast groups on IPv4.
-                let ipv4 = || pair.addr.parse::<Ipv4Addr>().ok();
+                let ipv4 = || typed.addr.parse::<Ipv4Addr>().ok();
                 let mut udp = match self.udp_mode {
                     UdpModeDraft::Unicast => {
-                        let ip: std::net::IpAddr = pair.addr.parse().ok()?;
+                        let ip: std::net::IpAddr = typed.addr.parse().ok()?;
                         UdpConfig::unicast(SocketAddr::new(ip, port))
                     }
                     UdpModeDraft::Broadcast => {
@@ -408,7 +409,7 @@ impl ConnDraft {
                         ipv4()?,
                         port,
                         self.udp_multicast_interface,
-                        multicast_ttl(&self.udp_multicast_ttl)?,
+                        multicast_ttl(typed.ttl)?,
                     ),
                 };
                 udp.local_port = local_port;
@@ -416,6 +417,55 @@ impl ConnDraft {
             }
         }
     }
+}
+
+impl ConnDraft {
+    /// The interface as [`to_config`](Self::to_config) builds it, except
+    /// that each box that does not read yet holds a value the core accepts.
+    /// The core's checks then cover every box that does read: a port of 0
+    /// is refused even while the address beside it is half-typed. The boxes
+    /// swapped out are refused by the editor's own checks (talker ADR-087).
+    pub fn readable_config(&self) -> InterfaceConfig {
+        let pair = self.active_pair();
+        let addr_reads = match self.udp_mode {
+            UdpModeDraft::Unicast => pair.addr.parse::<std::net::IpAddr>().is_ok(),
+            _ => pair.addr.parse::<Ipv4Addr>().is_ok(),
+        };
+        let placeholder = match self.udp_mode {
+            UdpModeDraft::Unicast => "127.0.0.1",
+            UdpModeDraft::Broadcast => "255.255.255.255",
+            UdpModeDraft::Multicast => "239.0.0.1",
+        };
+        fn or<'a>(reads: bool, typed: &'a str, placeholder: &'a str) -> &'a str {
+            if reads {
+                typed
+            } else {
+                placeholder
+            }
+        }
+        self.build_config(Typed {
+            serial_port: or(!self.serial_port.is_empty(), &self.serial_port, "?"),
+            addr: or(addr_reads, &pair.addr, placeholder),
+            port: or(pair.port.parse::<u16>().is_ok(), &pair.port, "1"),
+            local_port: or(self.local_port.parse::<u16>().is_ok(), &self.local_port, ""),
+            ttl: or(
+                multicast_ttl(&self.udp_multicast_ttl).is_some(),
+                &self.udp_multicast_ttl,
+                "",
+            ),
+        })
+        .expect("every box holds a value that reads")
+    }
+}
+
+/// The boxes of an interface draft that hold typed text, as
+/// [`ConnDraft::build_config`] reads them.
+struct Typed<'a> {
+    serial_port: &'a str,
+    addr: &'a str,
+    port: &'a str,
+    local_port: &'a str,
+    ttl: &'a str,
 }
 
 /// A typed multicast TTL: empty is the default, `Some(None)`; 0 to 255 is that
@@ -909,7 +959,6 @@ mod tests {
         draft.udp_unicast = AddrPortPair {
             addr: "127.0.0.1".to_owned(),
             port: "5000".to_owned(),
-            submitted: true,
         };
         assert!(draft.to_config().is_some(), "unicast ignores the TTL");
     }

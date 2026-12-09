@@ -213,9 +213,9 @@ struct ListenerApp {
     /// Drafts of channels that are not selected, kept while they hold edits
     /// that are not yet applied, so switching channels loses nothing typed.
     parked_drafts: std::collections::HashMap<ChannelId, ChannelConfig>,
-    /// Channels a start found without a port: their port is outlined as
-    /// invalid until one is set.
-    port_wanted: std::collections::HashSet<ChannelId>,
+    /// What the edit draft's boxes would have refused when it was last
+    /// checked, kept until the draft or another channel's name changes.
+    refusal_cache: Option<detail::RefusalCache>,
     /// A pending "remove this channel?" confirmation (#1); `Some` while the dialog
     /// is up.
     confirm_remove: Option<ChannelId>,
@@ -406,7 +406,7 @@ impl ListenerApp {
             last_selected_sent: None,
             edit_draft: None,
             parked_drafts: std::collections::HashMap::new(),
-            port_wanted: std::collections::HashSet::new(),
+            refusal_cache: None,
             confirm_remove: None,
             force_config_open: false,
             name_problem: None,
@@ -801,7 +801,6 @@ impl ListenerApp {
     /// Surface an "unconfigured" complaint for a channel inline (red ⚠ line) and open
     /// its Configure section if it's the one in view.
     fn complain_unconfigured(&mut self, id: ChannelId) {
-        self.port_wanted.insert(id);
         self.state.apply(bridge::UiUpdate::ChannelError(
             id,
             "Not configured — set a port before starting.".to_string(),

@@ -33,7 +33,7 @@ use crate::core::{
     supervisor::TalkerSupervisor,
 };
 
-use draft::{ConnDraft, ConnKind, ScheduleDraft, UdpModeDraft};
+use draft::{ConnDraft, ConnKind, ScheduleDraft};
 use view::ChannelView;
 use wiredata_ui::hover::{Hover, ShowHover};
 
@@ -1192,20 +1192,6 @@ impl TalkerApp {
     // ── Talker thread lifecycle ────────────────────────────────────────────────
 
     fn start_connection(&mut self, i: usize) {
-        // Starting (or attempting to start) is an explicit commit —
-        // flip the active UDP destination into strict validation so
-        // missing / malformed fields surface as red immediately.
-        if let Some(draft) = self.conn_drafts.get_mut(i) {
-            if matches!(draft.kind(), ConnKind::Udp) {
-                let pair = match draft.udp_mode {
-                    UdpModeDraft::Unicast => &mut draft.udp_unicast,
-                    UdpModeDraft::Broadcast => &mut draft.udp_broadcast,
-                    UdpModeDraft::Multicast => &mut draft.udp_multicast,
-                };
-                pair.submitted = true;
-            }
-        }
-
         // Log text names the channel by its start-time label; the structured
         // field carries the slot's stable id (ADR-020) so the tally lands on
         // this row whatever happens above it later.

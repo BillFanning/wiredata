@@ -19,8 +19,8 @@ pub(super) use wiredata_ui::format::human_bytes;
 pub(super) use wiredata_ui::serial::LineClick;
 
 use crate::config::{
-    templates, ChannelConfig, DataBits, FlowControl, InterfaceConfig, Parity, SerialConfig,
-    StopBits, UdpConfig,
+    templates, ChannelConfig, ChannelConfigError, ConfigField, DataBits, DefaultConfig,
+    FlowControl, InterfaceConfig, Parity, SerialConfig, StopBits, UdpConfig,
 };
 use crate::core::ChannelId;
 use crate::transport::udp::UdpMode;
@@ -239,9 +239,9 @@ fn serial_editor_id(channel_id: ChannelId) -> egui::Id {
 
 /// An incrementing port box (talker-style): `[−] [text] [+]`, no drag-to-increment
 /// or resize cursor. The text field parses on change; the buttons step by one. A
-/// port of 0 shows empty (a fresh channel has no port yet, #3). `wanted`
-/// outlines an empty box as invalid, once a start has needed a port.
-fn port_field(ui: &mut egui::Ui, id: &str, port: &mut u16, wanted: bool) {
+/// port of 0 shows empty (a fresh channel has no port yet, #3). `refused`
+/// outlines the box with its words.
+fn port_field(ui: &mut egui::Ui, id: &str, port: &mut u16, refused: Option<&str>) {
     ui.horizontal(|ui| {
         if ui.small_button("\u{2212}").clicked() {
             *port = port.saturating_sub(1);
@@ -251,11 +251,10 @@ fn port_field(ui: &mut egui::Ui, id: &str, port: &mut u16, wanted: bool) {
         } else {
             port.to_string()
         };
-        let missing = wanted && *port == 0;
         let field = wiredata_ui::field::red_bordered(
             ui,
-            missing,
-            "Set a port before starting this channel.",
+            refused.is_some(),
+            refused.unwrap_or_default(),
             |ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut text)
@@ -344,8 +343,8 @@ pub(super) enum Refresh {
 /// A serial port is the two lines Linemon shows (listener ADR-074), each
 /// wrapping to fit the detail pane: the port with its baud rate and framing,
 /// then Flow with the control lines. The control lines are live, not part of
-/// the draft (see [`LivePort`]). `port_wanted` outlines a missing port as
-/// invalid, once a start has needed one.
+/// the draft (see [`LivePort`]). Each box in `refused` is outlined with its
+/// words (ADR-103).
 pub(super) fn edit_interface(
     ui: &mut egui::Ui,
     channel_id: ChannelId,
@@ -353,7 +352,7 @@ pub(super) fn edit_interface(
     serial_ports: Option<&[String]>,
     local_addresses: &LocalAddresses,
     live: LivePort,
-    port_wanted: bool,
+    refused: &Refusals,
 ) -> (Option<Refresh>, Option<LineClick>) {
     let LivePort { lines, rts_by_flow } = live;
     let mut refresh = None;
@@ -363,14 +362,19 @@ pub(super) fn edit_interface(
 
     match &mut config.interface {
         InterfaceConfig::Udp(udp) => {
-            edit_udp(ui, udp, local_addresses, &mut refresh, port_wanted);
+            edit_udp(ui, udp, local_addresses, &mut refresh, refused);
         }
         InterfaceConfig::Serial(serial) => {
             let id = serial_editor_id(channel_id);
             let mut settings = serial_settings(serial);
+            let port = refused.get(Field::SerialPort);
+            let line_refused = shared::Refused {
+                port: port.as_deref(),
+                baud: None,
+            };
             let first = ui
                 .horizontal_wrapped(|ui| {
-                    shared::settings_line(ui, id, &mut settings, serial_ports, port_wanted)
+                    shared::settings_line(ui, id, &mut settings, serial_ports, line_refused)
                 })
                 .inner;
             if first.refresh_ports {
@@ -416,8 +420,11 @@ fn edit_udp(
     udp: &mut UdpConfig,
     local_addresses: &LocalAddresses,
     refresh: &mut Option<Refresh>,
-    port_wanted: bool,
+    refused: &Refusals,
 ) -> (egui::Rect, egui::Rect) {
+    let port_refused = refused.get(Field::Port);
+    let bind_refused = refused.get(Field::Config(ConfigField::BindAddress));
+    let group_refused = refused.get(Field::Config(ConfigField::MulticastGroup));
     egui::Grid::new("udp_grid")
         .num_columns(2)
         .spacing([8.0, 4.0])
@@ -427,15 +434,15 @@ fn edit_udp(
             ui.label("Port").on_hover(&UDP_PORT_HOVER);
             let port = ui
                 .horizontal_wrapped(|ui| {
-                    port_field(ui, "udp_port", &mut udp.port, port_wanted);
-                    udp_bind_choice(ui, udp, local_addresses, refresh);
+                    port_field(ui, "udp_port", &mut udp.port, port_refused.as_deref());
+                    udp_bind_choice(ui, udp, local_addresses, refresh, bind_refused.as_deref());
                 })
                 .response
                 .rect;
             ui.end_row();
             ui.label("Mode").on_hover(&UDP_MODE_HOVER);
             let mode = ui
-                .horizontal_wrapped(|ui| udp_mode_and_sharing(ui, udp))
+                .horizontal_wrapped(|ui| udp_mode_and_sharing(ui, udp, group_refused.as_deref()))
                 .response
                 .rect;
             ui.end_row();
@@ -493,12 +500,14 @@ fn room(ui: &egui::Ui) -> f32 {
 ///
 /// The choice takes the room the line has, between [`BIND_CHOICE_MIN`] and
 /// [`BIND_CHOICE_MAX`]. In a wrapping line that has too little room left for
-/// it, it starts the next row, where it takes what that row has.
+/// it, it starts the next row, where it takes what that row has. `refused`
+/// outlines it with its words.
 pub(super) fn udp_bind_choice(
     ui: &mut egui::Ui,
     udp: &mut UdpConfig,
     local_addresses: &LocalAddresses,
     refresh: &mut Option<Refresh>,
+    refused: Option<&str>,
 ) {
     // The bind-address tip is mode-aware: All interfaces is the right default
     // in every mode (accept on any local interface), but *why* differs.
@@ -529,11 +538,18 @@ pub(super) fn udp_bind_choice(
     // The choices say who can reach the socket (§15, ADR-047). If the OS
     // cannot list its addresses, the address is typed.
     if let LocalAddresses::Failed(why) = local_addresses {
-        ui.add(
-            egui::TextEdit::singleline(&mut udp.bind_address)
-                .id_salt("udp_bind")
-                .desired_width(TYPED_BIND_WIDTH)
-                .hint_text(ALL_INTERFACES_ADDRESS),
+        wiredata_ui::field::red_bordered(
+            ui,
+            refused.is_some(),
+            refused.unwrap_or_default(),
+            |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut udp.bind_address)
+                        .id_salt("udp_bind")
+                        .desired_width(TYPED_BIND_WIDTH)
+                        .hint_text(ALL_INTERFACES_ADDRESS),
+                )
+            },
         )
         .on_hover(&bind_hint.clone().with_paragraph(&format!(
             "This computer's addresses could not be listed, so type \
@@ -559,9 +575,14 @@ pub(super) fn udp_bind_choice(
                     })
             })
             .inner;
+        let mut choice = combo.response;
+        if let Some(why) = refused {
+            wiredata_ui::field::outline_invalid(ui, choice.rect);
+            choice = choice.on_hover_text(why);
+        }
         // Listed again as the choice opens, as the serial port list is: an
         // adapter may have come or gone.
-        if combo.response.on_hover(&bind_hint).clicked() {
+        if choice.on_hover(&bind_hint).clicked() {
             *refresh = Some(Refresh::LocalAddresses);
         }
     }
@@ -583,8 +604,12 @@ pub(super) fn udp_bind_choice(
 /// changes. It is not offered for unicast (§15, ADR-047): there the box is
 /// disabled and unticked, and words say so, so the grey is not the only sign.
 /// Switching to unicast clears the request rather than leaving a profile that
-/// fails validation.
-pub(super) fn udp_mode_and_sharing(ui: &mut egui::Ui, udp: &mut UdpConfig) {
+/// fails validation. `group_refused` outlines the group with its words.
+pub(super) fn udp_mode_and_sharing(
+    ui: &mut egui::Ui,
+    udp: &mut UdpConfig,
+    group_refused: Option<&str>,
+) {
     ui.radio_value(&mut udp.mode, UdpMode::Broadcast, "Broadcast")
         .on_hover(&BROADCAST_HOVER);
     ui.radio_value(&mut udp.mode, UdpMode::Unicast, "Unicast")
@@ -639,15 +664,21 @@ pub(super) fn udp_mode_and_sharing(ui: &mut egui::Ui, udp: &mut UdpConfig) {
             ui.separator();
             ui.label("Group").on_hover(&GROUP_HINT);
             let mut group = udp.multicast_group.clone().unwrap_or_default();
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut group)
-                        .id_salt("udp_group")
-                        .desired_width(GROUP_BOX_WIDTH)
-                        .hint_text("239.0.0.1"),
-                )
-                .on_hover(&GROUP_HINT)
-                .changed()
+            if wiredata_ui::field::red_bordered(
+                ui,
+                group_refused.is_some(),
+                group_refused.unwrap_or_default(),
+                |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut group)
+                            .id_salt("udp_group")
+                            .desired_width(GROUP_BOX_WIDTH)
+                            .hint_text("239.0.0.1"),
+                    )
+                },
+            )
+            .on_hover(&GROUP_HINT)
+            .changed()
             {
                 let g = group.trim();
                 udp.multicast_group = (!g.is_empty()).then(|| g.to_string());
@@ -706,6 +737,91 @@ pub(super) fn config_incomplete(config: &ChannelConfig) -> bool {
     }
 }
 
+/// A box in a channel's editor that the window can outline: a setting the
+/// profile check names, or the port that Start needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Field {
+    Config(ConfigField),
+    /// The UDP port, while it is 0.
+    Port,
+    /// The serial port, while none is chosen.
+    SerialPort,
+}
+
+/// The boxes of a channel's draft that would be refused, each with the
+/// check's words: what the editor outlines (ADR-103). A box is in it whenever
+/// its value would be refused; whether it has the keyboard cursor is the
+/// outline's concern.
+#[derive(Debug, Default)]
+pub(super) struct Refusals(Vec<(Field, String)>);
+
+impl Refusals {
+    /// Why `field` is refused, each reason on its own line; `None` when it
+    /// is not.
+    pub(super) fn get(&self, field: Field) -> Option<String> {
+        let reasons: Vec<&str> = self
+            .0
+            .iter()
+            .filter(|(f, _)| *f == field)
+            .map(|(_, why)| why.as_str())
+            .collect();
+        (!reasons.is_empty()).then(|| reasons.join("\n"))
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &(Field, String)> {
+        self.0.iter()
+    }
+}
+
+/// What the window would refuse in `config`, beside channels named `others`:
+/// the profile check's problems (§71), a name another channel has, and a
+/// missing port, which Start refuses. Problems that name no box are left to
+/// the refusal message.
+pub(super) fn refusals<'a>(
+    config: &ChannelConfig,
+    others: impl Iterator<Item = &'a str>,
+) -> Refusals {
+    fn sentence(words: &str) -> String {
+        let mut chars = words.chars();
+        chars
+            .next()
+            .map(|first| first.to_uppercase().chain(chars).collect())
+            .unwrap_or_default()
+    }
+    let mut errors = crate::config::check_channel(config.clone(), &DefaultConfig::default())
+        .err()
+        .unwrap_or_default();
+    let key = crate::config::name_key(config.name.as_str());
+    if others
+        .into_iter()
+        .any(|other| crate::config::name_key(other) == key)
+    {
+        errors.push(ChannelConfigError::DuplicateChannelName);
+    }
+    let mut out: Vec<(Field, String)> = errors
+        .iter()
+        .flat_map(|error| {
+            let words = sentence(&error.to_string());
+            error
+                .fields()
+                .into_iter()
+                .map(move |field| (Field::Config(field), words.clone()))
+        })
+        .collect();
+    if config_incomplete(config) {
+        let field = match config.interface {
+            InterfaceConfig::Udp(_) => Field::Port,
+            InterfaceConfig::Serial(_) => Field::SerialPort,
+        };
+        out.push((field, PORT_NEEDED.to_owned()));
+    }
+    Refusals(out)
+}
+
+/// Why a channel with no port cannot start, as its port box says it.
+const PORT_NEEDED: &str = "Set a port before starting this channel.";
+
 /// Whether an edited config draft differs from the channel's committed config in a way
 /// that needs an Apply & Restart. Used to switch the Start button to "Apply & Restart"
 /// while a running channel has pending edits. Pure / unit-tested.
@@ -761,6 +877,113 @@ mod tests {
     #[test]
     fn add_menu_defines_the_shared_transport_order() {
         assert_eq!(AddKind::ADD_MENU.map(AddKind::label), ["UDP", "Serial"]);
+    }
+
+    /// A UDP channel that can start.
+    fn startable() -> ChannelConfig {
+        let mut config = template_for(AddKind::Udp);
+        config.name = crate::core::ChannelName::new("GPS".to_owned());
+        if let InterfaceConfig::Udp(u) = &mut config.interface {
+            u.port = 18180;
+        }
+        config
+    }
+
+    /// A rule at position 0 with `condition` and `actions`.
+    fn with_rule(
+        mut config: ChannelConfig,
+        condition: crate::config::MatchCondition,
+        actions: Vec<crate::config::MatchAction>,
+    ) -> ChannelConfig {
+        config.match_rules.push(crate::config::MatchRule {
+            name: "rule".to_owned(),
+            condition,
+            actions,
+            enabled: true,
+        });
+        config
+    }
+
+    /// The boxes the window outlines for `config`, beside channels named
+    /// `others`.
+    fn outlined(config: &ChannelConfig, others: &[&str]) -> Vec<Field> {
+        refusals(config, others.iter().copied())
+            .iter()
+            .map(|(field, _)| *field)
+            .collect()
+    }
+
+    /// ADR-103: each problem outlines exactly its box, with the check's words
+    /// in the hover.
+    #[test]
+    fn each_refused_value_outlines_exactly_its_box() {
+        use crate::config::{
+            ConfigField as F, MarkTimestamp, MarkTimestampStyle, MatchAction, MatchCondition,
+            RulePart as P,
+        };
+        use crate::record::FileRotationPolicy;
+        assert_eq!(outlined(&startable(), &["Other"]), [], "a valid channel");
+
+        let mut config = startable();
+        config.name = crate::core::ChannelName::new("GPS/feed".to_owned());
+        config.raw_recording.file_rotation = FileRotationPolicy::Hourly;
+        assert_eq!(outlined(&config, &[]), [Field::Config(F::Name)]);
+
+        assert_eq!(outlined(&startable(), &["gps"]), [Field::Config(F::Name)]);
+        let refused = refusals(&startable(), ["gps"].into_iter());
+        assert_eq!(
+            refused.get(Field::Config(F::Name)).as_deref(),
+            Some("Another channel has this name; names must be unique")
+        );
+
+        let config = with_rule(
+            startable(),
+            MatchCondition::BytePattern { pattern: vec![] },
+            vec![MatchAction::PauseDisplay {}],
+        );
+        assert_eq!(
+            outlined(&config, &[]),
+            [Field::Config(F::Rule(0, P::Pattern))]
+        );
+
+        let mut config = startable();
+        if let InterfaceConfig::Udp(u) = &mut config.interface {
+            u.mode = UdpMode::Multicast;
+            u.multicast_group = Some("192.168.1.5".to_owned());
+        }
+        assert_eq!(outlined(&config, &[]), [Field::Config(F::MulticastGroup)]);
+
+        let mark = |talker: &str| MatchAction::Mark {
+            timestamp: Some(MarkTimestamp {
+                position: Default::default(),
+                style: MarkTimestampStyle::NmeaZda {
+                    talker: talker.to_owned(),
+                },
+                format: Default::default(),
+                separator: " ".to_owned(),
+            }),
+        };
+        let config = with_rule(
+            startable(),
+            MatchCondition::BytePattern {
+                pattern: b"$".to_vec(),
+            },
+            vec![mark("GP"), mark("BAD,ID")],
+        );
+        assert_eq!(
+            outlined(&config, &[]),
+            [Field::Config(F::Rule(0, P::ZdaTalker { action: 1 }))]
+        );
+
+        let mut config = startable();
+        if let InterfaceConfig::Udp(u) = &mut config.interface {
+            u.port = 0;
+        }
+        assert_eq!(outlined(&config, &[]), [Field::Port]);
+        assert_eq!(
+            outlined(&templates::serial_template(), &[]),
+            [Field::SerialPort]
+        );
     }
 
     #[test]
@@ -1199,7 +1422,13 @@ mod tests {
             let InterfaceConfig::Udp(udp) = &mut config.interface else {
                 unreachable!("the config is UDP");
             };
-            let (port, mode) = edit_udp(ui, udp, &listed_addresses(), &mut None, false);
+            let (port, mode) = edit_udp(
+                ui,
+                udp,
+                &listed_addresses(),
+                &mut None,
+                &Refusals::default(),
+            );
             drawn = Some((room, port, mode, ui.min_rect()));
         });
         drawn.expect("the frame ran")
@@ -1232,7 +1461,7 @@ mod tests {
                 None,
                 &listed_addresses(),
                 LivePort::default(),
-                false,
+                &Refusals::default(),
             );
             edge = Some((ui.min_rect().right(), room));
         });
@@ -1261,7 +1490,7 @@ mod tests {
                 Some(&ports),
                 &LocalAddresses::NotListed,
                 LivePort::default(),
-                false,
+                &Refusals::default(),
             );
             edge = Some((ui.min_rect().right(), room));
         });

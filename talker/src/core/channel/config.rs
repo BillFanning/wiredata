@@ -326,6 +326,34 @@ impl std::fmt::Display for ChannelProblem {
 
 impl std::error::Error for ChannelProblem {}
 
+/// The one setting a [`ChannelProblem`] is about, for a front end to point at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelField {
+    SerialPort,
+    BaudRate,
+    /// The destination address, or the multicast group.
+    Address,
+    /// The destination port.
+    Port,
+    Ttl,
+}
+
+impl ChannelProblem {
+    /// The setting this problem is about; `None` for one that is about the
+    /// channel as a whole, or about a message, whose own checks name the
+    /// part of it that is wrong.
+    pub fn field(&self) -> Option<ChannelField> {
+        match self {
+            Self::NoSerialPort => Some(ChannelField::SerialPort),
+            Self::ZeroBaud => Some(ChannelField::BaudRate),
+            Self::ZeroPort => Some(ChannelField::Port),
+            Self::NotMulticast(_) | Self::Ipv6Broadcast => Some(ChannelField::Address),
+            Self::TtlTooHigh(_) => Some(ChannelField::Ttl),
+            Self::NoMessages | Self::Message { .. } => None,
+        }
+    }
+}
+
 impl InterfaceConfig {
     /// Every problem with this interface's settings; empty when it can be
     /// opened as far as configuration can tell. Whether the port or address
@@ -483,6 +511,37 @@ mod tests {
             mode,
             local_port: None,
         })
+    }
+
+    /// Every problem either names the one setting it is about, which a front
+    /// end outlines, or is on the short list of problems with none, which
+    /// only the list of reasons gives (ADR-087). A new variant does not
+    /// compile until [`ChannelProblem::field`] decides which.
+    #[test]
+    fn every_problem_names_its_setting_or_has_none() {
+        use ChannelField as F;
+        let cases = [
+            (ChannelProblem::NoSerialPort, Some(F::SerialPort)),
+            (ChannelProblem::ZeroBaud, Some(F::BaudRate)),
+            (ChannelProblem::ZeroPort, Some(F::Port)),
+            (
+                ChannelProblem::NotMulticast(Ipv4Addr::new(192, 168, 1, 5)),
+                Some(F::Address),
+            ),
+            (ChannelProblem::TtlTooHigh(300), Some(F::Ttl)),
+            (ChannelProblem::Ipv6Broadcast, Some(F::Address)),
+            (ChannelProblem::NoMessages, None),
+            (
+                ChannelProblem::Message {
+                    number: 1,
+                    why: "too long".to_owned(),
+                },
+                None,
+            ),
+        ];
+        for (problem, field) in cases {
+            assert_eq!(problem.field(), field, "{problem}");
+        }
     }
 
     /// TI-4, TD-5: the rules the GUI's fields showed are the core's, so the

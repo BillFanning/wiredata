@@ -7,7 +7,7 @@ use crate::core::channel::LocalAddress;
 
 use wiredata_ui::hover::{Hover, ShowHover};
 
-use crate::gui::draft::{multicast_ttl, ConnDraft, PortHold, UdpModeDraft};
+use crate::gui::draft::{ConnDraft, PortHold, UdpModeDraft};
 
 use super::*;
 
@@ -26,6 +26,8 @@ pub(in crate::gui) fn show_udp_fields(
     let before_text = udp_text(conn);
     let mut apply = false;
     let mut refresh_addresses = false;
+    // Each box is outlined while Start's reasons name it (ADR-087).
+    let refused = channel_refusals(conn);
 
     // Per-mode namespace even though all three modes render the same
     // [addr] [port] [local-port] shape — kept as defence-in-depth so any
@@ -39,10 +41,10 @@ pub(in crate::gui) fn show_udp_fields(
     };
     ui.push_id(namespace, |ui| {
         ui.horizontal_wrapped(|ui| {
-            let (changed, refresh) = show_udp_destination(ui, conn, addresses);
+            let (changed, refresh) = show_udp_destination(ui, conn, addresses, &refused);
             apply |= changed;
             refresh_addresses |= refresh;
-            apply |= show_udp_local_port(ui, conn);
+            apply |= show_udp_local_port(ui, conn, refused.get(Field::LocalPort).as_deref());
         });
         ui.horizontal_wrapped(|ui| show_udp_mode(ui, conn));
         if conn.udp_mode == UdpModeDraft::Multicast {
@@ -50,15 +52,21 @@ pub(in crate::gui) fn show_udp_fields(
                 let (changed, refresh) = show_multicast_interface(ui, conn, addresses);
                 apply |= changed;
                 refresh_addresses |= refresh;
-                apply |= show_multicast_ttl(ui, conn);
+                apply |= show_multicast_ttl(ui, conn, refused.get(Field::Ttl).as_deref());
             });
         }
     });
 
     let mode_changed = conn.udp_mode != before_mode;
+    let edited = mode_changed || udp_text(conn) != before_text;
+    if edited {
+        // The outlines were decided before the edit: draw again so they
+        // follow it (ADR-087).
+        ui.ctx().request_repaint();
+    }
     InterfaceEdit {
         changed: apply || mode_changed,
-        edited: mode_changed || udp_text(conn) != before_text,
+        edited,
         refresh_addresses,
         ..InterfaceEdit::default()
     }
@@ -271,9 +279,9 @@ fn show_multicast_interface(
     )
 }
 
-/// The multicast TTL field. Returns `true` when a value was committed.
-fn show_multicast_ttl(ui: &mut egui::Ui, conn: &mut ConnDraft) -> bool {
-    let bad = multicast_ttl(&conn.udp_multicast_ttl).is_none();
+/// The multicast TTL field, outlined with `refused`'s words when it is
+/// refused. Returns `true` when a value was committed.
+fn show_multicast_ttl(ui: &mut egui::Ui, conn: &mut ConnDraft, refused: Option<&str>) -> bool {
     keep_together(
         ui,
         row_width(
@@ -285,7 +293,7 @@ fn show_multicast_ttl(ui: &mut egui::Ui, conn: &mut ConnDraft) -> bool {
         ),
     );
     ui.label("TTL").on_hover(&MULTICAST_TTL_HOVER);
-    let r = red_bordered(ui, bad, "enter a TTL from 0 to 255", |ui| {
+    let r = red_bordered(ui, refused.is_some(), refused.unwrap_or_default(), |ui| {
         ui.add(
             egui::TextEdit::singleline(&mut conn.udp_multicast_ttl)
                 .id_salt("udp_multicast_ttl")
@@ -358,49 +366,14 @@ fn show_udp_destination(
     ui: &mut egui::Ui,
     conn: &mut ConnDraft,
     addresses: Option<&[LocalAddress]>,
+    refused: &Refusals,
 ) -> (bool, bool) {
     let mode = conn.udp_mode;
-    // Compute validation flags up front while we still hold an immutable
-    // borrow — the mutable destructure below precludes re-reading.
-    let pair_ref = match mode {
-        UdpModeDraft::Unicast => &conn.udp_unicast,
-        UdpModeDraft::Broadcast => &conn.udp_broadcast,
-        UdpModeDraft::Multicast => &conn.udp_multicast,
-    };
-    // Two-mode validation. *Lenient* before the user has submitted
-    // (no red on empty, no red on partial IPv4 like `192.168.1.`),
-    // *strict* after — empty AND any malformed value go red. The
-    // submit flag flips on the first Enter, Start, or profile load.
-    let unicast = mode == UdpModeDraft::Unicast;
-    let (bad_addr, bad_port) = if pair_ref.submitted {
-        let bad_addr = if unicast {
-            pair_ref.addr.parse::<std::net::IpAddr>().is_err()
-        } else {
-            pair_ref.addr.parse::<Ipv4Addr>().is_err()
-        };
-        (bad_addr, !usable_port(&pair_ref.port))
-    } else {
-        let bad_addr = if unicast {
-            invalid_ip_address(&pair_ref.addr)
-        } else {
-            invalid_ipv4(&pair_ref.addr)
-        };
-        (
-            bad_addr,
-            invalid_parse::<u16>(&pair_ref.port) || pair_ref.port == "0",
-        )
-    };
-    // A complete address that is not a multicast group is wrong at once,
-    // submitted or not.
-    let bad_addr =
-        bad_addr || (mode == UdpModeDraft::Multicast && not_a_multicast_group(&pair_ref.addr));
-
-    let (label, hover, hint, invalid_msg, addr_salt, port_salt) = match mode {
+    let (label, hover, hint, addr_salt, port_salt) = match mode {
         UdpModeDraft::Unicast => (
             "Destination",
             UNICAST_DESTINATION_HOVER,
             "192.168.1.100",
-            "enter an IPv4 or IPv6 address — e.g. 192.168.1.100",
             "udp_unicast_addr",
             "udp_unicast_port",
         ),
@@ -408,7 +381,6 @@ fn show_udp_destination(
             "Destination",
             BROADCAST_DESTINATION_HOVER,
             "255.255.255.255",
-            "enter an IPv4 address — e.g. 255.255.255.255",
             "udp_broadcast_addr",
             "udp_broadcast_port",
         ),
@@ -416,7 +388,6 @@ fn show_udp_destination(
             "Multicast group",
             MULTICAST_GROUP_HOVER,
             "239.0.0.1",
-            "enter IPv4 multicast address — e.g. 239.0.0.1",
             "udp_multicast_addr",
             "udp_multicast_port",
         ),
@@ -439,32 +410,23 @@ fn show_udp_destination(
             addr_field: &mut pair.addr,
             addr_id_salt: addr_salt,
             addr_hint: hint,
-            addr_invalid_msg: invalid_msg,
+            addr_refused: refused.get(Field::Address).as_deref(),
             addr_hover: &hover,
             addr_choices: &choices,
             addr_choices_hover: &choices_hover,
-            bad_addr,
             port_field: &mut pair.port,
             port_id_salt: port_salt,
-            bad_port,
+            port_refused: refused.get(Field::Port).as_deref(),
             port_hold: &mut conn.udp_port_hold,
         },
     );
-    let (apply, refresh) = (apply.committed, apply.opened_choices);
-    // First explicit commit (Enter on either field, or a ± port
-    // click that changes the value) flips the pair into strict
-    // validation. Stays flipped for the life of the channel.
-    if apply {
-        pair.submitted = true;
-    }
-    (apply, refresh)
+    (apply.committed, apply.opened_choices)
 }
 
-fn show_udp_local_port(ui: &mut egui::Ui, conn: &mut ConnDraft) -> bool {
-    let bad_local = invalid_parse::<u16>(&conn.local_port);
+fn show_udp_local_port(ui: &mut egui::Ui, conn: &mut ConnDraft, refused: Option<&str>) -> bool {
     keep_together(ui, local_port_width(ui));
     ui.label("Local port").on_hover(&LOCAL_PORT_HOVER);
-    let r = red_bordered(ui, bad_local, "enter a port number 1–65535", |ui| {
+    let r = red_bordered(ui, refused.is_some(), refused.unwrap_or_default(), |ui| {
         ui.add(
             egui::TextEdit::singleline(&mut conn.local_port)
                 .id_salt("udp_local_port")
@@ -552,16 +514,16 @@ struct AddrPortRow<'a> {
     addr_field: &'a mut String,
     addr_id_salt: &'a str,
     addr_hint: &'a str,
-    addr_invalid_msg: &'a str,
+    /// Why the address is refused, if it is: outlined with these words.
+    addr_refused: Option<&'a str>,
     addr_hover: &'a Hover,
     /// Addresses the drop-down after the box offers, as (address, label);
     /// empty for none, when no drop-down is drawn.
     addr_choices: &'a [(String, String)],
     addr_choices_hover: &'a Hover,
-    bad_addr: bool,
     port_field: &'a mut String,
     port_id_salt: &'a str,
-    bad_port: bool,
+    port_refused: Option<&'a str>,
     port_hold: &'a mut Option<PortHold>,
 }
 
@@ -574,14 +536,19 @@ struct AddrPortRow<'a> {
 fn show_addr_port_row(ui: &mut egui::Ui, p: AddrPortRow) -> AddrPortEdit {
     let mut apply = false;
     let mut opened_choices = false;
-    let addr_r = red_bordered(ui, p.bad_addr, p.addr_invalid_msg, |ui| {
-        ui.add(
-            egui::TextEdit::singleline(p.addr_field)
-                .id_salt(p.addr_id_salt)
-                .desired_width(ADDR_FIELD_WIDTH)
-                .hint_text(p.addr_hint),
-        )
-    })
+    let addr_r = red_bordered(
+        ui,
+        p.addr_refused.is_some(),
+        p.addr_refused.unwrap_or_default(),
+        |ui| {
+            ui.add(
+                egui::TextEdit::singleline(p.addr_field)
+                    .id_salt(p.addr_id_salt)
+                    .desired_width(ADDR_FIELD_WIDTH)
+                    .hint_text(p.addr_hint),
+            )
+        },
+    )
     .on_hover(p.addr_hover);
     if enter_committed(&addr_r, ui) {
         apply = true;
@@ -631,13 +598,18 @@ fn show_addr_port_row(ui: &mut egui::Ui, p: AddrPortRow) -> AddrPortEdit {
     let r_minus = ui
         .small_button("\u{2212}")
         .on_hover_text("Decrement port (hold to accelerate)");
-    let port_r = red_bordered(ui, p.bad_port, "enter a port number 1–65535", |ui| {
-        ui.add(
-            egui::TextEdit::singleline(p.port_field)
-                .id_salt(p.port_id_salt)
-                .desired_width(PORT_FIELD_WIDTH),
-        )
-    })
+    let port_r = red_bordered(
+        ui,
+        p.port_refused.is_some(),
+        p.port_refused.unwrap_or_default(),
+        |ui| {
+            ui.add(
+                egui::TextEdit::singleline(p.port_field)
+                    .id_salt(p.port_id_salt)
+                    .desired_width(PORT_FIELD_WIDTH),
+            )
+        },
+    )
     .on_hover(&UDP_PORT_HOVER);
     if enter_committed(&port_r, ui) {
         apply = true;
@@ -860,6 +832,57 @@ mod tests {
         assert!(!typed.changed, "nothing was committed");
     }
 
+    /// The 2026-11-30 case, in the editor itself: a destination left
+    /// half-typed and never submitted is outlined, though not while it has
+    /// the keyboard cursor (ADR-087).
+    #[test]
+    fn a_half_typed_destination_is_outlined_once_the_cursor_leaves() {
+        let ctx = egui::Context::default();
+        let mut conn = ConnDraft::new(ConnKind::Udp);
+        conn.udp_mode = UdpModeDraft::Unicast;
+        conn.udp_unicast.addr = "192.168.1.".to_owned();
+        conn.udp_unicast.port = "5000".to_owned();
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut fault = None;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..egui::RawInput::default()
+                },
+                |ui| {
+                    fault = Some(wiredata_ui::palette::active(ui).fault);
+                    let _ = show_udp_fields(ui, &mut conn, None);
+                },
+            );
+            let fault = fault.expect("the frame ran");
+            output
+                .shapes
+                .iter()
+                .filter(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) => {
+                        rect.stroke.width == wiredata_ui::field::OUTLINE_WIDTH
+                            && rect.stroke.color == fault
+                    }
+                    _ => false,
+                })
+                .count()
+        };
+        let tab = || egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(Vec::new()), 1, "the destination is outlined");
+        // Tab puts the cursor in the first box, the destination address.
+        let _ = frame(vec![tab()]);
+        assert_eq!(frame(Vec::new()), 0, "not while it has the cursor");
+        // Tab again moves the cursor on to the port.
+        let _ = frame(vec![tab()]);
+        assert_eq!(frame(Vec::new()), 1, "outlined once the cursor leaves");
+    }
+
     /// A UDP channel's two lines wrap in the same pane, in every mode.
     #[test]
     fn a_udp_channel_fits_a_narrow_pane() {
@@ -963,14 +986,13 @@ mod tests {
                             addr_field: &mut addr,
                             addr_id_salt: "a",
                             addr_hint: "",
-                            addr_invalid_msg: "",
+                            addr_refused: None,
                             addr_hover: &UNICAST_DESTINATION_HOVER,
                             addr_choices: &[],
                             addr_choices_hover: &UNICAST_CHOICES_HOVER,
-                            bad_addr: false,
                             port_field: &mut port,
                             port_id_salt: "p",
-                            bad_port: false,
+                            port_refused: None,
                             port_hold: &mut hold,
                         },
                     );
@@ -980,7 +1002,7 @@ mod tests {
                 .width();
             let local = ui
                 .horizontal_wrapped(|ui| {
-                    show_udp_local_port(ui, &mut conn);
+                    show_udp_local_port(ui, &mut conn, None);
                 })
                 .response
                 .rect

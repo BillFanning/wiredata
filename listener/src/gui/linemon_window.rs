@@ -1015,7 +1015,7 @@ impl Linemon {
             egui::Id::new("linemon_serial"),
             &mut settings,
             self.serial_ports.as_deref(),
-            false,
+            wiredata_ui::serial::Refused::default(),
         );
         if response.changed {
             apply_serial_settings(&mut self.settings.serial, &settings);
@@ -1100,7 +1100,7 @@ impl Linemon {
                 port => port.to_string(),
             };
         }
-        udp_bind_choice(ui, &mut self.settings.udp, local_addresses, refresh);
+        udp_bind_choice(ui, &mut self.settings.udp, local_addresses, refresh, None);
     }
 
     /// Whether Start would do anything now: a port is chosen, and the port is
@@ -1211,7 +1211,7 @@ impl Linemon {
                 let line = ui
                     .horizontal(|ui| {
                         ui.label("Mode").on_hover(&UDP_MODE_HOVER);
-                        udp_mode_and_sharing(ui, &mut self.settings.udp);
+                        udp_mode_and_sharing(ui, &mut self.settings.udp, None);
                     })
                     .response
                     .rect;

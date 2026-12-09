@@ -1,13 +1,14 @@
 # Talker — Program Specification
-**Version:** 2.6.13
+**Version:** 2.6.14
 **Language:** Rust
 **Target Platforms:** Windows, macOS, Linux
 
-Revision note (2026-12-08) — a change before the open restarts it:
+Revision note (2026-12-08) — every refused box is outlined:
 
-- **§3.2, §5.6** — a change to the interface or an interval made before a
-  channel's interface opens restarts the open at once with the new settings,
-  so the newest change is the one used (ADR-080).
+- **§3.2** — a box is outlined whenever the value in it would be refused,
+  except while it has the keyboard cursor. The outline comes from the check
+  that disables Start, so a half-typed destination is outlined once the
+  cursor leaves it, with no Enter needed first (ADR-087).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -440,6 +441,15 @@ The **detail pane** (right) shows the selected channel:
   and explains only what the element it belongs to shows. A short hint (a
   button's action, a keyboard shortcut, a path) stays one plain line. A
   separator never reuses `/`, which on these screens means "per".
+- **Refused values** (ADR-087) — a box is outlined whenever the value in it
+  would be refused, except while it has the keyboard cursor. The outline comes
+  from the same check that disables Start and refuses Save, so what is
+  outlined and what is refused cannot disagree. It is the outline both apps
+  share: a thin line in the fault colour, a little heavier than a box's
+  border, over a tinted fill, with the check's words in the box's hover. A
+  drop-down gets the outline without the fill. A problem with no single box, such as a channel with no messages, is
+  given only in Start's list of reasons. The interface summary's `?` marks
+  the same boxes.
 - **Lifecycle buttons** — the labeled pair (shared with listener):
   [Start channel / Apply & Restart / Retry channel] + [Stop channel]; the Start
   side's label and enabled state derive from run state, drift, and draft

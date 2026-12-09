@@ -58,28 +58,49 @@ pub enum LimitError {
     #[error(
         "match rule \"{rule}\" has a {found}-byte pattern; the limit is {MAX_MATCH_PATTERN_BYTES} bytes"
     )]
-    MatchPattern { rule: String, found: usize },
+    MatchPattern {
+        rule: String,
+        position: usize,
+        found: usize,
+    },
     #[error("{found} match rules; the limit is {MAX_MATCH_RULES} per channel")]
     MatchRules { found: usize },
     #[error("match rule \"{rule}\" has {found} actions; the limit is {MAX_MATCH_ACTIONS}")]
-    MatchActions { rule: String, found: usize },
+    MatchActions {
+        rule: String,
+        position: usize,
+        found: usize,
+    },
     #[error(
         "match rule \"{rule}\" has {found} entries in its byte set; the limit is \
          {MAX_BYTE_SET_ENTRIES}, one per byte value"
     )]
-    MatchByteSet { rule: String, found: usize },
+    MatchByteSet {
+        rule: String,
+        position: usize,
+        found: usize,
+    },
     #[error(
         "match rule \"{rule}\" has a {found}-byte Mark separator; the limit is \
          {MAX_MARK_SEPARATOR_BYTES} bytes"
     )]
-    MarkSeparator { rule: String, found: usize },
+    MarkSeparator {
+        rule: String,
+        position: usize,
+        action: usize,
+        found: usize,
+    },
     #[error("a match rule's name is {found} bytes; the limit is {MAX_RULE_NAME_BYTES} bytes")]
-    RuleName { found: usize },
+    RuleName { position: usize, found: usize },
     #[error(
         "match rule \"{rule}\" waits {found} ms for quiet; it must be from 100 ms (0.1 s) to \
          one day"
     )]
-    IdleTimeout { rule: String, found: u64 },
+    IdleTimeout {
+        rule: String,
+        position: usize,
+        found: u64,
+    },
     #[error("a font size of {found} is outside 6 to 72 points")]
     FontSize { found: String },
     #[error(
@@ -87,7 +108,12 @@ pub enum LimitError {
          inside a match of the Begin pattern, so what is recorded would depend on how the \
          data arrived. Change one of the two patterns so that they cannot overlap that way."
     )]
-    TriggerOverlap { stop: String, begin: String },
+    TriggerOverlap {
+        stop: String,
+        begin: String,
+        stop_position: usize,
+        begin_position: usize,
+    },
     #[error(
         "{recording} recording size cap of {found} bytes is under the minimum of 64 MiB \
          ({MIN_SIZE_CAP} bytes)"
@@ -130,9 +156,10 @@ pub fn match_rule_errors(rules: &[MatchRule]) -> Vec<LimitError> {
     if rules.len() > MAX_MATCH_RULES {
         errors.push(LimitError::MatchRules { found: rules.len() });
     }
-    for rule in rules {
+    for (position, rule) in rules.iter().enumerate() {
         if rule.name.len() > MAX_RULE_NAME_BYTES {
             errors.push(LimitError::RuleName {
+                position,
                 found: rule.name.len(),
             });
         }
@@ -140,18 +167,21 @@ pub fn match_rule_errors(rules: &[MatchRule]) -> Vec<LimitError> {
             MatchCondition::Idle { timeout_ms } if !IDLE_TIMEOUT_MS.contains(timeout_ms) => {
                 errors.push(LimitError::IdleTimeout {
                     rule: rule.name.clone(),
+                    position,
                     found: *timeout_ms,
                 });
             }
             MatchCondition::BytePattern { pattern } if pattern.len() > MAX_MATCH_PATTERN_BYTES => {
                 errors.push(LimitError::MatchPattern {
                     rule: rule.name.clone(),
+                    position,
                     found: pattern.len(),
                 });
             }
             MatchCondition::AnyByte { bytes } if bytes.len() > MAX_BYTE_SET_ENTRIES => {
                 errors.push(LimitError::MatchByteSet {
                     rule: rule.name.clone(),
+                    position,
                     found: bytes.len(),
                 });
             }
@@ -160,17 +190,20 @@ pub fn match_rule_errors(rules: &[MatchRule]) -> Vec<LimitError> {
         if rule.actions.len() > MAX_MATCH_ACTIONS {
             errors.push(LimitError::MatchActions {
                 rule: rule.name.clone(),
+                position,
                 found: rule.actions.len(),
             });
         }
-        for action in &rule.actions {
+        for (action, kind) in rule.actions.iter().enumerate() {
             if let MatchAction::Mark {
                 timestamp: Some(timestamp),
-            } = action
+            } = kind
             {
                 if timestamp.separator.len() > MAX_MARK_SEPARATOR_BYTES {
                     errors.push(LimitError::MarkSeparator {
                         rule: rule.name.clone(),
+                        position,
+                        action,
                         found: timestamp.separator.len(),
                     });
                 }
@@ -192,22 +225,27 @@ pub fn match_rule_errors(rules: &[MatchRule]) -> Vec<LimitError> {
 /// recording differs. Every other arrangement gives one result.
 fn trigger_overlaps(rules: &[MatchRule]) -> Vec<LimitError> {
     let triggers = |control: RecordControl| {
-        rules.iter().filter_map(move |rule| {
-            let trigger = match &rule.condition {
-                MatchCondition::BytePattern { pattern } => Trigger::Pattern(pattern),
-                MatchCondition::AnyByte { bytes } => Trigger::AnyByte(bytes),
-                MatchCondition::Idle { .. } => return None,
-            };
-            let targets: Vec<RecordTarget> = rule
-                .actions
-                .iter()
-                .filter_map(|action| match action {
-                    MatchAction::Record { target, control: c } if *c == control => Some(*target),
-                    _ => None,
-                })
-                .collect();
-            (!targets.is_empty()).then_some((rule, trigger, targets))
-        })
+        rules
+            .iter()
+            .enumerate()
+            .filter_map(move |(position, rule)| {
+                let trigger = match &rule.condition {
+                    MatchCondition::BytePattern { pattern } => Trigger::Pattern(pattern),
+                    MatchCondition::AnyByte { bytes } => Trigger::AnyByte(bytes),
+                    MatchCondition::Idle { .. } => return None,
+                };
+                let targets: Vec<RecordTarget> = rule
+                    .actions
+                    .iter()
+                    .filter_map(|action| match action {
+                        MatchAction::Record { target, control: c } if *c == control => {
+                            Some(*target)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                (!targets.is_empty()).then_some(((position, rule), trigger, targets))
+            })
     };
     let shares_a_recording = |a: RecordTarget, b: RecordTarget| {
         let raw = |t| matches!(t, RecordTarget::Raw | RecordTarget::Both);
@@ -222,8 +260,10 @@ fn trigger_overlaps(rules: &[MatchRule]) -> Vec<LimitError> {
                 .any(|&s| begin_targets.iter().any(|&b| shares_a_recording(s, b)));
             if same_recording && stop_can_end_inside_begin(stop, begin) {
                 errors.push(LimitError::TriggerOverlap {
-                    stop: stop_rule.name.clone(),
-                    begin: begin_rule.name.clone(),
+                    stop: stop_rule.1.name.clone(),
+                    begin: begin_rule.1.name.clone(),
+                    stop_position: stop_rule.0,
+                    begin_position: begin_rule.0,
                 });
             }
         }
@@ -343,6 +383,7 @@ mod tests {
             match_rule_errors(&[rule("long", MAX_MATCH_PATTERN_BYTES + 1)]),
             [LimitError::MatchPattern {
                 rule: "long".to_owned(),
+                position: 0,
                 found: MAX_MATCH_PATTERN_BYTES + 1
             }]
         );
@@ -472,6 +513,7 @@ mod tests {
             match_rule_errors(std::slice::from_ref(&rule)),
             [LimitError::MatchByteSet {
                 rule: "set".to_owned(),
+                position: 0,
                 found: MAX_BYTE_SET_ENTRIES + 1
             }]
         );
@@ -494,6 +536,7 @@ mod tests {
             match_rule_errors(std::slice::from_ref(&rule)),
             [LimitError::MatchActions {
                 rule: "busy".to_owned(),
+                position: 0,
                 found: MAX_MATCH_ACTIONS + 1
             }]
         );
@@ -510,6 +553,8 @@ mod tests {
             match_rule_errors(std::slice::from_ref(&rule)),
             [LimitError::MarkSeparator {
                 rule: "busy".to_owned(),
+                position: 0,
+                action: 0,
                 found: MAX_MARK_SEPARATOR_BYTES + 1
             }]
         );

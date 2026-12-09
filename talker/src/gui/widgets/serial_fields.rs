@@ -86,8 +86,15 @@ pub(in crate::gui) fn show_serial_fields(
     rts_by_flow: Option<RtsByFlow>,
 ) -> InterfaceEdit {
     let mut settings = conn.serial_settings();
+    // Port and Baud are outlined while Start's reasons name them (ADR-087).
+    let refused = channel_refusals(conn);
+    let (port, baud) = (refused.get(Field::SerialPort), refused.get(Field::BaudRate));
+    let refused = shared::Refused {
+        port: port.as_deref(),
+        baud: baud.as_deref(),
+    };
     let first = ui
-        .horizontal_wrapped(|ui| shared::settings_line(ui, id, &mut settings, ports, false))
+        .horizontal_wrapped(|ui| shared::settings_line(ui, id, &mut settings, ports, refused))
         .inner;
     let second = ui
         .horizontal_wrapped(|ui| {
@@ -97,6 +104,9 @@ pub(in crate::gui) fn show_serial_fields(
     let changed = first.changed || second.changed;
     if changed {
         conn.apply_serial_settings(&settings);
+        // The outlines were decided before the edit: draw again so they
+        // follow it (ADR-087).
+        ui.ctx().request_repaint();
     }
     InterfaceEdit {
         changed,

@@ -14,12 +14,22 @@ use crate::transport::serial::open_error_prefix;
 use super::bridge::{self, UiCommand};
 use super::state::{ChannelStatus, ReconnectPrompt};
 use super::widgets::{
-    config_incomplete, config_needs_restart, edit_display_recording, edit_interface,
-    edit_match_rules, edit_raw_recording, human_bytes, paint_glyph, recording_facts,
-    recording_glyph_size, recording_indicator, rename_problem, rts_by_flow, start_button,
-    status_color, status_glyph, status_words, stop_enabled, LineClick, LivePort, Refresh,
+    config_needs_restart, edit_display_recording, edit_interface, edit_match_rules,
+    edit_raw_recording, human_bytes, paint_glyph, recording_facts, recording_glyph_size,
+    recording_indicator, refusals, rename_problem, rts_by_flow, start_button, status_color,
+    status_glyph, status_words, stop_enabled, Field, LineClick, LivePort, Refresh, Refusals,
 };
 use super::ListenerApp;
+use crate::config::{ChannelConfig, ConfigField};
+
+/// What an edit draft's boxes would have refused, beside the draft and the
+/// other channels' names it was checked with (ADR-103).
+pub(super) struct RefusalCache {
+    id: ChannelId,
+    config: ChannelConfig,
+    others: Vec<String>,
+    refusals: std::rc::Rc<Refusals>,
+}
 use wiredata_ui::fonts::bold;
 use wiredata_ui::format::{compact_duration, human_byte_rate};
 use wiredata_ui::hover::{Hover, ShowHover};
@@ -274,15 +284,8 @@ impl ListenerApp {
         let (lines, by_flow) = self.state.channel(id).map_or((None, None), |v| {
             (v.control_lines, rts_by_flow(&v.config.interface))
         });
-        // The port is outlined once a start has needed it, until one is set.
-        if self
-            .edit_draft
-            .as_ref()
-            .is_some_and(|(_, config)| !config_incomplete(config))
-        {
-            self.port_wanted.remove(&id);
-        }
-        let port_wanted = self.port_wanted.contains(&id);
+        // Each box is outlined while its value would be refused (ADR-103).
+        let refused = self.draft_refusals(id);
         // Configure is edit-only: there's no Apply button here. Edits commit via the
         // Start / Apply & Restart button at the top, which applies the pending draft.
         if let Some((_, config)) = &mut self.edit_draft {
@@ -310,7 +313,7 @@ impl ListenerApp {
                                     lines,
                                     rts_by_flow: by_flow,
                                 },
-                                port_wanted,
+                                &refused,
                             )
                         })
                         .inner;
@@ -335,10 +338,15 @@ impl ListenerApp {
                 .id_salt("configure_rules")
                 .default_open(false)
                 .show(ui, |ui| {
-                    ui.push_id("edit_rules", |ui| edit_match_rules(ui, config));
+                    ui.push_id("edit_rules", |ui| edit_match_rules(ui, config, &refused));
                 });
         }
         self.force_config_open = false;
+        // An edit this frame changes what is refused: draw again, so the
+        // outlines follow without waiting for the next input.
+        if self.refusals_are_stale() {
+            ui.ctx().request_repaint();
+        }
         self.persist_reconnect(id);
         match refresh {
             Some(Refresh::SerialPorts) => self.refresh_serial_ports(),
@@ -370,6 +378,48 @@ impl ListenerApp {
         self.show_diagnostics(ui, id);
         ui.separator();
         self.show_stream_view(ui, id);
+    }
+
+    /// What the edit draft for channel `id` would have refused, checked again
+    /// only when the draft or another channel's name has changed.
+    fn draft_refusals(&mut self, id: ChannelId) -> std::rc::Rc<Refusals> {
+        let Some((eid, config)) = &self.edit_draft else {
+            return std::rc::Rc::default();
+        };
+        if *eid != id {
+            return std::rc::Rc::default();
+        }
+        let others: Vec<String> = self
+            .state
+            .channels()
+            .filter(|v| v.id != id)
+            .map(|v| v.name.as_str().to_owned())
+            .collect();
+        let fresh = self.refusal_cache.as_ref().is_some_and(|cache| {
+            cache.id == id && cache.config == *config && cache.others == others
+        });
+        if !fresh {
+            let refusals = refusals(config, others.iter().map(String::as_str));
+            self.refusal_cache = Some(RefusalCache {
+                id,
+                config: config.clone(),
+                others,
+                refusals: std::rc::Rc::new(refusals),
+            });
+        }
+        self.refusal_cache
+            .as_ref()
+            .map(|cache| cache.refusals.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether the edit draft has changed since its refusals were checked.
+    fn refusals_are_stale(&self) -> bool {
+        match (&self.edit_draft, &self.refusal_cache) {
+            (Some((id, config)), Some(cache)) => cache.id != *id || cache.config != *config,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
     }
 
     /// Diagnostics for the selected channel (snapshot-driven): a color-coded
@@ -595,11 +645,20 @@ impl ListenerApp {
             ui.label(bold("Name")).on_hover(&NAME_HINT);
             let renamable = self.state.channel(id).is_some_and(|v| v.renamable());
             let mut renamed = None;
+            let refused = self.draft_refusals(id);
+            let name_refused = refused.get(Field::Config(ConfigField::Name));
             if let Some((_, config)) = &mut self.edit_draft {
                 let mut name = config.name.as_str().to_string();
-                let response = ui.add_enabled(
-                    renamable,
-                    egui::TextEdit::singleline(&mut name).desired_width(180.0),
+                let response = wiredata_ui::field::red_bordered(
+                    ui,
+                    name_refused.is_some(),
+                    name_refused.as_deref().unwrap_or_default(),
+                    |ui| {
+                        ui.add_enabled(
+                            renamable,
+                            egui::TextEdit::singleline(&mut name).desired_width(180.0),
+                        )
+                    },
                 );
                 let response = if renamable {
                     response.on_hover(&NAME_HINT)
