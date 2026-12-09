@@ -553,6 +553,8 @@ The live viewer was rebasing `TriggeredMatch.byte_offset` (stream space) onto it
 
 **Decision.** Keep both spaces — each is authoritative for its consumer — and **translate at fire time**, where the mapping is exact: in `ChannelPipeline::ingest` the chunk's view-space base (`view_chunk_base`) is known right after the scrollback append (`None` while paused — those bytes have no view position). `apply_fired_rules` stamps each firing with both `byte_offset` (stream space, kept for diagnostics/`.raw` correlation) and a new `view_offset: Option<u64>` (view space); the GUI splices Marks at `view_offset` only. Idle firings carry neither.
 
+**Correction (2026-12-08):** A read's view offset is now fixed when it arrives, before its bytes are released to the view, and the view's Marks travel with its bytes rather than in the firings (ADR-102). The two spaces and the translation stand.
+
 **Why not the alternatives.**
 - *Unify on one space by making pause advance `stream_dropped` past skipped bytes.* Breaks the ring invariant (`stream_buf[i]` is the byte at offset `dropped + i`) unless the buffer also drops content, which turns pause into a rolling reset and churns the GUI delta protocol.
 - *Move pause out of the pipeline into the GUI (never gate the scrollback).* Makes the spaces identical by construction and is attractive long-term, but §50 defines pause as the view not accumulating, resume as "continues from live data, with no backfill" — relocating that behavior is a spec conversation, deferred to the multi-view-pause decision (TODO).

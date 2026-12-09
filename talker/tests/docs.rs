@@ -39,6 +39,11 @@ const REMOVED_ON_PURPOSE: &[(&str, &str)] = &[
         "build_display_recorder",
         "listener ADR-013 history, as for `build_raw_recorder`",
     ),
+    (
+        "view_chunk_base",
+        "listener ADR-017 records where the view offset was taken at the time; \
+         ADR-102 fixes it when a read arrives, and the variable is gone",
+    ),
 ];
 
 fn workspace_root() -> PathBuf {
@@ -93,7 +98,10 @@ fn source_identifiers(root: &Path) -> HashSet<String> {
         for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
             let name = entry.file_name();
-            if name == "target" || name == ".git" {
+            // Hidden folders (`.git`, and `.exchange`, whose gitignored copies
+            // of old source once hid a stale name locally while CI failed)
+            // are not the source.
+            if name == "target" || name.to_string_lossy().starts_with('.') {
                 continue;
             }
             if path.is_dir() {
