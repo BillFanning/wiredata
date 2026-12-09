@@ -187,7 +187,7 @@ impl Profile {
     /// one path (the GUI and a CLI) never write into each other's.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         let tmp = write_temp_sibling(path, &self.to_toml()?)?;
-        if let Err(error) = std::fs::rename(&tmp, path) {
+        if let Err(error) = rename_over(&tmp, path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(error.into());
         }
@@ -546,6 +546,38 @@ fn channel_errors(channel: &ChannelConfig) -> Vec<ChannelConfigError> {
     errors
 }
 
+/// How long a save keeps retrying the rename over the profile. On Windows,
+/// another program can hold a file it has just seen written: a virus scanner
+/// or the search indexer opens it shared for reading only, and Windows then
+/// refuses to replace it ("access denied") until it lets go, usually within
+/// milliseconds. A refusal that lasts, such as a read-only profile, still
+/// fails after this long.
+const RENAME_PATIENCE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Rename `tmp` over `path`, waiting out another program's brief hold on
+/// `path` (see [`RENAME_PATIENCE`]).
+fn rename_over(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + RENAME_PATIENCE;
+    let mut pause = Duration::from_millis(5);
+    loop {
+        match std::fs::rename(tmp, path) {
+            Err(error) if held_by_another(&error) && Instant::now() + pause < deadline => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(100));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Whether a rename failed because another program holds the target:
+/// Windows' access denied (5) or sharing violation (32). Elsewhere a rename
+/// replaces an open file, so nothing is retried.
+fn held_by_another(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32))
+}
+
 /// Write `text` to a new temp file beside `path` and return its path.
 ///
 /// The process id and a per-process counter make the name unique, and
@@ -702,6 +734,55 @@ mod tests {
 
         let loaded = Profile::load(&path).unwrap();
         assert!(loaded.name.starts_with("writer "));
+        assert_eq!(temp_siblings(&path), Vec::<std::path::PathBuf>::new());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Hold `path` open as a virus scanner or search indexer does: shared
+    /// for reading only, so Windows refuses a rename over it.
+    #[cfg(windows)]
+    fn hold_open(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+            .unwrap()
+    }
+
+    /// A save outlasts another program holding the profile open briefly.
+    #[cfg(windows)]
+    #[test]
+    fn a_save_waits_out_a_brief_hold_on_the_profile() {
+        let path =
+            std::env::temp_dir().join(format!("listener_held_save_{}.toml", std::process::id()));
+        Profile::new("before").save(&path).unwrap();
+        let held = hold_open(&path);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(held);
+        });
+        Profile::new("after").save(&path).unwrap();
+        release.join().unwrap();
+        assert_eq!(Profile::load(&path).unwrap().name, "after");
+        assert_eq!(temp_siblings(&path), Vec::<std::path::PathBuf>::new());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A hold that lasts still fails the save, within a bounded wait, and
+    /// leaves no temp file behind.
+    #[cfg(windows)]
+    #[test]
+    fn a_save_gives_up_on_a_lasting_hold() {
+        let path =
+            std::env::temp_dir().join(format!("listener_stuck_save_{}.toml", std::process::id()));
+        Profile::new("before").save(&path).unwrap();
+        let held = hold_open(&path);
+        let started = std::time::Instant::now();
+        assert!(Profile::new("after").save(&path).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        drop(held);
         assert_eq!(temp_siblings(&path), Vec::<std::path::PathBuf>::new());
         let _ = std::fs::remove_file(&path);
     }

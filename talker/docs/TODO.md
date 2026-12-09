@@ -53,19 +53,6 @@ found again. Remove an item when it is done: the commit says what changed.
   already carry the state, so this is about reinforcement one reader does not
   receive. Revisit if a third state ever wants a colour.
 
-## Profiles
-
-- [ ] **A save that races another save can fail on Windows.** The tests that
-  save one profile from eight threads at once (talker's
-  `concurrent_saves_to_one_path_each_land_whole` in `core::profile`, and
-  listener's of the same name in `config`) each failed once on 2026-11-30 when
-  the whole suite ran in parallel, and passed every time alone. The failure was
-  a `save` returning an error, not a torn file, so the likely cause is the
-  rename over the target meeting a sharing violation while another writer or
-  reader has it open. Find whether `save` should retry the rename briefly, or
-  whether the test promises more than Windows gives. The save helper is copied
-  in both apps, so the fix goes in both.
-
 ## macOS (planned)
 
 - [ ] **App Nap opt-out.** macOS timers are fine-grained, but App Nap throttles the
