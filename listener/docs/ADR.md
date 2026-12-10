@@ -3878,7 +3878,9 @@ set. What is outlined and what Apply & Restart refuses cannot disagree.
 ## ADR-104 — Diagnostics are one drop-down, with no severity filter
 
 **Status:** Accepted 2026-12-10. Amends ADR-033's placement of the card.
-Talker follows separately.
+Talker follows separately. Amended 2026-12-10: the Last run summary moves
+inside the drop-down too, between the card and the log, so a Channel's
+after-the-fact facts sit in one place; talker ADR-090 does the same.
 
 **Context:** A Channel's pane showed the Receive diagnostics card (ADR-033)
 above the Last run summary, and below them a Diagnostics drop-down whose log
@@ -3894,8 +3896,7 @@ entry, each still with its INFO, WARN or ERROR and its ⚠, and the header
 keeps its count of each.
 
 **Boundary:** Pipeline is never named: with no latency budget, its figures
-are facts, not a judgment (ADR-033). The Last run summary stays outside the
-drop-down. Nothing the card or the log says changes, only where it sits.
+are facts, not a judgment (ADR-033). Nothing the card or the log says changes, only where it sits.
 
 **Alternatives:** Opening the drop-down by default would have kept warnings
 in view but saved no room. Leaving the card outside and only removing the

@@ -38,11 +38,6 @@ found again. Remove an item when it is done: the commit says what changed.
   same to a red-green deficiency. Everywhere they appear, a glyph and a word
   already carry the state, so this is about reinforcement one reader does not
   receive. Revisit if a third state ever wants a colour.
-- [ ] **Put Last completed run inside Diagnostics (§4.4, ADR-090).** The
-  summary (`show_last_run_summary`) is its own drop-down just above the
-  Diagnostics drop-down. Move it inside, so a channel's after-the-fact facts sit
-  in one place. Listener's Last run summary sits in the same spot
-  (listener ADR-104); move both together so the two windows stay alike.
 
 ## macOS (planned)
 

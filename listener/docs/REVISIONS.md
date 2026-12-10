@@ -12,6 +12,14 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-10) — a smaller Diagnostics section:
+
+- **§3.2.** The Receive diagnostics card sits inside the Diagnostics
+  drop-down, above the log, and the drop-down's header names a Transport or
+  Pressure row marked ⚠, so a closed drop-down still shows it. The log has no
+  severity filter: every entry is shown, still with its INFO, WARN or ERROR
+  and its ⚠ (ADR-104).
+
 Revision note (2026-12-08) — RS-422 and RS-485:
 
 - **§14.5.** An RS-422 or RS-485 adapter is used as an ordinary serial port,

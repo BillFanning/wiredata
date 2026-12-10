@@ -651,14 +651,8 @@ impl TalkerApp {
         self.show_channel_body(ui, i, running);
         ui.separator();
 
-        // The last completed run sits above Diagnostics, as in Listener.
-        if let Some(summary) = self.sup.last_run_summary(i) {
-            show_last_run_summary(ui, summary);
-            ui.add_space(4.0);
-        }
-
-        // One drop-down, as in Listener (ADR-090): the card and this channel's
-        // own log inside it, and a header that names a card row wanting
+        // One drop-down, as in Listener (ADR-090): the card, the last completed
+        // run and this channel's own log inside it, and a header that names a card row wanting
         // attention, so a closed drop-down does not hide it.
         let attention = rows_wanting_attention(cadence_decision.tone, capacity.tone);
         let channel_id = self.sup.channel_id(i);
@@ -667,6 +661,7 @@ impl TalkerApp {
         let newest = log
             .and_then(ChannelLog::newest)
             .map(|entry| (entry.severity, entry.text()));
+        let last_run = self.sup.last_run_summary(i);
         let diag_id = ui.make_persistent_id(("diagnostics", channel_id));
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), diag_id, false)
             .show_header(ui, |ui| {
@@ -1004,6 +999,10 @@ impl TalkerApp {
                     .on_hover(&PER_MESSAGE_TOOLTIP);
             }
         });
+        if let Some(summary) = last_run {
+            ui.add_space(4.0);
+            show_last_run_summary(ui, summary);
+        }
         ui.add_space(6.0);
         let empty = log.is_none_or(ChannelLog::is_empty);
         log_view::log_area(ui, "diag_log", empty, |ui| {

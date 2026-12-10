@@ -360,16 +360,6 @@ impl ListenerApp {
             None => {}
         }
 
-        if let Some(summary) = self
-            .state
-            .channel(id)
-            .and_then(|view| view.snapshot.as_ref())
-            .and_then(|snapshot| snapshot.last_run_summary.as_ref())
-        {
-            ui.add_space(4.0);
-            show_last_run_summary(ui, summary);
-        }
-
         ui.separator();
         self.show_diagnostics(ui, id, status);
         ui.separator();
@@ -477,6 +467,14 @@ impl ListenerApp {
             .body(|ui| {
                 if let Some(view) = self.state.channel(id) {
                     diagnostics::show_receive_diagnostics_card(ui, id, status, view);
+                    if let Some(summary) = view
+                        .snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.last_run_summary.as_ref())
+                    {
+                        ui.add_space(4.0);
+                        show_last_run_summary(ui, summary);
+                    }
                     ui.add_space(6.0);
                 }
                 log_view::log_area(ui, "diag_log", entries.is_empty(), |ui| {

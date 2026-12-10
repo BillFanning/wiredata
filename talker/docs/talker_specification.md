@@ -1,18 +1,12 @@
 # Talker — Program Specification
-**Version:** 2.6.16
+**Version:** 2.6.17
 **Language:** Rust
 **Target Platforms:** Windows, macOS, Linux
 
-Revision note (2026-12-10) — diagnostics per channel, as in Listener:
+Revision note (2026-12-10) — Last completed run inside Diagnostics:
 
-- **GUI Logging** — the GUI collects Info, Warn and Error, with no Detail
-  setting and no Show in pane switches (ADR-089). There is no Log pane: each
-  channel's entries are in its own **Diagnostics** drop-down, below the
-  messages and above Output, with the Cadence/Capacity card. Log file and Open
-  folder are in the top bar; program-wide problems show as strips under it
-  (ADR-090).
-- **CLI Logging** — a profile's `[logging].level` is `info`, `warn` or
-  `error`; `debug` and `trace` are refused.
+- **§4.4** — the Last completed run moves inside the channel's Diagnostics
+  drop-down, between the card and the log, as Listener's does (ADR-090).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -684,9 +678,9 @@ Listener (listener ADR-104). Its header reads "Diagnostics", the count of each
 severity the channel's log keeps, "⚠ Cadence" or "⚠ Capacity" when that row of
 the card is at Warning or Fault, and the newest entry shortened to a phrase.
 Opened, it holds the card (Cadence, Capacity, their callouts, Timing & runtime
-details and Per-message timing), then the channel's log, newest first: each
-entry's local time of day, INFO, WARN or ERROR, and its message, a warning or
-an error led by ⚠. The Last completed run sits above the drop-down.
+details and Per-message timing), then the Last completed run, then the
+channel's log, newest first: each entry's local time of day, INFO, WARN or
+ERROR, and its message, a warning or an error led by ⚠.
 
 A channel's log keeps the entries tagged with that channel: up to 500 of each
 severity, the oldest of a severity dropped first. An entry identical to the

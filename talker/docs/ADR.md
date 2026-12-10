@@ -3589,7 +3589,8 @@ wrong.
 
 **Decision:** Each channel has one **Diagnostics** drop-down, below the
 messages and above Output, closed by default. Its header names a card row at
-Warning or Fault; inside are the card, unchanged, and the channel's own log.
+Warning or Fault; inside are the card, unchanged, the Last completed run, and
+the channel's own log.
 The header and the log are drawn by `wiredata_ui::log_view`, which Listener
 uses too, so the two match by construction. A channel's log keeps up to 500
 entries of each severity, so a run of INFO cannot push out an ERROR, counts an

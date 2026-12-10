@@ -13,6 +13,17 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-10) — diagnostics per channel, as in Listener:
+
+- **GUI Logging** — the GUI collects Info, Warn and Error, with no Detail
+  setting and no Show in pane switches (ADR-089). There is no Log pane: each
+  channel's entries are in its own **Diagnostics** drop-down, below the
+  messages and above Output, with the Cadence/Capacity card. Log file and Open
+  folder are in the top bar; program-wide problems show as strips under it
+  (ADR-090).
+- **CLI Logging** — a profile's `[logging].level` is `info`, `warn` or
+  `error`; `debug` and `trace` are refused.
+
 Revision note (2026-12-08) — RS-422 and RS-485:
 
 - **§4.1** — an RS-422 or RS-485 adapter is used as an ordinary serial port.

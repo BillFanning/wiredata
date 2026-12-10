@@ -1,17 +1,16 @@
-# Listener Specification v2.7.7
+# Listener Specification v2.7.8
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-12-10) — a smaller Diagnostics section:
+Revision note (2026-12-10) — Last run summary inside Diagnostics:
 
-- **§3.2.** The Receive diagnostics card sits inside the Diagnostics
-  drop-down, above the log, and the drop-down's header names a Transport or
-  Pressure row marked ⚠, so a closed drop-down still shows it. The log has no
-  severity filter: every entry is shown, still with its INFO, WARN or ERROR
-  and its ⚠ (ADR-104).
+- **§3.2.** The Last run summary moves inside the Channel's Diagnostics
+  drop-down, between the Receive diagnostics card and the log, so a
+  Channel's after-the-fact facts sit in one place; Talker does the same
+  (ADR-104).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -132,10 +131,10 @@ holds example systemd and Task Scheduler definitions.
 - **The Receive diagnostics card has no header row** (ADR-057): no title and
   no status badge. Each of its Transport, Pressure and Pipeline rows marks
   itself with ⚠ when it wants attention, and drops and Serial stalls have
-  their own callouts. The card sits inside the Diagnostics drop-down, above
-  the log, and the drop-down's header names any row marked ⚠, so a closed
-  drop-down still shows it. The log shows every entry, with no filter by
-  severity (ADR-104).
+  their own callouts. The card sits inside the Diagnostics drop-down, then
+  the Last run summary, then the log, and the drop-down's header names any
+  row marked ⚠, so a closed drop-down still shows it. The log shows every
+  entry, with no filter by severity (ADR-104).
 
 ---
 
