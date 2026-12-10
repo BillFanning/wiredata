@@ -627,12 +627,12 @@ impl ListenerApp {
              These are the byte counts on the channel rows, added up.",
         );
         const ERRORS_HOVER: Hover = Hover::new(
-            "Diagnostics entries at the Error level, across all channels.\n\n\
+            "Diagnostics entries at the Error level, from every channel since it last started.\n\n\
              These are the error counts on the channel rows, added up. Each channel's \
              Diagnostics lists them.",
         );
         const WARNINGS_HOVER: Hover = Hover::new(
-            "Diagnostics entries at the Warning level, across all channels.\n\n\
+            "Diagnostics entries at the Warning level, from every channel since it last started.\n\n\
              These are the warning counts on the channel rows, added up. Each channel's \
              Diagnostics lists them.",
         );

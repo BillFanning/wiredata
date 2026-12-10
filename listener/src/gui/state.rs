@@ -570,9 +570,9 @@ impl AppState {
                     reconcile_status(view, snapshot.state, snapshot.reconnect_pending);
                     view.bytes_total = snapshot.activity.total_bytes;
                     view.bytes_per_sec = snapshot.activity.bytes_per_sec;
-                    view.info = snapshot.diagnostics.events.len();
-                    view.warnings = snapshot.diagnostics.warnings.len();
-                    view.errors = snapshot.diagnostics.errors.len();
+                    view.info = snapshot.diagnostic_counts.events;
+                    view.warnings = snapshot.diagnostic_counts.warnings;
+                    view.errors = snapshot.diagnostic_counts.errors;
                     view.recording = snapshot.raw_recording;
                     view.display_recording = snapshot.display_recording;
                     view.figures = snapshot.provenance;
@@ -985,6 +985,10 @@ mod tests {
                 warnings: vec![crate::diagnostics::Diagnostic::warning("w"); warnings],
                 ..DiagnosticsSnapshot::default()
             }),
+            diagnostic_counts: crate::diagnostics::DiagnosticCounts {
+                warnings,
+                ..Default::default()
+            },
             raw_recording: None,
             display_recording: None,
             activity: ChannelActivity {

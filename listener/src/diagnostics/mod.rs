@@ -34,6 +34,40 @@ pub enum DiagnosticSeverity {
     Error,
 }
 
+/// How many diagnostics of each severity were recorded since a Channel last
+/// started: the counts on its row and in the status bar, as Talker's rows
+/// count (ADR-105). Unlike the log, they are not bounded by its limits and
+/// leave out the entries carried over from an earlier run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiagnosticCounts {
+    pub events: usize,
+    pub warnings: usize,
+    pub errors: usize,
+}
+
+impl DiagnosticCounts {
+    /// One more of `severity`.
+    pub fn count(&mut self, severity: DiagnosticSeverity) {
+        let n = match severity {
+            DiagnosticSeverity::Event => &mut self.events,
+            DiagnosticSeverity::Warning => &mut self.warnings,
+            DiagnosticSeverity::Error => &mut self.errors,
+        };
+        *n = n.saturating_add(1);
+    }
+}
+
+impl std::ops::Add for DiagnosticCounts {
+    type Output = Self;
+    fn add(self, other: Self) -> Self {
+        Self {
+            events: self.events.saturating_add(other.events),
+            warnings: self.warnings.saturating_add(other.warnings),
+            errors: self.errors.saturating_add(other.errors),
+        }
+    }
+}
+
 /// A diagnostic record retained for review (§91–§95). `timestamp` is the wall-clock
 /// time the record was created (millisecond display precision, §26-style).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +128,8 @@ pub struct DiagnosticLog {
     warnings: CountBounded<Diagnostic>,
     errors: CountBounded<Diagnostic>,
     revision: u64,
+    /// Every entry [`record`](Self::record)ed, whatever the limits kept.
+    recorded: DiagnosticCounts,
     /// The Channel this log belongs to. When set, every recorded diagnostic is
     /// also emitted to the persistent event log (§118).
     channel: Option<ChannelLabel>,
@@ -118,6 +154,7 @@ impl DiagnosticLog {
             warnings: CountBounded::new(cap(warning_limit)),
             errors: CountBounded::new(cap(error_limit)),
             revision: 0,
+            recorded: DiagnosticCounts::default(),
             channel: None,
         }
     }
@@ -148,6 +185,7 @@ impl DiagnosticLog {
         if let Some(channel) = &self.channel {
             emit_to_event_log(&channel.name, channel.id, &diagnostic);
         }
+        self.recorded.count(diagnostic.severity);
         self.store(diagnostic);
     }
 
@@ -159,6 +197,12 @@ impl DiagnosticLog {
         }
         // Eviction changes the contents too, so every push is a new revision.
         self.revision = self.revision.saturating_add(1);
+    }
+
+    /// How many entries of each severity were recorded into this log, past
+    /// its limits and without the entries it was [`seed`](Self::seed)ed with.
+    pub fn recorded(&self) -> DiagnosticCounts {
+        self.recorded
     }
 
     pub fn events(&self) -> impl Iterator<Item = &Diagnostic> {
@@ -758,6 +802,26 @@ mod tests {
         log.record(Diagnostic::warning("second"));
         let warnings: Vec<&str> = log.warnings().map(|d| d.message.as_str()).collect();
         assert_eq!(warnings, vec!["second"]); // oldest evicted (§89)
+    }
+
+    #[test]
+    fn the_recorded_counts_go_past_the_limits_and_leave_out_a_seed() {
+        // The rows' counts are entries since the Channel last started, so they
+        // count what was recorded, not what the log still keeps.
+        let mut log = DiagnosticLog::new(None, Some(1), None);
+        log.seed(vec![Diagnostic::error("from the previous run")]);
+        log.record(Diagnostic::warning("first"));
+        log.record(Diagnostic::warning("second"));
+        log.record(Diagnostic::event("e"));
+        assert_eq!(log.warnings().count(), 1);
+        assert_eq!(
+            log.recorded(),
+            DiagnosticCounts {
+                events: 1,
+                warnings: 2,
+                errors: 0
+            }
+        );
     }
 
     #[test]

@@ -163,6 +163,7 @@ fn retained_snapshot(id: ChannelId, channel: &ManagedChannel) -> ChannelSnapshot
         last_run_summary: None,
         display_paused: None,
         diagnostics: Arc::clone(&channel.retained_diagnostics_snapshot),
+        diagnostic_counts: channel.since_start,
         raw_recording: None,
         display_recording: None,
         // The last run's liveness facts, exact at rest (`finish_stop` zeroed
@@ -196,14 +197,6 @@ fn retained_snapshot(id: ChannelId, channel: &ManagedChannel) -> ChannelSnapshot
 /// (and self-correcting) the lifecycle state and the retained totals after a
 /// stop or fault instead of going silent.
 fn retained_stats(channel: &ManagedChannel) -> ChannelStats {
-    let (mut events, mut warnings, mut errors) = (0, 0, 0);
-    for d in &channel.retained_diagnostics {
-        match d.severity {
-            crate::diagnostics::DiagnosticSeverity::Event => events += 1,
-            crate::diagnostics::DiagnosticSeverity::Warning => warnings += 1,
-            crate::diagnostics::DiagnosticSeverity::Error => errors += 1,
-        }
-    }
     let kept = &channel.retained;
     ChannelStats {
         provenance: kept.provenance(),
@@ -212,9 +205,9 @@ fn retained_stats(channel: &ManagedChannel) -> ChannelStats {
         reconnect_pending: false,
         reconnect: None,
         activity: kept.activity,
-        event_count: events,
-        warning_count: warnings,
-        error_count: errors,
+        event_count: channel.since_start.events,
+        warning_count: channel.since_start.warnings,
+        error_count: channel.since_start.errors,
         raw_recording: None,
         display_recording: None,
         display_paused: false,
@@ -728,6 +721,11 @@ struct ManagedChannel {
     /// polled just as often as a running one, so regrouping per poll would keep
     /// paying for a log that by definition can no longer change on its own.
     retained_diagnostics_snapshot: Arc<DiagnosticsSnapshot>,
+    /// Diagnostics recorded since a user last started the Channel (ADR-105):
+    /// its settled runs' and every retained start fault, each repeat
+    /// included. A running pipeline's own are added when served, and folded
+    /// in when its run settles. A Start resets it; a reconnect does not.
+    since_start: crate::diagnostics::DiagnosticCounts,
     /// The newest retained start fault and how often it has repeated, while it
     /// is still the newest retained entry. Cleared when a run's log replaces
     /// the retained list.
@@ -795,6 +793,7 @@ impl ManagedChannel {
     /// Rebuilds the served snapshot in the same step, so the retained list and
     /// the form `snapshot` hands out cannot drift apart.
     fn retain_diagnostic(&mut self, diagnostic: crate::diagnostics::Diagnostic, limit: usize) {
+        self.since_start.count(diagnostic.severity);
         let repeated = match (
             self.repeated_start_fault.as_mut(),
             self.retained_diagnostics.last_mut(),
@@ -1081,6 +1080,7 @@ impl Listener {
                 reconnect_carry: None,
                 retained_diagnostics: Vec::new(),
                 retained_diagnostics_snapshot: Arc::new(DiagnosticsSnapshot::default()),
+                since_start: crate::diagnostics::DiagnosticCounts::default(),
                 repeated_start_fault: None,
                 start_fault_log: None,
                 retained: RetainedTelemetry::default(),
@@ -1249,7 +1249,13 @@ impl Listener {
             None => None,
         };
         let unanswered = channel.handle.is_some() && live.is_none();
-        let mut snap = live.unwrap_or_else(|| retained_snapshot(id, channel));
+        let mut snap = match live {
+            Some(mut snap) => {
+                snap.diagnostic_counts = channel.since_start + snap.diagnostic_counts;
+                snap
+            }
+            None => retained_snapshot(id, channel),
+        };
         if unanswered {
             snap.provenance = Provenance::Retained;
         }
@@ -1287,7 +1293,15 @@ impl Listener {
             None => None,
         };
         let unanswered = channel.handle.is_some() && live.is_none();
-        let mut stats = live.unwrap_or_else(|| retained_stats(channel));
+        let mut stats = match live {
+            Some(mut stats) => {
+                stats.event_count += channel.since_start.events;
+                stats.warning_count += channel.since_start.warnings;
+                stats.error_count += channel.since_start.errors;
+                stats
+            }
+            None => retained_stats(channel),
+        };
         if unanswered {
             stats.provenance = Provenance::Retained;
         }
@@ -1521,7 +1535,13 @@ impl Listener {
             }
             (channel.config.clone(), channel.instance)
         };
-        self.admit_open(id, instance, config, false)
+        let ticket = self.admit_open(id, instance, config, false)?;
+        // The rows count from a user's Start (ADR-105); a reconnect keeps
+        // counting into the same figures.
+        if let Some(channel) = self.channels.get_mut(&id) {
+            channel.since_start = crate::diagnostics::DiagnosticCounts::default();
+        }
+        Ok(ticket)
     }
 
     /// Begin an automatic reconnect attempt's open (§9.1): straight from
@@ -2103,6 +2123,7 @@ impl Listener {
             // zeroed — at rest the throughput is 0 by definition, but the byte total is
             // the number the user cross-checks against the sender.
             if let Some(snap) = final_snapshot {
+                channel.since_start = channel.since_start + snap.diagnostic_counts;
                 channel.retained = RetainedTelemetry::from_final(&snap);
                 channel.retained_diagnostics = snap.diagnostics.to_sorted_vec();
                 channel.repeated_start_fault = None;
@@ -3633,6 +3654,44 @@ mod tests {
         );
         assert_eq!(listener.state(quick), Some(ChannelState::Stopped));
         assert_eq!(listener.state(stuck), Some(ChannelState::Stopped));
+    }
+
+    #[tokio::test]
+    async fn the_counts_served_are_the_entries_since_the_channel_last_started() {
+        let mut listener = Listener::with_default_capacities();
+        let _ = listener.take_events();
+        let id = listener.add_channel(checked(udp_channel()));
+        listener.start(id).await.unwrap();
+        listener.stop(id).await.unwrap();
+        let first = listener.channel_stats(id).await.unwrap();
+        assert!(
+            first.event_count > 0,
+            "a run writes at least its start and stop"
+        );
+        let snap = listener.snapshot(id).await.unwrap();
+        assert_eq!(snap.diagnostic_counts.events, first.event_count);
+
+        // A start-time note that never reached a pipeline counts too.
+        listener.note_finalization_incomplete(id);
+        let noted = listener.channel_stats(id).await.unwrap();
+        assert_eq!(
+            noted.warning_count + noted.error_count,
+            first.warning_count + first.error_count + 1
+        );
+
+        // The next start keeps the log but counts from zero again.
+        listener.start(id).await.unwrap();
+        listener.stop(id).await.unwrap();
+        let second = listener.channel_stats(id).await.unwrap();
+        let kept = listener
+            .snapshot(id)
+            .await
+            .unwrap()
+            .diagnostics
+            .events
+            .len();
+        assert_eq!(second.event_count, first.event_count);
+        assert!(kept > second.event_count, "the log still holds both runs");
     }
 
     #[test]

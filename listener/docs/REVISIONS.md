@@ -12,6 +12,12 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-10) — a status bar:
+
+- **§3.2.** A one-line status bar ends the window, as in Talker: every
+  Channel's state, the bytes received, the error and warning totals of the
+  Channel rows, and the profile's path.
+
 Revision note (2026-12-10) — Last run summary inside Diagnostics:
 
 - **§3.2.** The Last run summary moves inside the Channel's Diagnostics

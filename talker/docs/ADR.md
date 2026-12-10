@@ -576,6 +576,7 @@ error banner). The open points settled as:
   runners land in an orphan bucket and are reaped, not silently detached.
 - The status-bar "Errors" tally is now per-run (each channel's count resets when it
   starts, like the send counts and log tallies) instead of per-app-lifetime.
+  Listener's rows and status bar count the same way since listener ADR-105.
 - `STATUS_QUEUE_CAP` moved to `core::supervisor` (re-exported to the GUI for the
   detail-header readout).
 

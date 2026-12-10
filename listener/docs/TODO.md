@@ -22,11 +22,6 @@ again. Remove an item when it is done: the commit says what changed.
   NMEA over serial, where reads are short. Every `$GPGGA` line should have its
   timestamp right before the `$`, in the view and in the `.disp` alike. The
   split property test covers the logic; this checks a real port's reads.
-- [ ] **Reconcile the two status bars' Errors and Warnings (§3.2).**
-  Talker's bar counts entries since each channel last started; Listener's
-  counts the entries each channel's Diagnostics log keeps, because that is
-  what its channel rows show. Pick one meaning for both apps, rows and bars
-  alike, and record it in an ADR in each.
 
 ## UDP modes
 

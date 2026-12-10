@@ -3906,6 +3906,38 @@ checkboxes would have saved one row.
 line. A row that wants attention is named while the drop-down is closed, by
 the ⚠ and the row's name, not by colour alone.
 
+## ADR-105 — A Channel row counts the entries since it last started
+
+**Status:** Accepted 2026-12-10. Follows talker ADR-019, so the two apps'
+rows and status bars count the same thing.
+
+**Context:** A Channel row's INFO, WARN and ERROR counts, and the status
+bar's totals of them, were the lengths of the Diagnostics log. The log
+keeps earlier runs' entries (§89.1) and stops at its limits (§88), so a
+row could show an error from before the last restart as if it were
+current, and stopped counting once a severity was full. Talker's rows
+count the entries since the channel last started.
+
+**Decision:** A row counts the diagnostics recorded since a user last
+started the Channel, as Talker's does. The runtime keeps the count: each
+run's log counts what it records, past its limits and leaving out the
+entries carried over from earlier runs, and the orchestrator adds the
+settled runs' counts and every start fault it retains, each repeat
+included. A Start sets the count back to zero; an automatic reconnect
+does not, since it is the same Start's work. The count lasts after a Stop
+until the next Start. The status bar adds up the rows.
+
+**Boundary:** The Diagnostics log is unchanged: it still keeps earlier
+runs' entries within its limits, and the drop-down's header still counts
+what the log holds.
+
+**Alternatives:** Counting what the log holds, in both apps, would have
+made a row match the drop-down's header, but kept the stale error and the
+cap.
+
+**Consequences:** A row and the header beside the log can differ after a
+restart: the row counts this run, the header the whole log.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_

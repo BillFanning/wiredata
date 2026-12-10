@@ -1,15 +1,16 @@
-# Listener Specification v2.7.9
+# Listener Specification v2.7.10
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-12-10) — a status bar:
+Revision note (2026-12-10) — row counts since the last Start:
 
-- **§3.2.** A one-line status bar ends the window, as in Talker: every
-  Channel's state, the bytes received, the error and warning totals of the
-  Channel rows, and the profile's path.
+- **§89.1, §3.2.** A Channel row's INFO, WARN and ERROR counts, and the
+  status bar's totals of them, are the entries recorded since a user last
+  started the Channel, as in Talker, not the length of the Diagnostics log
+  (ADR-105).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -138,7 +139,8 @@ holds example systemd and Task Scheduler definitions.
   the state that most wants attention (faulted, then reconnecting, then
   running), every Channel's state in words ("All running", "1/3 running, 1
   faulted" or "Stopped"), the bytes received, the error and warning totals
-  of the Channel rows, and the profile's path.
+  of the Channel rows (entries since each Channel last started, §89.1), and
+  the profile's path.
 
 ---
 
@@ -2098,6 +2100,11 @@ bound the carried-forward log (oldest evicted, §89).
 This applies to a start that **faults** too (e.g. a bind conflict that never runs a
 pipeline): the fault is retained as an Error diagnostic and remains visible after a
 later successful restart, alongside the Channel-Started/Stopped events.
+
+A Channel's row counts something different: the diagnostics of each
+severity recorded since a user last started the Channel, without the
+limits, and without the earlier runs' entries the log keeps. An automatic
+reconnect does not set it back to zero (ADR-105).
 
 Retention remains **runtime-only** (§85): it is not persisted to disk and does not
 survive closing the application. The stream **scrollback** is not carried across a

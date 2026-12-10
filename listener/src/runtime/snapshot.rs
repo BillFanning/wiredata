@@ -210,7 +210,8 @@ pub struct ChannelStats {
     pub reconnect: Option<ReconnectProgress>,
     /// Liveness facts: rolling throughput, total bytes + last-data time (§91.1, §166).
     pub activity: ChannelActivity,
-    /// Retained-diagnostic counts by severity (§88) — for per-tab health.
+    /// Diagnostics recorded since the Channel last started, by severity
+    /// (ADR-105) — for per-tab health. Orchestrator-stamped.
     pub event_count: usize,
     pub warning_count: usize,
     pub error_count: usize,
@@ -290,6 +291,10 @@ pub struct ChannelSnapshot {
     /// Shared rather than owned: the producer rebuilds it only when the log
     /// changes, so a poll of an unchanged log costs a pointer clone (§124).
     pub diagnostics: Arc<DiagnosticsSnapshot>,
+    /// Diagnostics recorded since the Channel last started (ADR-105): the
+    /// row's counts, not the log's, which also keeps earlier runs' entries.
+    /// Orchestrator-stamped.
+    pub diagnostic_counts: crate::diagnostics::DiagnosticCounts,
     /// Raw-recording state, or `None` when raw recording isn't attached (§53).
     pub raw_recording: Option<RecordingState>,
     /// Display-recording state (§54), or `None` when it isn't attached.

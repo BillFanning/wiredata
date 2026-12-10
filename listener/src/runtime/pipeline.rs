@@ -2242,9 +2242,11 @@ impl ChannelPipeline {
             reconnect_pending: false,
             reconnect: None,
             activity: self.activity.snapshot(now),
-            event_count: self.diagnostics.events().count(),
-            warning_count: self.diagnostics.warnings().count(),
-            error_count: self.diagnostics.errors().count(),
+            // This run's own; the orchestrator adds what came before it
+            // since the Channel last started.
+            event_count: self.diagnostics.recorded().events,
+            warning_count: self.diagnostics.recorded().warnings,
+            error_count: self.diagnostics.recorded().errors,
             raw_recording: self.raw_recording_state(),
             display_recording: self.display_recording_state(),
             raw_recording_status: self.recording_status(RecordingTap::Raw),
@@ -2359,6 +2361,7 @@ impl ChannelPipeline {
             last_run_summary: None,
             display_paused: Some(self.display_pause.is_paused()),
             diagnostics,
+            diagnostic_counts: self.diagnostics.recorded(),
             raw_recording: self.raw_recording_state(),
             display_recording: self.display_recording_state(),
             raw_recording_status: self.recording_status(RecordingTap::Raw),
