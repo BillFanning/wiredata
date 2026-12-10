@@ -360,10 +360,6 @@ impl ListenerApp {
             None => {}
         }
 
-        if let Some(view) = self.state.channel(id) {
-            ui.add_space(6.0);
-            diagnostics::show_receive_diagnostics_card(ui, id, status, view);
-        }
         if let Some(summary) = self
             .state
             .channel(id)
@@ -375,7 +371,7 @@ impl ListenerApp {
         }
 
         ui.separator();
-        self.show_diagnostics(ui, id);
+        self.show_diagnostics(ui, id, status);
         ui.separator();
         self.show_stream_view(ui, id);
     }
@@ -422,15 +418,16 @@ impl ListenerApp {
         }
     }
 
-    /// Diagnostics for the selected channel (snapshot-driven): a color-coded
-    /// headline that opens a filterable, ms-timestamped log. Split out of
-    /// `show_detail`. (Match-rule activity surfaces through its effects — inline
-    /// Mark timestamps, recording state, the diagnostics entries Notify and
-    /// boundary-split recoveries write — not a firing list of its own.)
-    fn show_diagnostics(&mut self, ui: &mut egui::Ui, id: ChannelId) {
+    /// Diagnostics for the selected channel (snapshot-driven): one drop-down
+    /// whose header carries the counts, any card row wanting attention and the
+    /// latest entry, and which opens on the Receive diagnostics card and the
+    /// ms-timestamped log (ADR-104). Split out of `show_detail`. (Match-rule
+    /// activity surfaces through its effects — inline Mark timestamps,
+    /// recording state, the diagnostics entries Notify and boundary-split
+    /// recoveries write — not a firing list of its own.)
+    fn show_diagnostics(&mut self, ui: &mut egui::Ui, id: ChannelId, status: ChannelStatus) {
         // Diagnostics — only meaningful once there's a snapshot. Pull the
-        // data into owned locals so the filter checkboxes can mutate `self` without a
-        // live `self.state` borrow.
+        // data into owned locals before drawing.
         struct DiagView {
             headline_level: &'static str,
             headline: String,
@@ -441,8 +438,14 @@ impl ListenerApp {
             /// per-snapshot cache from the view-model (an O(1) `Rc` clone per
             /// frame; the flatten+sort happens once per poll, not per repaint).
             entries: std::rc::Rc<Vec<crate::diagnostics::Diagnostic>>,
+            /// The card's rows marked ⚠, named in the header so a closed
+            /// drop-down still says so.
+            attention: Vec<(&'static str, wiredata_ui::diagnostics::SignalTone)>,
         }
         let view = self.state.channel(id);
+        let attention = view
+            .map(diagnostics::rows_wanting_attention)
+            .unwrap_or_default();
         // The diagnostics log comes *only* from the snapshot — the GUI never synthesizes
         // entries. The runtime is the single writer: live diagnostics arrive via the 5 Hz
         // poll; stop-time notes via the final snapshot taken at stop; and a start/bind
@@ -487,6 +490,7 @@ impl ListenerApp {
             headline_tone,
             counts,
             entries,
+            attention,
         };
         {
             // The diagnostics header is a single line: "Diagnostics (counts)  LEVEL phrase"
@@ -512,6 +516,12 @@ impl ListenerApp {
                 let (e, w, x) = dv.counts;
                 ui.label("Diagnostics");
                 ui.label(egui::RichText::new(format!("({e} info · {w} warn · {x} err)")).weak());
+                // A card row wanting attention, by name, so a closed
+                // drop-down does not hide it (ADR-104).
+                for (row, tone) in &dv.attention {
+                    let note = wiredata_ui::diagnostics::attention_text(ui, row, *tone, None);
+                    ui.label(note);
+                }
                 // The level's colour is on the ⚠, not the words (ADR-092).
                 let headline: egui::WidgetText = match headline_tone {
                     Some(tone) => {
@@ -522,13 +532,10 @@ impl ListenerApp {
                 ui.add(egui::Label::new(headline).truncate());
             })
             .body(|ui| {
-                ui.horizontal(|ui| {
-                    let (e, w, x) = dv.counts;
-                    ui.label("Show");
-                    ui.checkbox(&mut self.show_info, format!("Info ({e})"));
-                    ui.checkbox(&mut self.show_warn, format!("Warn ({w})"));
-                    ui.checkbox(&mut self.show_error, format!("Error ({x})"));
-                });
+                if let Some(view) = self.state.channel(id) {
+                    diagnostics::show_receive_diagnostics_card(ui, id, status, view);
+                    ui.add_space(6.0);
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("diag_log")
                     .max_height(200.0)
@@ -540,39 +547,27 @@ impl ListenerApp {
                         // and were destabilizing the layout.
                         let log_w = ui.available_width();
                         ui.set_max_width(log_w);
-                        let mut shown = 0usize;
                         let zone = jiff::tz::TimeZone::system();
                         for d in dv.entries.iter().rev() {
                             // A warning or an error leads with a ⚠ in its
                             // colour; the words are in the text colour (ADR-092).
-                            let (enabled, mark, color, level) = match d.severity {
-                                DiagnosticSeverity::Event => (
-                                    self.show_info,
-                                    None,
-                                    ui.visuals().weak_text_color(),
-                                    "INFO ",
-                                ),
+                            let (mark, color, level) = match d.severity {
+                                DiagnosticSeverity::Event => {
+                                    (None, ui.visuals().weak_text_color(), "INFO ")
+                                }
                                 DiagnosticSeverity::Warning => (
-                                    self.show_warn,
                                     Some(palette(ui).warning),
                                     ui.visuals().text_color(),
                                     "WARN ",
                                 ),
-                                DiagnosticSeverity::Error => (
-                                    self.show_error,
-                                    Some(palette(ui).fault),
-                                    ui.visuals().text_color(),
-                                    "ERROR",
-                                ),
+                                DiagnosticSeverity::Error => {
+                                    (Some(palette(ui).fault), ui.visuals().text_color(), "ERROR")
+                                }
                             };
-                            if !enabled {
-                                continue;
-                            }
                             // Local time of day; milliseconds are cut, never rounded.
                             let dt =
                                 zone.to_datetime(crate::core::timing::to_timestamp(d.timestamp));
                             let msg = &d.message;
-                            shown += 1;
                             // Wrap long entries so the full message stays readable
                             // (a plain colored_label was clipped at the pane edge).
                             let font = egui::TextStyle::Body.resolve(ui.style());
@@ -598,8 +593,8 @@ impl ListenerApp {
                             );
                             ui.add(egui::Label::new(job).wrap());
                         }
-                        if shown == 0 {
-                            ui.label(egui::RichText::new("no diagnostics match the filter").weak());
+                        if dv.entries.is_empty() {
+                            ui.label(egui::RichText::new("no diagnostics yet").weak());
                         }
                     });
             });

@@ -1,15 +1,17 @@
-# Listener Specification v2.7.6
+# Listener Specification v2.7.7
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-12-08) — RS-422 and RS-485:
+Revision note (2026-12-10) — a smaller Diagnostics section:
 
-- **§14.5.** An RS-422 or RS-485 adapter is used as an ordinary serial port,
-  which is all receiving needs. They no longer "follow" RS-232 as future work
-  (talker ADR-088).
+- **§3.2.** The Receive diagnostics card sits inside the Diagnostics
+  drop-down, above the log, and the drop-down's header names a Transport or
+  Pressure row marked ⚠, so a closed drop-down still shows it. The log has no
+  severity filter: every entry is shown, still with its INFO, WARN or ERROR
+  and its ⚠ (ADR-104).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -130,7 +132,10 @@ holds example systemd and Task Scheduler definitions.
 - **The Receive diagnostics card has no header row** (ADR-057): no title and
   no status badge. Each of its Transport, Pressure and Pipeline rows marks
   itself with ⚠ when it wants attention, and drops and Serial stalls have
-  their own callouts.
+  their own callouts. The card sits inside the Diagnostics drop-down, above
+  the log, and the drop-down's header names any row marked ⚠, so a closed
+  drop-down still shows it. The log shows every entry, with no filter by
+  severity (ADR-104).
 
 ---
 

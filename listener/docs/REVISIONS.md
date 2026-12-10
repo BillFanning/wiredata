@@ -12,6 +12,12 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-08) — RS-422 and RS-485:
+
+- **§14.5.** An RS-422 or RS-485 adapter is used as an ordinary serial port,
+  which is all receiving needs. They no longer "follow" RS-232 as future work
+  (talker ADR-088).
+
 Revision note (2026-12-08) — every refused box is outlined:
 
 - **§71.** In a Channel's editor, a box is outlined whenever the value in it

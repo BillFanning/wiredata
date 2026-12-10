@@ -572,6 +572,33 @@ fn older_figures_sentence(figures: Provenance) -> Option<String> {
     }
 }
 
+/// The card's rows that mark themselves with ⚠, by name, for the Diagnostics
+/// drop-down's header: the card sits inside it, so a closed drop-down must
+/// still say that a row wants attention (ADR-104). Pipeline is never one:
+/// with no latency budget its figures are facts, not judgments.
+pub(super) fn rows_wanting_attention(view: &ChannelView) -> Vec<(&'static str, SignalTone)> {
+    attention_rows(
+        view.transport_health,
+        view.ingest_queue,
+        view.raw_recording_queue,
+        view.recording,
+    )
+}
+
+fn attention_rows(
+    health: TransportHealth,
+    ingest: QueueDepth,
+    raw: Option<QueueDepth>,
+    raw_recording: Option<RecordingState>,
+) -> Vec<(&'static str, SignalTone)> {
+    let transport = transport_signal(health).tone;
+    let pressure = pressure_signal(ingest, raw, raw_recording).tone;
+    [("Transport", transport), ("Pressure", pressure)]
+        .into_iter()
+        .filter(|(_, tone)| matches!(tone, SignalTone::Warning | SignalTone::Fault))
+        .collect()
+}
+
 pub(super) fn show_receive_diagnostics_card(
     ui: &mut egui::Ui,
     id: ChannelId,
@@ -871,15 +898,16 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        compact_timing, counted, detail_timing, older_figures_sentence, pressure_signal,
-        queue_level_reaches_half, receive_buffer_words, shared_port_words, size_figures,
-        timing_figures, timing_window, transport_signal, ChannelStatus, ReceiveBuffer,
-        SharedPortStatus, ARRIVAL_TIMESTAMP_TOOLTIP, CHUNK_SHAPE_TOOLTIP, HANDOFF_TOOLTIP,
-        INGEST_QUEUE_TOOLTIP, PIPELINE_TOOLTIP, PRESSURE_TOOLTIP, PROCESSING_TOOLTIP,
-        RAW_QUEUE_ACTIVE_TOOLTIP, RAW_QUEUE_FAULTED_TOOLTIP, RAW_QUEUE_GAP_TOOLTIP,
-        RAW_QUEUE_RETAINED_TOOLTIP, RECEIVE_BUFFER_TOOLTIP, RECEIVE_DETAILS_TOOLTIP,
-        SERIAL_BACKPRESSURE_TOOLTIP, SHARED_PORT_TOOLTIP, TRANSPORT_TOOLTIP, UDP_AVAILABLE_TOOLTIP,
-        UDP_DROP_CALLOUT_TOOLTIP, UDP_NOT_APPLICABLE_TOOLTIP, UDP_UNAVAILABLE_TOOLTIP,
+        attention_rows, compact_timing, counted, detail_timing, older_figures_sentence,
+        pressure_signal, queue_level_reaches_half, receive_buffer_words, shared_port_words,
+        size_figures, timing_figures, timing_window, transport_signal, ChannelStatus,
+        ReceiveBuffer, SharedPortStatus, ARRIVAL_TIMESTAMP_TOOLTIP, CHUNK_SHAPE_TOOLTIP,
+        HANDOFF_TOOLTIP, INGEST_QUEUE_TOOLTIP, PIPELINE_TOOLTIP, PRESSURE_TOOLTIP,
+        PROCESSING_TOOLTIP, RAW_QUEUE_ACTIVE_TOOLTIP, RAW_QUEUE_FAULTED_TOOLTIP,
+        RAW_QUEUE_GAP_TOOLTIP, RAW_QUEUE_RETAINED_TOOLTIP, RECEIVE_BUFFER_TOOLTIP,
+        RECEIVE_DETAILS_TOOLTIP, SERIAL_BACKPRESSURE_TOOLTIP, SHARED_PORT_TOOLTIP,
+        TRANSPORT_TOOLTIP, UDP_AVAILABLE_TOOLTIP, UDP_DROP_CALLOUT_TOOLTIP,
+        UDP_NOT_APPLICABLE_TOOLTIP, UDP_UNAVAILABLE_TOOLTIP,
     };
     use crate::core::RecordingState;
     use crate::runtime::{
@@ -1057,6 +1085,47 @@ mod tests {
 
         let awaiting = pressure_signal(QueueDepth::default(), None, None);
         assert_eq!(awaiting.value, "Ingest awaiting data · Raw not recording");
+    }
+
+    #[test]
+    fn the_closed_header_names_exactly_the_rows_that_want_attention() {
+        let calm = TransportHealth {
+            udp_kernel_drops: CounterAvailability::Available(0),
+            ..TransportHealth::default()
+        };
+        let dropping = TransportHealth {
+            udp_kernel_drops: CounterAvailability::Available(3),
+            ..TransportHealth::default()
+        };
+        let ingest = QueueDepth::default();
+        let raw = Some(QueueDepth {
+            current: 1,
+            peak: 1,
+            capacity: 8,
+        });
+        let enabled = Some(RecordingState::Enabled);
+
+        assert!(attention_rows(calm, ingest, raw, enabled).is_empty());
+        assert_eq!(
+            attention_rows(dropping, ingest, raw, enabled),
+            [("Transport", SignalTone::Fault)]
+        );
+        assert_eq!(
+            attention_rows(calm, ingest, raw, Some(RecordingState::Faulted)),
+            [("Pressure", SignalTone::Fault)]
+        );
+        let filling = Some(QueueDepth {
+            current: 4,
+            peak: 4,
+            capacity: 8,
+        });
+        assert_eq!(
+            attention_rows(dropping, ingest, filling, enabled),
+            [
+                ("Transport", SignalTone::Fault),
+                ("Pressure", SignalTone::Warning)
+            ]
+        );
     }
 
     #[test]

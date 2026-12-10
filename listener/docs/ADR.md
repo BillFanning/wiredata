@@ -988,7 +988,8 @@ its window semantics and all other consequences remain in force.
 ## ADR-033 — Diagnostics lead with decisions without overstating receive health
 
 **Status:** Accepted 2026-07-20. **Amended 2026-11-14:** absorbs ADR-057; the card has
-no badge.
+no badge. **Amended 2026-12-10:** the card sits inside the Diagnostics
+drop-down (ADR-104).
 
 **Context:** Listener exposes transport-specific counters, queue pressure, handoff
 and pipeline timing, chunk shape, timer policy, recorder state, and retained-run
@@ -3873,6 +3874,36 @@ while the value is being chosen.
 
 **Consequences:** A new UDP Channel shows its port outlined until one is
 set. What is outlined and what Apply & Restart refuses cannot disagree.
+
+## ADR-104 — Diagnostics are one drop-down, with no severity filter
+
+**Status:** Accepted 2026-12-10. Amends ADR-033's placement of the card.
+Talker follows separately.
+
+**Context:** A Channel's pane showed the Receive diagnostics card (ADR-033)
+above the Last run summary, and below them a Diagnostics drop-down whose log
+had a checkbox for each severity. The card took its full height on every
+Channel, whether or not anything was wrong. A Channel's log holds few
+entries, so the checkboxes hid almost nothing and cost a row.
+
+**Decision:** The card moves inside the Diagnostics drop-down, above the
+log, unchanged. The drop-down's header names each card row marked ⚠
+(Transport or Pressure, at Warning or Fault), with its ⚠ in the row's
+colour, before the latest entry. The log has no filter: it shows every
+entry, each still with its INFO, WARN or ERROR and its ⚠, and the header
+keeps its count of each.
+
+**Boundary:** Pipeline is never named: with no latency budget, its figures
+are facts, not a judgment (ADR-033). The Last run summary stays outside the
+drop-down. Nothing the card or the log says changes, only where it sits.
+
+**Alternatives:** Opening the drop-down by default would have kept warnings
+in view but saved no room. Leaving the card outside and only removing the
+checkboxes would have saved one row.
+
+**Consequences:** A Channel with nothing wrong takes the drop-down's one
+line. A row that wants attention is named while the drop-down is closed, by
+the ⚠ and the row's name, not by colour alone.
 
 ## Open questions
 

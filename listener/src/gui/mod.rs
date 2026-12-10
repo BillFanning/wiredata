@@ -237,10 +237,6 @@ struct ListenerApp {
     /// both themes come from `wiredata-ui` (ADR-019); chrome colors follow the
     /// active theme via `wiredata_ui::palette::active`.
     dark_mode: bool,
-    /// Per-severity filters for the diagnostics log.
-    show_info: bool,
-    show_warn: bool,
-    show_error: bool,
     /// Available serial port names for the serial port dropdown (§14.4), `None`
     /// until the first list arrives. Refreshed on demand via the ⟳ button.
     serial_ports: Option<Vec<String>>,
@@ -413,9 +409,6 @@ impl ListenerApp {
             channel_seq: std::collections::HashMap::new(),
             channels_collapsed: false,
             dark_mode,
-            show_info: true,
-            show_warn: true,
-            show_error: true,
             serial_ports: None,
             port_list,
             port_list_seen: 0,
