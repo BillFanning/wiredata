@@ -27,17 +27,26 @@ again. Remove an item when it is done: the commit says what changed.
 
 - [ ] **Simplify the UDP receive modes (§15, ADR-047).** On receive, Broadcast
   and Unicast differ only in the socket's broadcast option and in whether Request
-  shared port is offered (`udp_mode_and_sharing`). A test on 2026-11-19 found a
-  socket in Unicast mode bound to All interfaces receives both kinds of broadcast;
-  one bound to a single address missed 255.255.255.255, but the sender was the
-  same computer, so check with a second device. Options: merge the two and keep
-  Multicast; or one mode with an optional Group. Do it in Linemon and the channel
-  editor together, not Linemon alone: they share the widget, and Linemon is where
-  a shared port is most used. Port sharing is the catch. A unicast datagram
-  reaches only one of the programs sharing a port, so a merged mode either drops
-  sharing or needs a warning when unicast arrives on a shared port, which means
-  reading each datagram's destination address (`IP_PKTINFO`, `WSARecvMsg`, or
-  `IP_RECVDSTADDR` on macOS).
+  shared port is offered (`udp_mode_and_sharing`). The broadcast option affects
+  sending only, on all three systems, and a socket bound to All interfaces
+  receives unicast, broadcast and any group it joined. Proposed: one mode with an
+  optional Group. Do it in Linemon and the channel editor together, not Linemon
+  alone: they share the widget, and Linemon is where a shared port is most used.
+  - **Binding to one address.** On Linux and macOS this misses broadcasts. On
+    Windows it is unsettled: a test on 2026-11-19 missed 255.255.255.255, but the
+    sender was the same computer. Check first with a directed broadcast (such as
+    192.168.1.255) from Talker on this PC, then with a second device if needed.
+    The binding hover states the result for each system.
+  - **Port sharing.** A unicast datagram reaches only one of the programs sharing
+    a port, so the shared-port words say that. A warning when unicast arrives on a
+    shared port needs each datagram's destination address (`IP_PKTINFO`,
+    `WSARecvMsg`, or `IP_RECVDSTADDR` on macOS); defer it. On Linux, turn
+    `IP_MULTICAST_ALL` off so a channel gets only the groups it joined.
+  - **Identify the sender.** `receive_datagram` gets each datagram's source
+    address from `recv_from` and discards it, so a channel fed by two devices
+    can't tell them apart. Keep the address with the datagram and show it.
+    Where it shows (the display, the event log, the `.disp` file) is still to
+    be decided. The received bytes stay as they arrived.
 
 ## Reconnect
 
