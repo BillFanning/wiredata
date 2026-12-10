@@ -241,7 +241,9 @@ Ten crates in a Cargo workspace:
   `core_redesign_step3/` holds the approved contract for step 3, the
   recorder; start with its README. `step3_comparison_codex/` is the
   bake-off comparison that chose step 3's implementation; start with its
-  report.
+  report. `core_redesign_step4/` holds the approved contract for step 4, the
+  listener channel lifecycle, and the record of its bake-off; start with its
+  README.
 
 ```
 talker/src/
