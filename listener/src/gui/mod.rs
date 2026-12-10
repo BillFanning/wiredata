@@ -617,6 +617,70 @@ impl ListenerApp {
         }
     }
 
+    /// The one-line bar across the bottom of the window, as in Talker: every
+    /// channel's state, the bytes received, the warning and error totals, and
+    /// the profile's path (§3.2).
+    fn show_status_bar(&mut self, ui: &mut egui::Ui) {
+        use wiredata_ui::hover::{Hover, ShowHover};
+        const RECEIVED_HOVER: Hover = Hover::new(
+            "The bytes received since each channel last started, across all channels.\n\n\
+             These are the byte counts on the channel rows, added up.",
+        );
+        const ERRORS_HOVER: Hover = Hover::new(
+            "Diagnostics entries at the Error level, across all channels.\n\n\
+             These are the error counts on the channel rows, added up. Each channel's \
+             Diagnostics lists them.",
+        );
+        const WARNINGS_HOVER: Hover = Hover::new(
+            "Diagnostics entries at the Warning level, across all channels.\n\n\
+             These are the warning counts on the channel rows, added up. Each channel's \
+             Diagnostics lists them.",
+        );
+        let statuses: Vec<ChannelStatus> = self.state.channels().map(|v| v.status).collect();
+        let (bytes, warnings, errors) = self
+            .state
+            .channels()
+            .fold((0u64, 0usize, 0usize), |(b, w, e), v| {
+                (b + v.bytes_total, w + v.warnings, e + v.errors)
+            });
+        let profile = self
+            .current_profile_path
+            .as_ref()
+            .map(|path| path.display().to_string());
+        egui::Panel::bottom("status_bar").show_inside(ui, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                // The colour is on the glyph only; the words carry the state
+                // without it, as in Talker.
+                let (glyph, size) = status_glyph(widgets::summary_status(&statuses));
+                widgets::paint_glyph(
+                    ui,
+                    glyph,
+                    size,
+                    status_color(
+                        widgets::summary_status(&statuses),
+                        wiredata_ui::palette::active(ui),
+                    ),
+                );
+                ui.label(widgets::run_summary(&statuses));
+                ui.separator();
+                ui.label(format!("Received: {}", widgets::human_bytes(bytes)))
+                    .on_hover(&RECEIVED_HOVER);
+                ui.separator();
+                ui.label(format!("Errors: {errors}"))
+                    .on_hover(&ERRORS_HOVER);
+                ui.separator();
+                ui.label(format!("Warnings: {warnings}"))
+                    .on_hover(&WARNINGS_HOVER);
+                if let Some(display) = &profile {
+                    ui.separator();
+                    ui.label(display).on_hover_text(display);
+                }
+            });
+            ui.add_space(2.0);
+        });
+    }
+
     /// Lasting recording faults (§56.1): "recording unstable" stays on screen
     /// until it clears, whichever Channel is selected, rather than scrolling
     /// away in the log. The glyph and the words carry the fault; the colour
@@ -918,6 +982,7 @@ impl eframe::App for ListenerApp {
         self.show_resume_banner(ui);
         self.show_event_log_banner(ui);
         self.show_recording_faults_banner(ui);
+        self.show_status_bar(ui);
         let channels_collapsed = self.channels_collapsed;
         let channel_panel = if channels_collapsed {
             // Collapsed: a thin strip — an expand button plus mini tabs (a status dot

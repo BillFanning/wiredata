@@ -12,6 +12,13 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-10) — Last run summary inside Diagnostics:
+
+- **§3.2.** The Last run summary moves inside the Channel's Diagnostics
+  drop-down, between the Receive diagnostics card and the log, so a
+  Channel's after-the-fact facts sit in one place; Talker does the same
+  (ADR-104).
+
 Revision note (2026-12-10) — a smaller Diagnostics section:
 
 - **§3.2.** The Receive diagnostics card sits inside the Diagnostics

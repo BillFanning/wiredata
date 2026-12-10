@@ -206,9 +206,74 @@ pub(crate) use wiredata_ui::glyphs::glyph_size as recording_glyph_size;
 /// The fixed-cell, non-interactive glyph painter — see `wiredata_ui::glyphs`.
 pub(crate) use wiredata_ui::glyphs::paint_glyph;
 
+/// The status bar's state of every channel, as Talker's bar words it: the
+/// channels running, then any reconnecting or faulted, or "Stopped" when none
+/// is doing anything.
+pub(crate) fn run_summary(statuses: &[ChannelStatus]) -> String {
+    let count = |wanted: ChannelStatus| statuses.iter().filter(|s| **s == wanted).count();
+    let (running, reconnecting, faulted) = (
+        count(ChannelStatus::Running),
+        count(ChannelStatus::Reconnecting),
+        count(ChannelStatus::Faulted),
+    );
+    let mut parts = Vec::new();
+    // With no channels, none is running: "All running" would claim otherwise.
+    if running > 0 && running == statuses.len() {
+        parts.push("All running".to_owned());
+    } else if running > 0 {
+        parts.push(format!("{running}/{} running", statuses.len()));
+    }
+    if reconnecting > 0 {
+        parts.push(format!("{reconnecting} reconnecting"));
+    }
+    if faulted > 0 {
+        parts.push(format!("{faulted} faulted"));
+    }
+    if parts.is_empty() {
+        parts.push("Stopped".to_owned());
+    }
+    parts.join(", ")
+}
+
+/// The status bar's one glyph: the state that most wants attention among
+/// `statuses`, so a fault is not hidden behind a channel that runs.
+pub(crate) fn summary_status(statuses: &[ChannelStatus]) -> ChannelStatus {
+    [
+        ChannelStatus::Faulted,
+        ChannelStatus::Reconnecting,
+        ChannelStatus::Running,
+    ]
+    .into_iter()
+    .find(|wanted| statuses.contains(wanted))
+    .unwrap_or(ChannelStatus::Stopped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::rts_set_by_flow_control;
+    use super::{run_summary, summary_status, ChannelStatus};
+
+    #[test]
+    fn the_status_bar_words_every_channels_state() {
+        use ChannelStatus::{Faulted, Reconnecting, Running, Stopped};
+        assert_eq!(run_summary(&[]), "Stopped");
+        assert_eq!(run_summary(&[Stopped, Stopped]), "Stopped");
+        assert_eq!(run_summary(&[Running, Running]), "All running");
+        assert_eq!(
+            run_summary(&[Running, Reconnecting, Faulted, Stopped]),
+            "1/4 running, 1 reconnecting, 1 faulted"
+        );
+        assert_eq!(run_summary(&[Faulted, Stopped]), "1 faulted");
+    }
+
+    #[test]
+    fn the_status_bar_glyph_is_the_state_most_wanting_attention() {
+        use ChannelStatus::{Faulted, Reconnecting, Running, Stopped};
+        assert_eq!(summary_status(&[]), Stopped);
+        assert_eq!(summary_status(&[Stopped, Running]), Running);
+        assert_eq!(summary_status(&[Running, Reconnecting]), Reconnecting);
+        assert_eq!(summary_status(&[Running, Reconnecting, Faulted]), Faulted);
+    }
 
     #[test]
     fn rts_is_the_flow_controls_only_under_rts_cts() {

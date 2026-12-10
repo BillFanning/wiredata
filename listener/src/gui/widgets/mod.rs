@@ -12,8 +12,8 @@ mod status;
 pub(super) use match_rule_editor::edit_match_rules;
 pub(super) use recording_editor::{edit_display_recording, edit_raw_recording};
 pub(super) use status::{
-    paint_glyph, recording_facts, recording_glyph_size, recording_indicator, start_button,
-    status_color, status_glyph, status_words, stop_enabled,
+    paint_glyph, recording_facts, recording_glyph_size, recording_indicator, run_summary,
+    start_button, status_color, status_glyph, status_words, stop_enabled, summary_status,
 };
 pub(super) use wiredata_ui::format::human_bytes;
 pub(super) use wiredata_ui::serial::LineClick;

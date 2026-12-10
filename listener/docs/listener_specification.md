@@ -1,16 +1,15 @@
-# Listener Specification v2.7.8
+# Listener Specification v2.7.9
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-12-10) — Last run summary inside Diagnostics:
+Revision note (2026-12-10) — a status bar:
 
-- **§3.2.** The Last run summary moves inside the Channel's Diagnostics
-  drop-down, between the Receive diagnostics card and the log, so a
-  Channel's after-the-fact facts sit in one place; Talker does the same
-  (ADR-104).
+- **§3.2.** A one-line status bar ends the window, as in Talker: every
+  Channel's state, the bytes received, the error and warning totals of the
+  Channel rows, and the profile's path.
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -135,6 +134,11 @@ holds example systemd and Task Scheduler definitions.
   the Last run summary, then the log, and the drop-down's header names any
   row marked ⚠, so a closed drop-down still shows it. The log shows every
   entry, with no filter by severity (ADR-104).
+- **A status bar ends the window**, as in Talker: one line with a glyph for
+  the state that most wants attention (faulted, then reconnecting, then
+  running), every Channel's state in words ("All running", "1/3 running, 1
+  faulted" or "Stopped"), the bytes received, the error and warning totals
+  of the Channel rows, and the profile's path.
 
 ---
 
