@@ -12,6 +12,13 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-10) — row counts since the last Start:
+
+- **§89.1, §3.2.** A Channel row's INFO, WARN and ERROR counts, and the
+  status bar's totals of them, are the entries recorded since a user last
+  started the Channel, as in Talker, not the length of the Diagnostics log
+  (ADR-105).
+
 Revision note (2026-12-10) — a status bar:
 
 - **§3.2.** A one-line status bar ends the window, as in Talker: every

@@ -2959,6 +2959,10 @@ config folder, and §159 says where.
 ## ADR-083 — One editor for every match rule
 
 **Status:** Accepted 2026-11-27. Completes what ADR-016 left to a later editor.
+Amended 2026-12-10: the section moves inside Configure display, under Scroll
+buffer, since what rules do shows in the view. They still take effect with
+Apply & Restart while the display settings apply at once, so the section opens
+with a line saying so.
 
 **Context:** The runtime runs every condition and action of §50.2, but the GUI
 could make only one kind of rule: a pattern with a timestamp, under Timestamp
@@ -2972,9 +2976,9 @@ was out of reach for most users.
 - **One editor replaces Timestamp marks.** It edits every rule: on or off, a
   name, one condition and any number of actions, each kind with its settings.
   A timestamp is one of the actions, with the settings it had before.
-- **It sits under Configure interface, as Configure triggers and actions.**
-  Rules change the channel's draft and take effect with Apply & Restart, as the
-  interface does, while Configure display applies its settings at once. The
+- **It is called Configure triggers and actions.** It first sat under
+  Configure interface, beside the other settings Apply & Restart applies;
+  see the amendment above for where it is now. The
   header names what a rule is made of, for a reader who has not met the word,
   and each entry stays a rule: one trigger and the actions it initiates. The
   header counts the rules, so a collapsed section still says the channel has

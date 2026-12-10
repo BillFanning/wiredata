@@ -16,7 +16,7 @@ use super::super::view_prefs::{
     hex_line_label, scroll_buffer_label, ViewPrefs, HEX_GROUP_SIZES, HEX_LINE_GROUPS,
     MAX_SCROLL_BUFFER_BYTES, MIN_SCROLL_BUFFER_BYTES, SCROLL_BUFFER_PRESETS_KB,
 };
-use super::super::widgets::{human_bytes, ColorScheme, MSG_FONT_SIZES};
+use super::super::widgets::{edit_match_rules, human_bytes, ColorScheme, MSG_FONT_SIZES};
 use super::super::ListenerApp;
 use crate::config::schema::HexGrouping;
 use wiredata_ui::fonts::MonoFont;
@@ -87,6 +87,8 @@ impl ListenerApp {
             .channel(id)
             .and_then(|v| v.snapshot.as_ref())
             .and_then(|s| s.display_paused);
+        // What the rules draft would have refused, for the rules section.
+        let refused = self.draft_refusals(id);
         let header_id = ui.make_persistent_id(("view_config", id));
         egui::collapsing_header::CollapsingState::load_with_default_open(
             ui.ctx(),
@@ -117,7 +119,35 @@ impl ListenerApp {
         })
         .body(|ui| {
             show_view_controls(ui, &mut prefs, Some(stream_len));
+            // Match rules (§50.2) sit here, under Scroll buffer, because what
+            // they do shows in the view. Unlike the settings above, they edit
+            // the draft and take effect with Apply & Restart, so the section
+            // says so (ADR-083). The header counts the rules, so a collapsed
+            // section still says the channel has some.
+            if let Some((_, config)) = self.edit_draft.as_mut().filter(|(eid, _)| *eid == id) {
+                let rules = config.match_rules.len();
+                let title = if rules == 0 {
+                    "Configure triggers and actions".to_owned()
+                } else {
+                    format!("Configure triggers and actions ({rules})")
+                };
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new(title)
+                    // A stable id, as for Configure interface, so the count in
+                    // the title does not make it a new header.
+                    .id_salt("configure_rules")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label("Rule changes take effect with Apply & Restart.");
+                        ui.push_id("edit_rules", |ui| edit_match_rules(ui, config, &refused));
+                    });
+            }
         });
+        // A rule edited this frame changes what is refused, after the pane
+        // above last checked: draw again so the outlines follow at once.
+        if self.refusals_are_stale() {
+            ui.ctx().request_repaint();
+        }
 
         // Persist any edit: update this channel's prefs + config and sync the runtime
         // (display + scroll-buffer retention; no restart — see SetViewConfig).
@@ -386,7 +416,11 @@ pub(in crate::gui) fn show_stream_rows(
     // bottom edge) instead of the content overflowing and scrolling the whole pane —
     // which left the latest data stranded below the window fold ("never reaches the
     // bottom"). The Frame's 4px inner margin top+bottom is subtracted.
-    let viewer_height = (ui.available_height() - 8.0).max(0.0);
+    // Inside the pane's own scroll area the height left can reach nothing when
+    // the sections above are open, so the viewer keeps a floor and the pane
+    // scrolls instead.
+    const MIN_VIEWER_HEIGHT: f32 = 300.0;
+    let viewer_height = (ui.available_height() - 8.0).max(MIN_VIEWER_HEIGHT);
     egui::Frame::new()
         .fill(bg)
         .inner_margin(4.0)

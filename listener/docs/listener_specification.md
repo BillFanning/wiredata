@@ -1,16 +1,15 @@
-# Listener Specification v2.7.10
+# Listener Specification v2.7.11
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-12-10) — row counts since the last Start:
+Revision note (2026-12-10) — triggers and actions under Configure display:
 
-- **§89.1, §3.2.** A Channel row's INFO, WARN and ERROR counts, and the
-  status bar's totals of them, are the entries recorded since a user last
-  started the Channel, as in Talker, not the length of the Diagnostics log
-  (ADR-105).
+- **§50.2 Editing.** Configure triggers and actions moves inside Configure
+  display, under Scroll buffer, and opens with a line saying its changes take
+  effect with Apply & Restart (ADR-083).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -1067,7 +1066,7 @@ struct TimestampConfig { include_date: bool, include_millis: bool, include_timez
 - **Placement** (ADR-102). The view and the Display recording take the stream's bytes only once they are released, and both place each Mark on that one stream, so they agree however the transport split it into reads. At the end of a read, the shortest tail that could still begin a match of a rule placing something before its match (a Before timestamp or a marker line) is held back: at most that pattern's length minus one byte, and usually nothing. The next read releases it, with any Mark before the match's first byte. Held bytes are released sooner by a quiet-time firing, a Pause, a Record action on the Display recording in the read, the Display recording beginning or stopping, and the end of the run, and at the latest 200 ms after they arrived. A match whose first byte was already released has its Before timestamp or marker line placed at the start of the read where it completed. Released bytes keep their arrival time, so a rotating recording files them in the period they arrived in, and the view shows them only if it was not paused when they arrived. The Marks on one byte are placed in the order one whole read would fire them. A Mark belongs to a recorded span only if its byte does: one on the byte just after a Stop trigger is not written to the stopped file. The `.raw` is never held back.
 - **Notify** raises a diagnostic event/warning (§92–94) that names its rule, as `match rule '<name>' fired on channel <channel>`, so two Notify rules on one Channel can be told apart; a rule with no name reads `match rule fired …`. **PauseDisplay** freezes the display view (§50); reception and recording continue.
 
-**Editing** (ADR-083). The GUI edits a Channel's rules under **Configure triggers and actions**, below Configure interface, whose header counts the rules. Each rule, a trigger and the actions it initiates, shows its on/off checkbox, its name, its trigger (Pattern, typed as text with `<XX>` for a control byte; Any byte of, typed as hex bytes and ranges such as `00-08 0B 0C 0E-1F 7F`, with presets for the control bytes except tab, CR and LF, all control bytes, and the bytes above 7F; or Quiet for, in seconds from 0.1 to 86,400) and its actions (Timestamp, Marker line, Record, Notify, Pause display), each with its own settings. Every condition and action above can be made there, so every rule a profile holds is shown and editable. A Timestamp on a Quiet for rule is flagged, since it has no pattern to sit beside. Changes take effect with Apply & Restart.
+**Editing** (ADR-083). The GUI edits a Channel's rules under **Configure triggers and actions**, inside Configure display below Scroll buffer, whose header counts the rules. Each rule, a trigger and the actions it initiates, shows its on/off checkbox, its name, its trigger (Pattern, typed as text with `<XX>` for a control byte; Any byte of, typed as hex bytes and ranges such as `00-08 0B 0C 0E-1F 7F`, with presets for the control bytes except tab, CR and LF, all control bytes, and the bytes above 7F; or Quiet for, in seconds from 0.1 to 86,400) and its actions (Timestamp, Marker line, Record, Notify, Pause display), each with its own settings. Every condition and action above can be made there, so every rule a profile holds is shown and editable. A Timestamp on a Quiet for rule is flagged, since it has no pattern to sit beside. Changes take effect with Apply & Restart, unlike the display settings around them, and the section opens with a line saying so.
 
 **Configuration** (persists in profiles):
 
