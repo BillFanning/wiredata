@@ -7,7 +7,7 @@ use std::{
 use talker::core::logging::{self, FileLogConfig, FileLogState, LogLevel, LoggingConfig, Rotation};
 
 #[test]
-fn production_level_control_gates_the_gui_and_runtime_file_together() {
+fn the_info_level_gates_the_gui_and_runtime_file_together() {
     let directory = unique_log_directory();
     let cleanup = RemoveOnDrop(directory.clone());
     let (gui_tx, gui_rx) = crossbeam_channel::bounded(32);
@@ -24,16 +24,12 @@ fn production_level_control_gates_the_gui_and_runtime_file_together() {
     file.enable(file_config).unwrap();
     wait_for_file_state(&file, |state| matches!(state, FileLogState::Enabled { .. }));
 
+    // Other crates' Debug and Trace entries are what this keeps out: Talker
+    // itself logs nothing below Info.
     tracing::debug!("debug excluded at info");
     tracing::trace!("trace excluded at info");
     tracing::info!("info included at info");
-
-    logging.level_handle().set(LogLevel::Debug).unwrap();
-    tracing::debug!("debug included at debug");
-    tracing::trace!("trace excluded at debug");
-
-    logging.level_handle().set(LogLevel::Trace).unwrap();
-    tracing::trace!("trace included at trace");
+    tracing::warn!("warn included at info");
 
     file.disable().unwrap();
     wait_for_file_state(&file, |state| matches!(state, FileLogState::Disabled));
@@ -55,11 +51,9 @@ fn production_level_control_gates_the_gui_and_runtime_file_together() {
 
 fn assert_threshold_results(text: &str) {
     assert!(text.contains("info included at info"), "{text}");
-    assert!(text.contains("debug included at debug"), "{text}");
-    assert!(text.contains("trace included at trace"), "{text}");
+    assert!(text.contains("warn included at info"), "{text}");
     assert!(!text.contains("debug excluded at info"), "{text}");
     assert!(!text.contains("trace excluded at info"), "{text}");
-    assert!(!text.contains("trace excluded at debug"), "{text}");
 }
 
 fn wait_for_file_state(file: &logging::FileLogToggle, wanted: impl Fn(&FileLogState) -> bool) {

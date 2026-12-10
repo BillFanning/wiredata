@@ -19,9 +19,7 @@ pub(super) fn save(watch: &PlacementWatch) {
     let (Some(placement), Some(path)) = (watch.placement(), file_path()) else {
         return;
     };
-    if let Err(error) = std::fs::write(&path, placement.to_line()) {
-        tracing::debug!("the window's placement was not saved to {path:?}: {error}");
-    }
+    let _ = std::fs::write(&path, placement.to_line());
 }
 
 /// `builder` opened where the window last closed, if that was recorded.

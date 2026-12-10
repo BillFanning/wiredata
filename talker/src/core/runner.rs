@@ -691,12 +691,6 @@ fn open_retrying_and_run_with(
                         "{}",
                         open_failed_line(&who.label, &message, Some((first, max)))
                     );
-                } else {
-                    tracing::debug!(
-                        channel = who.id.as_u64(),
-                        "channel {} still did not open (attempt {failures}): {message}",
-                        who.label
-                    );
                 }
                 let deadline = Instant::now() + wait;
                 emit_open_failed(
@@ -1433,15 +1427,6 @@ impl<'a> RunState<'a> {
                         ) {
                             tracing::error!("{line}");
                         }
-                    } else {
-                        tracing::debug!(
-                            channel = self.who.id.as_u64(),
-                            "channel {} interface still unavailable ({} failed sends, \
-                             {} withheld while retrying): {e:#}",
-                            self.who.label,
-                            ep.failures,
-                            ep.withheld
-                        );
                     }
                 }
                 true
@@ -1639,12 +1624,6 @@ impl<'a> RunState<'a> {
                 ep.handle_needs_recovery = true;
                 ep.backoff = (ep.backoff * 2).min(RETRY_BACKOFF_MAX);
                 ep.next_attempt = Instant::now() + ep.backoff;
-                tracing::debug!(
-                    channel = self.who.id.as_u64(),
-                    "channel {} send still failing ({} failures so far): {e:#}",
-                    self.who.label,
-                    ep.failures
-                );
             }
         }
     }

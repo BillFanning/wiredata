@@ -22,6 +22,12 @@ again. Remove an item when it is done: the commit says what changed.
   NMEA over serial, where reads are short. Every `$GPGGA` line should have its
   timestamp right before the `$`, in the view and in the `.disp` alike. The
   split property test covers the logic; this checks a real port's reads.
+- [ ] **A status bar like Talker's (§3.2).** Talker's window ends in a one-line
+  bar (`show_status_bar` in `talker/src/gui/mod.rs`): how many channels run,
+  messages sent, the error and warning totals across channels, and the profile's
+  path. Listener has no such line, so its totals are spread over the channel
+  rows. Give Listener the same bar, with its own counts (bytes received in
+  place of messages sent), so the two windows end alike.
 
 ## UDP modes
 

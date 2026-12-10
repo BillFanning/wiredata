@@ -1,13 +1,15 @@
 # Talker — Program Specification
-**Version:** 2.6.15
+**Version:** 2.6.16
 **Language:** Rust
 **Target Platforms:** Windows, macOS, Linux
 
-Revision note (2026-12-08) — RS-422 and RS-485:
+Revision note (2026-12-10) — the log has no Debug, Trace or filter:
 
-- **§4.1** — an RS-422 or RS-485 adapter is used as an ordinary serial port.
-  RS-485 sending works with an adapter that switches direction by itself;
-  Talker does not drive the direction from RTS (ADR-088).
+- **GUI Logging** — the Log pane collects Info, Warn and Error. The Detail
+  setting and the five Show in pane switches are gone; the pane shows every
+  entry it keeps (ADR-089).
+- **CLI Logging** — a profile's `[logging].level` is `info`, `warn` or
+  `error`; `debug` and `trace` are refused.
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -244,9 +246,9 @@ written by hand in a text editor (valid TOML matching the profile schema) works
 in both. The GUI's Save, its Start and the CLI apply one check (ADR-078), so
 Save refuses a channel the CLI would refuse, and says why.
 
-The profile's `[logging]` table is CLI launch policy. GUI **Detail**, **Show in
-pane**, and **Log file** controls are session-local: loading a profile neither
-changes GUI collection or display nor enables file logging. Persisted GUI state
+The profile's `[logging]` table is CLI launch policy. The GUI's **Log file**
+control is session-local: loading a profile neither changes GUI collection nor
+enables file logging. Persisted GUI state
 is described below and remains separate from the profile.
 
 **Example invocation sketch** (illustrative, not final):
@@ -272,7 +274,7 @@ One channel is on screen at a time. The collapsible **channel list** (left) show
 per-row: status glyph + name, the one-line interface summary (unfilled fields as
 red `?` pills), `Sent: N · msg/s` while running, per-severity log counts
 (info · warn · err, since the channel's last start), and any current unresolved
-fault. DEBUG and TRACE entries never inflate the INFO count. Rows carry a ✕
+fault. Rows carry a ✕
 remove overlay; `+ Add` (per transport kind), Start all / Stop all, and the
 **Profile menu** (Recent / Save / Save As… / Load… / New; renaming = Save As…) live
 in the list header. Collapsed, the list becomes a mini-strip of status glyphs.
@@ -511,9 +513,8 @@ GUI state and profile data are stored separately and serve different purposes:
 - **GUI state** explicitly stores theme and the current/recent profile paths;
   egui's own presentation memory restores zoom. It uses `eframe`'s persistence
   mechanism, is never loaded by the CLI, and never conflicts with profile data.
-- **Logging controls** are neither profile data nor persisted GUI state. Detail
-  returns to INFO, all five pane visibility switches return on, and Log file
-  returns off whenever Talker starts.
+- **Logging controls** are neither profile data nor persisted GUI state. Log
+  file returns off whenever Talker starts.
 
 On exit, the GUI saves its state automatically. It stops every channel and waits for each to close its port or socket, for no longer than 2 s: the serial write timeout plus 1 s, the same limit as the CLI's stop. A channel whose call into the operating system has not returned by then is left to end with the program, and a warning in the log names it; the log file keeps it when Log file is on. On next launch, the GUI opens an empty, unsaved profile, restores zoom and theme, and opens the window where it was when it closed: its position and size, maximized if it was (ADR-084). The placement is applied before the window is shown, so it does not move on launch. On Windows a position no longer on any monitor is not used, and the window opens at its saved size in the default place.
 
@@ -662,8 +663,7 @@ Each channel maintains and displays:
   and after Stop. **Possibly partial** is a write that failed after transferring
   part of the message: the receiver may hold a fragment. Wire bytes are counted separately from whole messages
 - **Log counts** — channel-attributed INFO, WARN, and ERROR entries delivered
-  to the global Log pane since Start; DEBUG and TRACE remain available there
-  when Detail admits them, but do not inflate INFO. While **log entries not
+  to the global Log pane since Start. While **log entries not
   shown this session** is present, those three tallies may be lower than what
   occurred
 - **Status indicator** — the channel's current lifecycle state
@@ -1241,15 +1241,13 @@ All errors are handled explicitly. The program uses Rust's `Result` type through
 
 ### 9.2 Logging
 
-Logging uses the `tracing` facade with `tracing-subscriber` for dispatch. Log levels are consistent across both interfaces:
+Logging uses the `tracing` facade with `tracing-subscriber` for dispatch. Log levels are consistent across both interfaces; there is no DEBUG or TRACE (ADR-089):
 
 | Level | Examples |
 |-------|---------|
 | ERROR | Connection failure, file not found, encoding error |
 | WARN | Parameter change caused reconnect, malformed record skipped, a channel falling off its send schedule |
 | INFO | Channel opened/closed, profile loaded, send started/stopped, a channel returning to schedule |
-| DEBUG | Repeated retry detail useful while diagnosing a persistent fault |
-| TRACE | Finest-grained application and dependency diagnostics |
 
 Console and log-file lines are stamped with the computer's local time in ISO 8601
 form, with milliseconds and the offset from UTC, as in
@@ -1325,8 +1323,8 @@ internal fault on channel <label> (<n>x): <what talker's own state did>.
 <what it costs the reader>. Please report this.
 ```
 
-They stay at WARN or ERROR rather than DEBUG: a fault recorded only when someone
-had already raised the log level is one nobody hears about. They are rate
+They stay at WARN or ERROR, so a CLI run whose profile keeps only warnings and
+errors still records them. They are rate
 limited on a decade cadence — the 1st, 10th, 100th … occurrence, with the running
 count — so a single lapse is never missed and a wedged state machine cannot flood
 the log.
@@ -1334,8 +1332,8 @@ the log.
 #### CLI Logging
 
 In CLI mode, the profile's `[logging].level` selects the process-wide threshold.
-INFO is the default; DEBUG is admitted at Debug or Trace, and TRACE only at
-Trace. Talker does not read `RUST_LOG`. Log output destinations are independently
+It is `info` (the default), `warn` or `error`; Talker has no Debug or Trace
+level (ADR-089). Talker does not read `RUST_LOG`. Log output destinations are independently
 selectable at launch:
 
 - **stdout** — enabled or disabled via flag
@@ -1355,25 +1353,16 @@ that the last write failed, with the error. The exit code is unchanged by it.
 
 #### GUI Logging
 
-The GUI includes a global **Log** pane for TRACE, DEBUG, INFO, WARN, and ERROR
-events. Its controls are deliberately separate:
+The GUI includes a global **Log** pane for INFO, WARN, and ERROR events. It
+collects every event at Info and above, for the pane, the console and an enabled
+file alike; it has no level setting and no filter (ADR-089). It keeps the newest
+2,000 entries, all levels in one chronological history. The two bounded GUI
+destinations can independently omit an event if they cannot keep up.
 
-- **Detail** is the process-wide threshold for new events eligible for the
-  pane, console, and enabled file destination. It defaults to Info each launch.
-  Debug includes DEBUG and higher events; Trace includes all five levels. The
-  two bounded GUI destinations can independently omit an eligible event if
-  they cannot keep up.
-- Five independent **Show in pane** switches hide or show retained pane rows
-  only. All default on. All five levels share one chronological history of the
-  newest 2,000 entries delivered to the pane after Detail is applied; retention
-  happens before visibility, so hidden rows use the same capacity and can evict
-  older visible rows. The switches do not alter collection, channel
-  INFO/WARN/ERROR counts, or file contents; a hidden retained row can reappear
-  only while it remains in that shared history.
 - **Clear** removes only the on-screen pane rows. Channel counts and saved files
   are unchanged, as are the session's pane-loss and file-loss notices.
 - **Log file** is off at every launch and lasts only for the GUI session. Loading
-  a profile cannot enable it or change Detail or Show in pane. When enabled, it
+  a profile cannot enable it. When enabled, it
   writes under the platform's local-data `talker/logs` directory with the
   `talker.log` prefix and starts a new file each day. That GUI destination is
   fixed. **Open folder** creates it if needed and asks the desktop to open it on

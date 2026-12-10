@@ -25,7 +25,7 @@ use crate::core::{
     },
     logging::{
         FileLogConfig, FileLogState, FileLogToggle, GuiLogHealth, LogEvent, LogFolderOpener,
-        LogFolderState, LogLevel, LogLevelHandle, LoggingConfig,
+        LogFolderState, LoggingConfig,
     },
     message::{code_page_replacements, CodePage, CodePageReplacementSummary, MessageConfig},
     profile::Profile,
@@ -75,11 +75,9 @@ pub fn run(initial_profile: Option<PathBuf>, profile_dir: Option<PathBuf>) -> an
     crate::core::timing::keep_timer_resolution_when_minimized();
     let (log_tx, log_rx) = crossbeam_channel::bounded::<LogEvent>(GUI_LOG_QUEUE_CAP);
     // `logging` stays in scope until `run_native` returns so the
-    // file-appender worker guards aren't dropped early. The reload
-    // handle is cloned out for the GUI's log-level ComboBox.
+    // file-appender worker guards aren't dropped early.
     let logging = crate::core::logging::init(&LoggingConfig::default(), Some(log_tx))
         .context("initializing logging")?;
-    let level_handle = logging.level_handle();
     let file_log = logging
         .file_log_toggle()
         .context("GUI file-log control was not installed")?;
@@ -115,7 +113,6 @@ pub fn run(initial_profile: Option<PathBuf>, profile_dir: Option<PathBuf>) -> an
                 },
                 &cc.egui_ctx,
                 cc.storage,
-                level_handle,
                 file_log,
                 gui_log_health,
             )))
@@ -580,8 +577,6 @@ struct TalkerApp {
     /// baked colour) is stored so the log re-colours live when the
     /// theme is toggled — see [`level_color`].
     log_lines: Vec<(String, tracing::Level)>,
-    log_level: LogLevel,
-    log_level_handle: LogLevelHandle,
     /// Per-channel GUI view state — Output buffer, acknowledged warnings, and
     /// rate estimator — indexed by slot position. One vector rather than one
     /// per field, so no lifecycle path can update some and forget the rest;
@@ -613,9 +608,6 @@ struct TalkerApp {
     /// slot's stable [`ChannelId`] (ADR-020) — a positional Vec misrouted a
     /// running runner's events after a channel above it was removed.
     log_counts: HashMap<ChannelId, LogCounts>,
-    /// Per-severity display filters for the retained log panel. These never
-    /// change what the recording threshold admits to the pane or file.
-    log_visibility: LogVisibility,
     /// Session-cumulative loss at the independent bounded GUI-pane transport.
     gui_log_health: GuiLogHealth,
     /// Runtime GUI file destination. The worker behind this handle owns every
@@ -682,41 +674,6 @@ impl LogCounts {
             // Channel cards report technician-facing signal. Diagnostic detail
             // remains in the global log and must not inflate the INFO badge.
             tracing::Level::DEBUG | tracing::Level::TRACE => {}
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct LogVisibility {
-    trace: bool,
-    debug: bool,
-    info: bool,
-    warn: bool,
-    error: bool,
-}
-
-impl Default for LogVisibility {
-    fn default() -> Self {
-        // This preserves the old panel behavior: every admitted event was
-        // visible until the reader hid its severity group.
-        Self {
-            trace: true,
-            debug: true,
-            info: true,
-            warn: true,
-            error: true,
-        }
-    }
-}
-
-impl LogVisibility {
-    fn includes(self, level: tracing::Level) -> bool {
-        match level {
-            tracing::Level::TRACE => self.trace,
-            tracing::Level::DEBUG => self.debug,
-            tracing::Level::INFO => self.info,
-            tracing::Level::WARN => self.warn,
-            tracing::Level::ERROR => self.error,
         }
     }
 }
@@ -799,7 +756,6 @@ impl TalkerApp {
         profile_start: ProfileStart,
         ctx: &egui::Context,
         storage: Option<&dyn eframe::Storage>,
-        log_level_handle: LogLevelHandle,
         file_log: FileLogToggle,
         gui_log_health: GuiLogHealth,
     ) -> Self {
@@ -859,8 +815,6 @@ impl TalkerApp {
             sup,
             log_rx,
             log_lines: Vec::new(),
-            log_level: LogLevel::default(),
-            log_level_handle,
             views: Vec::new(),
             last_title: String::new(),
             serial_ports: None,
@@ -873,7 +827,6 @@ impl TalkerApp {
             selected: None,
             channels_collapsed: false,
             log_counts: HashMap::new(),
-            log_visibility: LogVisibility::default(),
             gui_log_health,
             file_log,
             file_log_state,
@@ -1732,35 +1685,6 @@ impl TalkerApp {
                 ui.horizontal(|ui| {
                     ui.strong("Log");
                     ui.separator();
-                    ui.label("Detail:").on_hover(&Hover::new(
-                        "How much logging to collect from now on.\n\n\
-                         Debug entries are collected at Debug or Trace, and Trace entries only at \
-                         Trace. What is collected is also saved when Log file is on.\n\n\
-                         This setting lasts until Talker closes. Profiles do not change it.",
-                    ));
-                    let before = self.log_level;
-                    egui::ComboBox::from_id_salt("log_level")
-                        .selected_text(log_level_label(self.log_level))
-                        .show_ui(ui, |ui| {
-                            for lvl in [
-                                LogLevel::Trace,
-                                LogLevel::Debug,
-                                LogLevel::Info,
-                                LogLevel::Warn,
-                                LogLevel::Error,
-                            ] {
-                                ui.selectable_value(&mut self.log_level, lvl, log_level_label(lvl));
-                            }
-                        });
-                    if self.log_level != before {
-                        // Don't log on success — the new filter may hide
-                        // an info-level confirmation, and the ComboBox
-                        // itself shows the active level.
-                        if let Err(e) = self.log_level_handle.set(self.log_level) {
-                            tracing::error!("log level change failed: {e:#}");
-                        }
-                    }
-                    ui.separator();
 
                     let pending = matches!(
                         self.file_log_state,
@@ -1780,9 +1704,8 @@ impl TalkerApp {
                             "Saving logs in {}.\n\n\
                              Files begin with {prefix}, and a new file starts each day. Old log \
                              files are not deleted automatically.\n\n\
-                             The folder cannot be changed in this window. Show in pane does not \
-                             change what is saved. File logging stays on only until Talker \
-                             closes.",
+                             The folder cannot be changed in this window. File logging stays on \
+                             only until Talker closes.",
                             directory.display()
                         ),
                         FileLogState::Enabling => "Starting file logging…".to_owned(),
@@ -1880,25 +1803,9 @@ impl TalkerApp {
                         }
                     });
                 });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Show in pane:").on_hover(&Hover::new(
-                        "These boxes choose which levels the pane shows.\n\n\
-                         The pane keeps the newest 2,000 entries collected at the Detail setting, \
-                         with one limit shared by all five levels. Hidden entries still take up \
-                         space, and can push older visible entries out.\n\n\
-                         The boxes do not change what Detail collects or what the log file \
-                         contains. They last until Talker closes.",
-                    ));
-                    ui.checkbox(&mut self.log_visibility.trace, "Trace");
-                    ui.checkbox(&mut self.log_visibility.debug, "Debug");
-                    ui.checkbox(&mut self.log_visibility.info, "Info");
-                    ui.checkbox(&mut self.log_visibility.warn, "Warn");
-                    ui.checkbox(&mut self.log_visibility.error, "Error");
-                });
                 ui.weak("keeps newest 2,000 entries").on_hover(&Hover::new(
-                    "The pane keeps the newest 2,000 entries, all levels together.\n\n\
-                     Trace, Debug, Info, Warn and Error share one history, in time order. Hidden \
-                     entries count toward the same limit.",
+                    "The pane keeps the newest 2,000 entries.\n\n\
+                     Info, Warn and Error share one history, in time order.",
                 ));
                 if let Some(error) = file_failure {
                     let hover = Hover::from(format!(
@@ -1964,15 +1871,13 @@ impl TalkerApp {
                     );
                 }
                 ui.separator();
-                // Filter first, then virtualize: `show_rows` lays out only the
-                // visible rows instead of all (up to 2,000) lines every
-                // repaint. Rows must be uniform height for virtualization, so
+                // Virtualize: `show_rows` lays out only the visible rows
+                // instead of all (up to 2,000) lines every repaint. Rows must be uniform height for virtualization, so
                 // long lines truncate (hover shows the full text) rather than
                 // wrap.
                 let visible: Vec<(&str, tracing::Level)> = self
                     .log_lines
                     .iter()
-                    .filter(|(_, level)| self.log_visibility.includes(*level))
                     .map(|(line, level)| (line.as_str(), *level))
                     .collect();
                 let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
@@ -2129,17 +2034,6 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     });
 }
 
-/// Stable title-case names for the GUI's logging-detail control.
-fn log_level_label(level: LogLevel) -> &'static str {
-    match level {
-        LogLevel::Trace => "Trace",
-        LogLevel::Debug => "Debug",
-        LogLevel::Info => "Info",
-        LogLevel::Warn => "Warn",
-        LogLevel::Error => "Error",
-    }
-}
-
 /// Log-line colour for `level`, adapted to the active theme.
 ///
 /// ERROR / WARN keep saturated reds/ambers that read on either
@@ -2231,79 +2125,6 @@ mod tests {
     }
 
     #[test]
-    fn log_detail_choices_use_technician_facing_title_case() {
-        assert_eq!(log_level_label(LogLevel::Trace), "Trace");
-        assert_eq!(log_level_label(LogLevel::Debug), "Debug");
-        assert_eq!(log_level_label(LogLevel::Info), "Info");
-        assert_eq!(log_level_label(LogLevel::Warn), "Warn");
-        assert_eq!(log_level_label(LogLevel::Error), "Error");
-    }
-
-    #[test]
-    fn each_log_level_has_an_independent_display_switch() {
-        let levels = [
-            tracing::Level::TRACE,
-            tracing::Level::DEBUG,
-            tracing::Level::INFO,
-            tracing::Level::WARN,
-            tracing::Level::ERROR,
-        ];
-        let cases = [
-            LogVisibility {
-                trace: true,
-                debug: false,
-                info: false,
-                warn: false,
-                error: false,
-            },
-            LogVisibility {
-                trace: false,
-                debug: true,
-                info: false,
-                warn: false,
-                error: false,
-            },
-            LogVisibility {
-                trace: false,
-                debug: false,
-                info: true,
-                warn: false,
-                error: false,
-            },
-            LogVisibility {
-                trace: false,
-                debug: false,
-                info: false,
-                warn: true,
-                error: false,
-            },
-            LogVisibility {
-                trace: false,
-                debug: false,
-                info: false,
-                warn: false,
-                error: true,
-            },
-        ];
-
-        for (wanted, visibility) in levels.into_iter().zip(cases) {
-            for level in levels {
-                assert_eq!(
-                    visibility.includes(level),
-                    level == wanted,
-                    "{wanted} must not share a display switch with {level}"
-                );
-            }
-        }
-        for level in levels {
-            assert!(
-                LogVisibility::default().includes(level),
-                "defaults preserve the old all-admitted-lines-visible behavior"
-            );
-        }
-    }
-
-    #[test]
     fn channel_card_info_excludes_debug_and_trace_detail() {
         let mut counts = LogCounts::default();
         for level in [
@@ -2322,10 +2143,10 @@ mod tests {
     }
 
     #[test]
-    fn log_history_cap_is_shared_by_hidden_and_visible_levels() {
+    fn log_history_keeps_the_newest_entries_of_every_level_together() {
         let mut lines = vec![("old error".to_owned(), tracing::Level::ERROR)];
         lines.extend(
-            (0..LOG_HISTORY_CAP).map(|index| (format!("trace {index}"), tracing::Level::TRACE)),
+            (0..LOG_HISTORY_CAP).map(|index| (format!("info {index}"), tracing::Level::INFO)),
         );
 
         trim_log_history(&mut lines);
@@ -2334,19 +2155,8 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .all(|(_, level)| *level == tracing::Level::TRACE),
-            "hidden low-detail entries still use the chronological history and can evict an error"
-        );
-        let error_only = LogVisibility {
-            trace: false,
-            debug: false,
-            info: false,
-            warn: false,
-            error: true,
-        };
-        assert!(
-            lines.iter().all(|(_, level)| !error_only.includes(*level)),
-            "display filtering happens after retention"
+                .all(|(_, level)| *level == tracing::Level::INFO),
+            "one chronological history: newer entries evict an older error"
         );
     }
 

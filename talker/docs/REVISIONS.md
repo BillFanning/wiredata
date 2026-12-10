@@ -13,6 +13,14 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-08) — RS-422 and RS-485:
+
+- **§4.1** — an RS-422 or RS-485 adapter is used as an ordinary serial port.
+  RS-485 sending works with an adapter that switches direction by itself;
+  Talker does not drive the direction from RTS (ADR-088).
+
+---
+
 Revision note (2026-12-08) — every refused box is outlined:
 
 - **§3.2** — a box is outlined whenever the value in it would be refused,

@@ -1,14 +1,14 @@
 mod folder;
 mod gui_layer;
 
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 use anyhow::Context;
 use jiff::tz::{Offset, TimeZone};
 use serde::{Deserialize, Serialize};
 use tracing_appender::non_blocking::{ErrorCounter, NonBlocking, NonBlockingBuilder, WorkerGuard};
 use tracing_subscriber::{
-    filter::LevelFilter, layer::SubscriberExt, reload, util::SubscriberInitExt, Layer, Registry,
+    filter::LevelFilter, layer::SubscriberExt, util::SubscriberInitExt, Layer, Registry,
 };
 
 use crate::core::message::{offset_text, to_timestamp};
@@ -118,13 +118,13 @@ impl From<FileLogConfig> for wiredata_log::LogFileConfig {
     }
 }
 
-/// Minimum log level emitted by the subscriber.
+/// Minimum log level emitted by the subscriber. There is no Debug or Trace:
+/// Talker logs nothing below Info, and those levels let in only other
+/// crates' entries (ADR-089).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogLevel {
-    Trace,
-    Debug,
     #[default]
     Info,
     Warn,
@@ -134,8 +134,6 @@ pub enum LogLevel {
 impl LogLevel {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Trace => "trace",
-            Self::Debug => "debug",
             Self::Info => "info",
             Self::Warn => "warn",
             Self::Error => "error",
@@ -256,19 +254,6 @@ fn terminal_interprets_colour() -> bool {
 
 // ── Runtime handle ────────────────────────────────────────────────────────────
 
-/// Cloneable handle for changing the minimum log level at runtime. The
-/// new level takes effect on the next emitted event.
-#[derive(Clone)]
-pub struct LogLevelHandle(Arc<dyn Fn(LogLevel) -> anyhow::Result<()> + Send + Sync>);
-
-impl LogLevelHandle {
-    /// Set the global filter to `level`. Errors only if the
-    /// subscriber has been torn down.
-    pub fn set(&self, level: LogLevel) -> anyhow::Result<()> {
-        (self.0)(level)
-    }
-}
-
 /// Keeps background logging threads alive for the process lifetime.
 ///
 /// Drop this only when the application is shutting down. Dropping it earlier
@@ -279,19 +264,11 @@ pub struct LoggingHandle {
     /// nothing is logged to stdout.
     console_dropped: Option<ErrorCounter>,
     runtime_file_guard: Option<wiredata_log::FileSinkGuard>,
-    level: LogLevelHandle,
     file_log: Option<FileLogToggle>,
     gui_log_health: Option<GuiLogHealth>,
 }
 
 impl LoggingHandle {
-    /// A cloneable handle for runtime log-level changes. Hand to the
-    /// GUI so a ComboBox can adjust the filter without taking the
-    /// `LoggingHandle` away from `run()`'s scope.
-    pub fn level_handle(&self) -> LogLevelHandle {
-        self.level.clone()
-    }
-
     /// Control and loss count for the file destination: runtime on/off for the
     /// GUI, read-only in effect for the CLI, whose destination is fixed at
     /// launch. `None` when nothing is logged to a file.
@@ -418,27 +395,20 @@ pub fn init(
         layers.push(layer.boxed());
     }
 
-    // The reloadable level filter must wrap the complete sink stack. Putting a
-    // filtering layer inside the `Vec` is ineffective: another layer's
-    // callsite interest can make the vector permanently interested before its
-    // runtime `enabled` checks run.
-    let sinks = tracing_subscriber::registry().with(layers);
-    let (filter_layer, raw_level_handle) = reload::Layer::new(to_level_filter(config.level));
-    sinks
-        .with(filter_layer)
+    // The level filter must wrap the complete sink stack. Putting a filtering
+    // layer inside the `Vec` is ineffective: another layer's callsite interest
+    // can make the vector permanently interested before its `enabled` checks
+    // run.
+    tracing_subscriber::registry()
+        .with(layers)
+        .with(to_level_filter(config.level))
         .try_init()
         .context("installing global tracing subscriber (already initialized?)")?;
-    let level_handle = LogLevelHandle(Arc::new(move |level| {
-        raw_level_handle
-            .modify(|filter| *filter = to_level_filter(level))
-            .map_err(|error| anyhow::anyhow!("updating log level: {error}"))
-    }));
 
     Ok(LoggingHandle {
         _guards: guards,
         console_dropped,
         runtime_file_guard,
-        level: level_handle,
         file_log,
         gui_log_health,
     })
@@ -453,8 +423,6 @@ pub fn default_log_dir() -> Option<PathBuf> {
 
 fn to_level_filter(level: LogLevel) -> LevelFilter {
     match level {
-        LogLevel::Trace => LevelFilter::TRACE,
-        LogLevel::Debug => LevelFilter::DEBUG,
         LogLevel::Info => LevelFilter::INFO,
         LogLevel::Warn => LevelFilter::WARN,
         LogLevel::Error => LevelFilter::ERROR,
@@ -559,7 +527,7 @@ mod tests {
 
     /// A `Write` into a shared buffer, for reading back a formatted line.
     #[derive(Clone, Default)]
-    struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl std::io::Write for Capture {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -610,8 +578,6 @@ mod tests {
 
     #[test]
     fn log_level_as_str_covers_all_variants() {
-        assert_eq!(LogLevel::Trace.as_str(), "trace");
-        assert_eq!(LogLevel::Debug.as_str(), "debug");
         assert_eq!(LogLevel::Info.as_str(), "info");
         assert_eq!(LogLevel::Warn.as_str(), "warn");
         assert_eq!(LogLevel::Error.as_str(), "error");
@@ -636,7 +602,18 @@ mod tests {
     #[test]
     fn logging_config_defaults_stdout_on() {
         assert!(LoggingConfig::default().stdout);
-        assert!(LoggingConfig::new(LogLevel::Debug).stdout);
+        assert!(LoggingConfig::new(LogLevel::Warn).stdout);
+    }
+
+    #[test]
+    fn debug_and_trace_are_refused_as_levels() {
+        for level in ["debug", "trace"] {
+            let text = format!(r#"{{"level":"{level}"}}"#);
+            assert!(
+                serde_json::from_str::<LoggingConfig>(&text).is_err(),
+                "{level}"
+            );
+        }
     }
 
     #[test]
@@ -648,8 +625,8 @@ mod tests {
 
     #[test]
     fn logging_config_new() {
-        let c = LoggingConfig::new(LogLevel::Debug);
-        assert_eq!(c.level, LogLevel::Debug);
+        let c = LoggingConfig::new(LogLevel::Error);
+        assert_eq!(c.level, LogLevel::Error);
         assert!(c.file.is_none());
     }
 
@@ -675,7 +652,7 @@ mod tests {
     #[test]
     fn logging_config_round_trip_with_file() {
         let c = LoggingConfig {
-            level: LogLevel::Debug,
+            level: LogLevel::Error,
             stdout: false,
             file: Some(FileLogConfig {
                 directory: PathBuf::from("/var/log/talker"),

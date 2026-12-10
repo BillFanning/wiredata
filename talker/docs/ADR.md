@@ -123,6 +123,11 @@ An ADR captures *why* a significant decision was made, not just *what* was decid
 
 ## ADR-006 — Logging: `tracing` + `tracing-subscriber`
 
+**Amended 2026-12-10 (ADR-089):** there is no TRACE or DEBUG, no **Detail** and
+no **Show in pane**. The threshold is fixed, not reloadable: Info in the GUI,
+and the profile's Info, Warn or Error in the CLI. What follows about those
+controls is the decision as it stood.
+
 **Context:** `talker` needs structured logging to both a rotating file and
 stdout (CLI), and to a GUI Log pane plus optional file (GUI).
 
@@ -293,7 +298,7 @@ original illustrative list.
   config directory. Talker explicitly stores theme and current/recent profile
   paths; egui retains presentation memory such as zoom. It never contains channel
   or message configuration and is never loaded by the CLI. Window geometry and
-  the GUI's Detail, Show in pane, and Log file controls are not retained.
+  the GUI's Log file control are not retained.
 
 **Alternatives considered:**
 - Single file for everything: Simpler on the surface, but means the CLI must parse and ignore GUI-only fields, and GUI-only concepts leak into the profile schema. Rejected.
@@ -3534,6 +3539,38 @@ not direction switching.
 **Consequences:** An RS-485 adapter that needs RTS-driven direction cannot
 send from Talker; one that switches by itself can, and many do. If the first
 kind is ever needed, the Linux driver setting is where to start.
+
+## ADR-089 — The log collects Info and above, with no filter
+
+**Status:** Accepted 2026-12-10. Matches listener ADR-104, which removed
+Listener's severity checkboxes.
+
+**Context:** The GUI's Log pane had a **Detail** setting (Trace, Debug, Info,
+Warn, Error) and five **Show in pane** switches. Talker's own code logged
+nothing at Trace and four lines at Debug. The level filter applies to the whole
+process, so Debug and Trace mostly let in other crates' entries, egui's and
+winit's among them, which the switches then hid again. Set to Warn or Error,
+Detail also zeroed each channel's INFO count, since the counts come from what
+the pane receives.
+
+**Decision:** `LogLevel` is Info, Warn or Error. The GUI always collects from
+Info up, with no level setting and no switches; the pane shows every entry it
+keeps. The CLI keeps a profile's `[logging].level`, now one of those three, so
+an unattended run can still keep its log file to warnings and errors. Talker's
+four Debug lines are deleted: three repeated a failure already logged at Warn
+and counted on the channel, and the fourth said the window's placement was not
+saved, at exit, where nobody would see it.
+
+**Boundary:** The pane's 2,000-entry history, Clear and Log file are
+unchanged. Where the log is shown is not decided here.
+
+**Alternatives considered:**
+
+- **Keep Debug, limited to Talker's own code:** it would have shown the
+  four lines and nothing else, for a level nobody had used.
+
+**Consequences:** A profile with `level = "debug"` or `"trace"` is refused when
+it loads; no profiles are in use, and every sample says `info`.
 
 ## Open questions
 
