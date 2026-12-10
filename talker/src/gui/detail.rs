@@ -31,6 +31,7 @@ use wiredata_ui::{
     glyphs,
 };
 
+use super::channel_log::ChannelLog;
 use super::draft::{ConnKind, PayloadKind, ScheduleDraft};
 use super::widgets::{
     checksum_label, code_page_label, lifecycle_indicator, live_lines, marker_aware_text_edit,
@@ -42,6 +43,7 @@ use super::widgets::{
 };
 use super::{MessageAnalysisCache, MessageDraftAnalysis, MessagePreview, TalkerApp};
 use wiredata_ui::hover::{Hover, ShowHover};
+use wiredata_ui::log_view;
 use wiredata_ui::palette::active as theme_palette;
 // The decision layer this panel renders. Imported wholesale: every item in
 // `diagnostics` exists to be shown here, and the two stay in step as signals
@@ -649,6 +651,29 @@ impl TalkerApp {
         self.show_channel_body(ui, i, running);
         ui.separator();
 
+        // The last completed run sits above Diagnostics, as in Listener.
+        if let Some(summary) = self.sup.last_run_summary(i) {
+            show_last_run_summary(ui, summary);
+            ui.add_space(4.0);
+        }
+
+        // One drop-down, as in Listener (ADR-090): the card and this channel's
+        // own log inside it, and a header that names a card row wanting
+        // attention, so a closed drop-down does not hide it.
+        let attention = rows_wanting_attention(cadence_decision.tone, capacity.tone);
+        let channel_id = self.sup.channel_id(i);
+        let log = channel_id.and_then(|id| self.channel_logs.get(&id));
+        let counts = log.map(ChannelLog::counts).unwrap_or_default();
+        let newest = log
+            .and_then(ChannelLog::newest)
+            .map(|entry| (entry.severity, entry.text()));
+        let diag_id = ui.make_persistent_id(("diagnostics", channel_id));
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), diag_id, false)
+            .show_header(ui, |ui| {
+                let newest = newest.as_ref().map(|(severity, text)| (*severity, text.as_str()));
+                log_view::header(ui, counts, &attention, newest);
+            })
+            .body(|ui| {
         // No header row: every reason the old badge rose for is marked on its
         // own row or callout, or on the Send outcomes line above (ADR-066).
         diagnostic_card(ui, |ui| {
@@ -979,14 +1004,23 @@ impl TalkerApp {
                     .on_hover(&PER_MESSAGE_TOOLTIP);
             }
         });
+        ui.add_space(6.0);
+        let empty = log.is_none_or(ChannelLog::is_empty);
+        log_view::log_area(ui, "diag_log", empty, |ui| {
+            for entry in log.map(ChannelLog::newest_first).unwrap_or_default() {
+                let time = log_view::time_of_day(
+                    entry.time.hour(),
+                    entry.time.minute(),
+                    entry.time.second(),
+                    entry.time.subsec_nanosecond(),
+                );
+                log_view::entry(ui, &time, entry.severity, &entry.text());
+            }
+        });
+            });
 
         if missed_acknowledged {
             self.views[i].notices.missed_sends.dismiss(missed);
-        }
-
-        if let Some(summary) = self.sup.last_run_summary(i) {
-            ui.add_space(4.0);
-            show_last_run_summary(ui, summary);
         }
     }
 

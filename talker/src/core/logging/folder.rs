@@ -9,7 +9,7 @@ use anyhow::Context as _;
 type Notify = Arc<dyn Fn() + Send + Sync>;
 type OpenDirectory = Arc<dyn Fn(&Path) -> anyhow::Result<()> + Send + Sync>;
 
-/// Current state of the GUI's non-blocking **Open folder** action.
+/// Current state of the GUI's non-blocking **Open logs folder** action.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum LogFolderState {
     #[default]
@@ -100,7 +100,7 @@ fn create_and_open_directory(path: &Path) -> anyhow::Result<()> {
 
 /// explorer.exe hands the request to the running shell and exits with code 1
 /// even when the folder opens, so its exit code says nothing: judged by it,
-/// every Open folder that worked was reported as failed (TI-1). Starting it
+/// every Open logs folder that worked was reported as failed (TI-1). Starting it
 /// is the success there is to check.
 #[cfg(target_os = "windows")]
 fn launch_directory(path: &Path) -> anyhow::Result<()> {

@@ -51,6 +51,19 @@ pub(super) use outcomes::*;
 pub(super) use per_message::*;
 pub(super) use timing::*;
 
+/// The card's rows that mark themselves with ⚠, by name, for the Diagnostics
+/// drop-down's header: the card sits inside it, so a closed drop-down must
+/// still say that a row wants attention (ADR-090, as listener ADR-104).
+pub(in crate::gui) fn rows_wanting_attention(
+    cadence: SignalTone,
+    capacity: SignalTone,
+) -> Vec<(&'static str, SignalTone)> {
+    [("Cadence", cadence), ("Capacity", capacity)]
+        .into_iter()
+        .filter(|(_, tone)| matches!(tone, SignalTone::Warning | SignalTone::Fault))
+        .collect()
+}
+
 pub(in crate::gui) fn compact_rate(value: f64, unit: &str) -> String {
     let (value, prefix) = if value >= 1_000_000.0 {
         (value / 1_000_000.0, "M")
@@ -191,6 +204,24 @@ mod tests {
 
     use crate::core::telemetry::{DurationHistogram, RecentSnapshotState, SendTimingTelemetry};
     use crate::core::timing::ActiveCadence;
+
+    #[test]
+    fn the_closed_header_names_exactly_the_rows_that_want_attention() {
+        use SignalTone::{Fault, Healthy, Neutral, Warning};
+        assert!(rows_wanting_attention(Neutral, Healthy).is_empty());
+        assert_eq!(
+            rows_wanting_attention(Warning, Neutral),
+            [("Cadence", Warning)]
+        );
+        assert_eq!(
+            rows_wanting_attention(Healthy, Fault),
+            [("Capacity", Fault)]
+        );
+        assert_eq!(
+            rows_wanting_attention(Fault, Warning),
+            [("Cadence", Fault), ("Capacity", Warning)]
+        );
+    }
 
     /// A clustered schedule — two fast messages and one slow one — which is the
     /// shape a span renders misleadingly and a grouping renders honestly.

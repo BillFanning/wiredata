@@ -18,6 +18,7 @@ pub mod fonts;
 pub mod format;
 pub mod glyphs;
 pub mod hover;
+pub mod log_view;
 pub mod palette;
 pub mod placement;
 pub mod repaint;

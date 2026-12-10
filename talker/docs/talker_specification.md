@@ -3,11 +3,14 @@
 **Language:** Rust
 **Target Platforms:** Windows, macOS, Linux
 
-Revision note (2026-12-10) — the log has no Debug, Trace or filter:
+Revision note (2026-12-10) — diagnostics per channel, as in Listener:
 
-- **GUI Logging** — the Log pane collects Info, Warn and Error. The Detail
-  setting and the five Show in pane switches are gone; the pane shows every
-  entry it keeps (ADR-089).
+- **GUI Logging** — the GUI collects Info, Warn and Error, with no Detail
+  setting and no Show in pane switches (ADR-089). There is no Log pane: each
+  channel's entries are in its own **Diagnostics** drop-down, below the
+  messages and above Output, with the Cadence/Capacity card. Log file and Open
+  folder are in the top bar; program-wide problems show as strips under it
+  (ADR-090).
 - **CLI Logging** — a profile's `[logging].level` is `info`, `warn` or
   `error`; `debug` and `trace` are refused.
 
@@ -146,7 +149,8 @@ The GUI uses a **master–detail** layout:
   the editable name, interface summary, drift badge, and per-channel actions (start /
   stop / restart / remove); the Connection editor for the transport selected at
   creation; the Messages editor (one or more messages, each independently configured);
-  and the real-time outbound display pane (configurable view — see Section 5.7).
+  the channel's **Diagnostics** drop-down (§4.4); and the real-time outbound
+  display pane (configurable view — see Section 5.7).
 
 Channels can be added, renamed, reconfigured, removed, started, and stopped
 independently at runtime. `+ Add` chooses a channel's transport kind; normal
@@ -663,7 +667,7 @@ Each channel maintains and displays:
   and after Stop. **Possibly partial** is a write that failed after transferring
   part of the message: the receiver may hold a fragment. Wire bytes are counted separately from whole messages
 - **Log counts** — channel-attributed INFO, WARN, and ERROR entries delivered
-  to the global Log pane since Start. While **log entries not
+  to the window since Start. While **log entries not
   shown this session** is present, those three tallies may be lower than what
   occurred
 - **Status indicator** — the channel's current lifecycle state
@@ -675,9 +679,22 @@ Each channel maintains and displays:
   interface explanation, and a successful send clears the interface fault;
   command faults clear only through their own successful command path
 
-Event history lives in the global Log pane. There is no separate clickable
-per-channel error log. A recovered channel can therefore have no current fault
-while its current-run Send outcomes and log counts still show earlier failures.
+**Diagnostics** (ADR-090) is one drop-down per channel, closed by default, as in
+Listener (listener ADR-104). Its header reads "Diagnostics", the count of each
+severity the channel's log keeps, "⚠ Cadence" or "⚠ Capacity" when that row of
+the card is at Warning or Fault, and the newest entry shortened to a phrase.
+Opened, it holds the card (Cadence, Capacity, their callouts, Timing & runtime
+details and Per-message timing), then the channel's log, newest first: each
+entry's local time of day, INFO, WARN or ERROR, and its message, a warning or
+an error led by ⚠. The Last completed run sits above the drop-down.
+
+A channel's log keeps the entries tagged with that channel: up to 500 of each
+severity, the oldest of a severity dropped first. An entry identical to the
+newest one is counted on it, as "(3 times)", instead of added. The log lasts
+across the channel's restarts within the session and goes when the channel is
+removed or another profile is loaded. A recovered channel can therefore have no
+current fault while its log and current-run Send outcomes still show earlier
+failures.
 
 ### 4.5 TCP Client
 
@@ -1251,8 +1268,8 @@ Logging uses the `tracing` facade with `tracing-subscriber` for dispatch. Log le
 
 Console and log-file lines are stamped with the computer's local time in ISO 8601
 form, with milliseconds and the offset from UTC, as in
-`2026-11-14T09:05:00.123-05:00` (ADR-067). The GUI's Log pane shows local time of
-day.
+`2026-11-14T09:05:00.123-05:00` (ADR-067). The GUI's Diagnostics show local time
+of day.
 
 #### Edge-triggered channel conditions
 
@@ -1353,28 +1370,37 @@ that the last write failed, with the error. The exit code is unchanged by it.
 
 #### GUI Logging
 
-The GUI includes a global **Log** pane for INFO, WARN, and ERROR events. It
-collects every event at Info and above, for the pane, the console and an enabled
-file alike; it has no level setting and no filter (ADR-089). It keeps the newest
-2,000 entries, all levels in one chronological history. The two bounded GUI
-destinations can independently omit an event if they cannot keep up.
+The GUI collects every event at Info and above, for the window, the console and
+an enabled file alike; it has no level setting and no filter (ADR-089). There
+is no Log pane (ADR-090):
 
-- **Clear** removes only the on-screen pane rows. Channel counts and saved files
-  are unchanged, as are the session's pane-loss and file-loss notices.
+- An entry tagged with a channel goes to that channel's **Diagnostics** (§4.4).
+- A warning or an error from Talker's core that names no channel, such as an
+  internal fault, which names none on purpose (ADR-054), goes to a strip under
+  the top bar, newest three shown, until **Dismiss**.
+- The window's own failures are shown where they happen: a profile that does
+  not load or save in a dialog, and the log file and its folder in strips under
+  the top bar (below).
+- Any other entry, such as "profile saved", is on the console and in the log
+  file only.
+
+**Log file** and **Open logs folder** sit in the top bar beside zoom and the theme
+button.
+
 - **Log file** is off at every launch and lasts only for the GUI session. Loading
   a profile cannot enable it. When enabled, it
   writes under the platform's local-data `talker/logs` directory with the
   `talker.log` prefix and starts a new file each day. That GUI destination is
-  fixed. **Open folder** creates it if needed and asks the desktop to open it on
+  fixed. **Open logs folder** creates it if needed and asks the desktop to open it on
   a separate helper thread; the action neither turns file logging on nor uses
   its file worker. A launch failure remains visible and may be retried. If the
-  platform cannot provide a local-data directory, file logging and Open folder
+  platform cannot provide a local-data directory, file logging and Open logs folder
   are unavailable.
 
-Events offered to the on-screen Log cross a bounded, non-blocking handoff. If it
+Events offered to the window cross a bounded, non-blocking handoff. If it
 fills, Talker keeps sending and shows a persistent, session-cumulative **log
-entries not shown** count. Those entries never enter the pane's retained history
-or its derived per-channel INFO/WARN/ERROR tallies, so the latter may be low.
+entries not shown** count in a strip under the top bar. Those entries never
+enter a channel's log or its INFO/WARN/ERROR tallies, so the latter may be low.
 The saved-file destination is independent: loss in one does not establish loss
 in the other. Pane processing is bounded per frame, so accepted backlog is
 carried across frames.
@@ -1382,7 +1408,8 @@ carried across frames.
 Opening, writing, flushing, and closing GUI log files belong to a dedicated file
 worker; neither the UI nor a channel's send thread waits for disk I/O. New file
 entries cross a bounded queue. If that queue fills, Talker keeps sending and
-shows a persistent, session-cumulative **log entries not saved** count. After
+shows a persistent, session-cumulative **log entries not saved** count in a
+strip under the top bar. After
 the entries queued ahead of a loss are written, the worker attempts to write a
 plain gap line for that loss directly in the saved output, saying when the first
 loss it covers happened (ADR-083). A marker is
@@ -1390,7 +1417,7 @@ best-effort: the same destination failure that loses entries can also prevent it
 from being written. Disabling or shutting down first drains accepted entries,
 then attempts a final gap line and flush.
 While the GUI remains open, failure to write either an entry or its gap line
-turns file logging off and leaves a Fault callout in the Log pane; the visible
+turns file logging off and leaves a strip under the top bar; the visible
 session count remains even when the file cannot record its gap. File-session
 boundaries prevent a late entry or loss from an earlier destination being
 assigned to a later one.

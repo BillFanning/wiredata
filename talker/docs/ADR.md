@@ -1212,7 +1212,8 @@ ADR-027; the remaining scope and measurement decisions of both stand. No profile
 
 **Status:** Accepted 2026-07-20. **Amended 2026-11-14:** this entry now states the
 card as it stands after ADR-044 and ADR-066, which it absorbs. It first described
-three rows and a status badge.
+three rows and a status badge. **Amended 2026-12-10:** the card sits inside the
+channel's Diagnostics drop-down (ADR-090).
 
 **Context:** The selected-channel header exposes exact delivery outcomes, cadence
 timing, timer policy, draft capacity, measured service estimates, throughput, and
@@ -1786,8 +1787,9 @@ open experiment, not a settled semantic.
 `220,80,80` to the palette's fault accent (then `fault_red`), and WARN/DEBUG/TRACE land on their
 nearest palette equivalents. That is the point: one fault colour (blue since ADR-049), one amber, one idle
 grey across both applications. `level_color` now takes `&Ui` rather than a
-`dark: bool`, since it reads both the palette and the theme's text color, and it
-is pinned in both themes by `log_severity_colors_come_from_the_shared_palette`.
+`dark: bool`, since it reads both the palette and the theme's text color, and a
+test pinned it in both themes. (The Log pane it coloured is gone; each channel's
+log is drawn by the shared `wiredata_ui::log_view`, ADR-090.)
 `tint` is pinned by `a_tinted_status_strip_follows_the_theme_from_one_accent`,
 which asserts the derived fill differs from both the accent and the panel, and
 differs between themes — the three ways a derived surface can be wrong.
@@ -3571,6 +3573,49 @@ unchanged. Where the log is shown is not decided here.
 
 **Consequences:** A profile with `level = "debug"` or `"trace"` is refused when
 it loads; no profiles are in use, and every sample says `info`.
+
+## ADR-090 — Diagnostics per channel, as in Listener
+
+**Status:** Accepted 2026-12-10. Follows listener ADR-104; amends ADR-041's
+placement of the card.
+
+**Context:** Talker showed each channel's Cadence/Capacity card at full height
+in the channel pane, and every channel's log in one Log panel across the bottom
+of the window, with its own Clear, history limit and loss callouts. Listener
+keeps each channel's diagnostics in a drop-down in that channel's pane
+(listener ADR-104). A reader moving between the two windows met two layouts for
+one idea, and Talker's took two blocks of room whether or not anything was
+wrong.
+
+**Decision:** Each channel has one **Diagnostics** drop-down, below the
+messages and above Output, closed by default. Its header names a card row at
+Warning or Fault; inside are the card, unchanged, and the channel's own log.
+The header and the log are drawn by `wiredata_ui::log_view`, which Listener
+uses too, so the two match by construction. A channel's log keeps up to 500
+entries of each severity, so a run of INFO cannot push out an ERROR, counts an
+entry identical to the newest one on it, and lasts across restarts within the
+session, as Listener's does. The Log panel goes. Log file and Open logs folder move
+to the top bar; the file, folder and loss notices become strips under it; a
+profile that does not load or save gets a dialog, as a refused Save did
+already.
+
+**Boundary:** Internal faults keep naming no channel (ADR-054), so they raise
+no count on a channel row. A warning or error from Talker's core that names no
+channel goes to a strip under the top bar until dismissed, so it is still seen.
+Other untagged entries are on the console and in the log file only. The status
+bar and the channel rows' "since Start" counts are unchanged.
+
+**Alternatives considered:**
+
+- **A slimmer bottom panel for program-wide entries:** kept a block Listener
+  does not have, for entries that are routine or already shown elsewhere.
+- **One 2,000-entry history per channel:** simpler, but a burst of INFO could
+  push out the one ERROR that mattered.
+
+**Consequences:** A channel with nothing wrong takes one line for its
+diagnostics. Entries about no channel and below Warning, such as "profile
+saved", are no longer on screen. Clear is gone; a channel's log is bounded and
+goes with the channel.
 
 ## Open questions
 

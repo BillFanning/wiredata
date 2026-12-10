@@ -426,21 +426,13 @@ impl ListenerApp {
     /// recording state, the diagnostics entries Notify and boundary-split
     /// recoveries write — not a firing list of its own.)
     fn show_diagnostics(&mut self, ui: &mut egui::Ui, id: ChannelId, status: ChannelStatus) {
-        // Diagnostics — only meaningful once there's a snapshot. Pull the
-        // data into owned locals before drawing.
-        struct DiagView {
-            headline_level: &'static str,
-            headline: String,
-            /// The headline's tone, or `None` before the first diagnostic.
-            headline_tone: Option<wiredata_ui::diagnostics::SignalTone>,
-            counts: (usize, usize, usize),
-            /// The full diagnostics log, chronological (oldest → newest) — the
-            /// per-snapshot cache from the view-model (an O(1) `Rc` clone per
-            /// frame; the flatten+sort happens once per poll, not per repaint).
-            entries: std::rc::Rc<Vec<crate::diagnostics::Diagnostic>>,
-            /// The card's rows marked ⚠, named in the header so a closed
-            /// drop-down still says so.
-            attention: Vec<(&'static str, wiredata_ui::diagnostics::SignalTone)>,
+        use wiredata_ui::log_view::{self, Counts, Severity};
+        fn severity(d: &crate::diagnostics::Diagnostic) -> Severity {
+            match d.severity {
+                DiagnosticSeverity::Event => Severity::Info,
+                DiagnosticSeverity::Warning => Severity::Warn,
+                DiagnosticSeverity::Error => Severity::Error,
+            }
         }
         let view = self.state.channel(id);
         let attention = view
@@ -452,6 +444,9 @@ impl ListenerApp {
         // fault (which never ran a pipeline) is retained by the runtime and served via a
         // minimal snapshot for the faulted channel. The snapshot is kept across stop/start
         // so a previous run's messages persist.
+        //
+        // `sorted_diagnostics` is chronological (oldest → newest), the per-snapshot
+        // cache from the view-model: an O(1) `Rc` clone per frame, sorted once per poll.
         let (entries, counts) = match view {
             Some(v) => {
                 let counts = v
@@ -459,146 +454,45 @@ impl ListenerApp {
                     .as_ref()
                     .map(|s| {
                         let d = &s.diagnostics;
-                        (d.events.len(), d.warnings.len(), d.errors.len())
+                        Counts {
+                            info: d.events.len(),
+                            warn: d.warnings.len(),
+                            error: d.errors.len(),
+                        }
                     })
-                    .unwrap_or((0, 0, 0));
+                    .unwrap_or_default();
                 (v.sorted_diagnostics.clone(), counts)
             }
-            None => (std::rc::Rc::new(Vec::new()), (0, 0, 0)),
+            None => (std::rc::Rc::new(Vec::new()), Counts::default()),
         };
-        // Always shown — an empty log renders a neutral "no diagnostics yet"
-        // headline so the section doesn't pop into existence on the first entry.
-        // The headline is the latest entry, so the newest diagnostic leads — a fresh
-        // INFO supersedes an older ERROR, and a just-recorded fault (newest) leads.
-        let (headline_level, headline, headline_tone) = match entries.last() {
-            Some(d) => {
-                use wiredata_ui::diagnostics::SignalTone;
-                let (level, tone) = match d.severity {
-                    // The headline already prints its level, so INFO is the
-                    // baseline the other two are read against: unmarked.
-                    DiagnosticSeverity::Event => ("INFO", SignalTone::Neutral),
-                    DiagnosticSeverity::Warning => ("WARN", SignalTone::Warning),
-                    DiagnosticSeverity::Error => ("ERROR", SignalTone::Fault),
-                };
-                (level, d.message.clone(), Some(tone))
-            }
-            None => ("", "no diagnostics yet".to_string(), None),
-        };
-        let dv = DiagView {
-            headline_level,
-            headline,
-            headline_tone,
-            counts,
-            entries,
-            attention,
-        };
-        {
-            // The diagnostics header is a single line: "Diagnostics (counts)  LEVEL phrase"
-            // — the live headline (chronologically latest diagnostic) sits to the right of
-            // the title and score, shortened to a clean phrase (headline_phrase) and
-            // truncated by egui if it still overflows the row. Single-line and a fixed
-            // height, so the collapsing header's layout stays stable across egui's two
-            // passes (a wrapping/variable-height header caused a repaint spin). The full
-            // untruncated text is in the expanded log below.
-            let headline = if dv.headline_level.is_empty() {
-                headline_phrase(&dv.headline)
-            } else {
-                format!("{}  {}", dv.headline_level, headline_phrase(&dv.headline))
-            };
-            let headline_tone = dv.headline_tone;
-            let diag_id = ui.make_persistent_id(("diagnostics", id));
-            egui::collapsing_header::CollapsingState::load_with_default_open(
-                ui.ctx(),
-                diag_id,
-                false,
-            )
+        // Always shown — an empty log reads "no diagnostics yet", so the section
+        // doesn't pop into existence on the first entry. The headline is the
+        // latest entry: a fresh INFO supersedes an older ERROR.
+        let diag_id = ui.make_persistent_id(("diagnostics", id));
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), diag_id, false)
             .show_header(ui, |ui| {
-                let (e, w, x) = dv.counts;
-                ui.label("Diagnostics");
-                ui.label(egui::RichText::new(format!("({e} info · {w} warn · {x} err)")).weak());
-                // A card row wanting attention, by name, so a closed
-                // drop-down does not hide it (ADR-104).
-                for (row, tone) in &dv.attention {
-                    let note = wiredata_ui::diagnostics::attention_text(ui, row, *tone, None);
-                    ui.label(note);
-                }
-                // The level's colour is on the ⚠, not the words (ADR-092).
-                let headline: egui::WidgetText = match headline_tone {
-                    Some(tone) => {
-                        wiredata_ui::diagnostics::attention_text(ui, &headline, tone, None).into()
-                    }
-                    None => egui::RichText::new(headline).weak().into(),
-                };
-                ui.add(egui::Label::new(headline).truncate());
+                let newest = entries.last().map(|d| (severity(d), d.message.as_str()));
+                log_view::header(ui, counts, &attention, newest);
             })
             .body(|ui| {
                 if let Some(view) = self.state.channel(id) {
                     diagnostics::show_receive_diagnostics_card(ui, id, status, view);
                     ui.add_space(6.0);
                 }
-                egui::ScrollArea::vertical()
-                    .id_salt("diag_log")
-                    .max_height(200.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        // Inside the scroll area (fixed height, auto_shrink off), the
-                        // available width is the stable wrap target — don't derive it from
-                        // `clip_rect`/`cursor`, which vary between egui's two layout passes
-                        // and were destabilizing the layout.
-                        let log_w = ui.available_width();
-                        ui.set_max_width(log_w);
-                        let zone = jiff::tz::TimeZone::system();
-                        for d in dv.entries.iter().rev() {
-                            // A warning or an error leads with a ⚠ in its
-                            // colour; the words are in the text colour (ADR-092).
-                            let (mark, color, level) = match d.severity {
-                                DiagnosticSeverity::Event => {
-                                    (None, ui.visuals().weak_text_color(), "INFO ")
-                                }
-                                DiagnosticSeverity::Warning => (
-                                    Some(palette(ui).warning),
-                                    ui.visuals().text_color(),
-                                    "WARN ",
-                                ),
-                                DiagnosticSeverity::Error => {
-                                    (Some(palette(ui).fault), ui.visuals().text_color(), "ERROR")
-                                }
-                            };
-                            // Local time of day; milliseconds are cut, never rounded.
-                            let dt =
-                                zone.to_datetime(crate::core::timing::to_timestamp(d.timestamp));
-                            let msg = &d.message;
-                            // Wrap long entries so the full message stays readable
-                            // (a plain colored_label was clipped at the pane edge).
-                            let font = egui::TextStyle::Body.resolve(ui.style());
-                            let format = |color| egui::text::TextFormat {
-                                font_id: font.clone(),
-                                color,
-                                ..egui::text::TextFormat::default()
-                            };
-                            let mut job = egui::text::LayoutJob::default();
-                            if let Some(mark) = mark {
-                                job.append("\u{26A0} ", 0.0, format(mark));
-                            }
-                            job.append(
-                                &format!(
-                                    "{:02}:{:02}:{:02}.{:03}  {level}  {msg}",
-                                    dt.hour(),
-                                    dt.minute(),
-                                    dt.second(),
-                                    dt.subsec_nanosecond() / 1_000_000
-                                ),
-                                0.0,
-                                format(color),
-                            );
-                            ui.add(egui::Label::new(job).wrap());
-                        }
-                        if dv.entries.is_empty() {
-                            ui.label(egui::RichText::new("no diagnostics yet").weak());
-                        }
-                    });
+                log_view::log_area(ui, "diag_log", entries.is_empty(), |ui| {
+                    let zone = jiff::tz::TimeZone::system();
+                    for d in entries.iter().rev() {
+                        let dt = zone.to_datetime(crate::core::timing::to_timestamp(d.timestamp));
+                        let time = log_view::time_of_day(
+                            dt.hour(),
+                            dt.minute(),
+                            dt.second(),
+                            dt.subsec_nanosecond(),
+                        );
+                        log_view::entry(ui, &time, severity(d), &d.message);
+                    }
+                });
             });
-        }
     }
 
     /// The left channel/control column: status, live rename, byte stats, and
@@ -1052,24 +946,6 @@ fn udp_bind_hint(udp: bool, error: Option<&str>) -> Option<&'static str> {
         .then_some(wiredata_ui::format::UDP_BIND_HINT)
 }
 
-fn headline_phrase(message: &str) -> String {
-    // First, drop a `→ target` tail (recording destinations etc.).
-    let head = message.split('→').next().unwrap_or(message).trim();
-    // Then drop an explanatory clause after the *second* `: ` (the first `: ` is the
-    // "<name>: <kind>" separator we want to keep) or after a ` — ` dash.
-    let mut cut = head.len();
-    if let Some(dash) = head.find(" — ") {
-        cut = cut.min(dash);
-    }
-    // Keep the first "<name>: <kind>" but trim a second ": <detail>".
-    if let Some(first_colon) = head.find(": ") {
-        if let Some(rel) = head[first_colon + 2..].find(": ") {
-            cut = cut.min(first_colon + 2 + rel);
-        }
-    }
-    head[..cut].trim_end().to_string()
-}
-
 /// The facts line under a running recording's header (§56.2); nothing when it
 /// is not running. Hovering shows the full path of the file being written.
 fn show_recording_facts(ui: &mut egui::Ui, status: Option<&crate::runtime::RecordingStatus>) {
@@ -1193,8 +1069,8 @@ fn port_problem_changed(seen: &mut Option<(ChannelId, bool)>, id: ChannelId, sho
 #[cfg(test)]
 mod tests {
     use super::{
-        headline_phrase, port_problem_changed, problem_text, udp_bind_hint, unbroken_facts,
-        FINAL_SNAPSHOT_TOOLTIP, THROUGHPUT_TOOLTIP,
+        port_problem_changed, problem_text, udp_bind_hint, unbroken_facts, FINAL_SNAPSHOT_TOOLTIP,
+        THROUGHPUT_TOOLTIP,
     };
     use crate::core::ChannelId;
     use crate::transport::serial::open_error_prefix;
@@ -1269,31 +1145,6 @@ mod tests {
         assert_eq!(udp_bind_hint(true, Some("read failed")), None);
         assert_eq!(udp_bind_hint(true, None), None);
         assert_eq!(udp_bind_hint(false, Some(&refused)), None, "not UDP");
-    }
-
-    #[test]
-    fn headline_phrase_cuts_at_natural_boundaries() {
-        // `→ target` is dropped (recording destination).
-        assert_eq!(
-            headline_phrase("Raw recording started → C:\\Users\\me\\Desktop\\poop"),
-            "Raw recording started"
-        );
-        // A second `: detail` (the OS reason) is dropped; the "<name>: <kind>" is kept.
-        assert_eq!(
-            headline_phrase(
-                "UDP_Channel3: failed to bind interface: Only one usage of each socket \
-                 address (os error 10048)"
-            ),
-            "UDP_Channel3: failed to bind interface"
-        );
-        // A ` — ` explanatory clause is dropped.
-        assert_eq!(
-            headline_phrase("recording could not start — check the destination"),
-            "recording could not start"
-        );
-        // No boundary → the whole (trimmed) message is kept (egui ellipsizes if needed).
-        assert_eq!(headline_phrase("connected"), "connected");
-        assert_eq!(headline_phrase("  spaced  "), "spaced");
     }
 
     #[test]

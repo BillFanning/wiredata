@@ -1,3 +1,4 @@
+mod channel_log;
 mod channels;
 mod detail;
 mod diagnostics;
@@ -13,9 +14,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::Context as _;
-use egui::{Align, Layout, ScrollArea};
+
 use wiredata_telemetry::RollingRate;
-use wiredata_ui::diagnostics::{attention_callout, SignalTone};
+use wiredata_ui::diagnostics::{attention_label, SignalTone};
+use wiredata_ui::log_view::Severity;
 use wiredata_ui::selection;
 
 use crate::core::{
@@ -187,17 +189,14 @@ fn dialog_folder(open_profile: Option<&Path>, profile_dir: Option<&Path>) -> Opt
         .or(profile_dir)
         .map(Path::to_path_buf)
 }
-/// Bounded handoff from tracing call sites to the on-screen Log pane. A full
+
+/// Bounded handoff from tracing call sites to the channels' Diagnostics. A full
 /// queue never blocks application work and is reported through `GuiLogHealth`.
 const GUI_LOG_QUEUE_CAP: usize = 512;
-/// Maximum log entries formatted into pane rows in one frame. Producers can
+/// Maximum log entries taken into the channels' logs in one frame. Producers can
 /// refill the bounded queue while it is being drained, so the queue bound alone
 /// would not bound UI-thread work.
 const GUI_LOG_DRAIN_PER_FRAME: usize = GUI_LOG_QUEUE_CAP;
-/// One chronological, all-severity history backs the GUI Log pane. Visibility
-/// switches filter this retained set; they do not reserve per-level capacity.
-const LOG_HISTORY_CAP: usize = 2_000;
-
 /// All-or-none draft → profile conversion, **index-preserving**: any channel
 /// or message that cannot convert aborts the whole flush with human-readable
 /// reasons, so `profile.channels[i]` always corresponds to `conn_drafts[i]`.
@@ -573,10 +572,13 @@ struct TalkerApp {
     /// [`TalkerSupervisor::telemetry`] when rendering.
     sup: TalkerSupervisor,
     log_rx: crossbeam_channel::Receiver<LogEvent>,
-    /// Buffered log lines paired with their level. The level (not a
-    /// baked colour) is stored so the log re-colours live when the
-    /// theme is toggled — see [`level_color`].
-    log_lines: Vec<(String, tracing::Level)>,
+    /// Each channel's own log, keyed by its stable id like `log_counts`,
+    /// shown in its Diagnostics drop-down (ADR-090). Unlike the counts it
+    /// lasts across the channel's restarts.
+    channel_logs: HashMap<ChannelId, channel_log::ChannelLog>,
+    /// Warnings and errors that name no channel, from Talker's core, for the
+    /// notice strip under the top bar until dismissed (ADR-090).
+    program_notices: channel_log::ChannelLog,
     /// Per-channel GUI view state — Output buffer, acknowledged warnings, and
     /// rate estimator — indexed by slot position. One vector rather than one
     /// per field, so no lifecycle path can update some and forget the rest;
@@ -675,12 +677,6 @@ impl LogCounts {
             // remains in the global log and must not inflate the INFO badge.
             tracing::Level::DEBUG | tracing::Level::TRACE => {}
         }
-    }
-}
-
-fn trim_log_history(lines: &mut Vec<(String, tracing::Level)>) {
-    if lines.len() > LOG_HISTORY_CAP {
-        lines.drain(..lines.len() - LOG_HISTORY_CAP);
     }
 }
 
@@ -814,7 +810,8 @@ impl TalkerApp {
             message_analysis: Vec::new(),
             sup,
             log_rx,
-            log_lines: Vec::new(),
+            channel_logs: HashMap::new(),
+            program_notices: channel_log::ChannelLog::default(),
             views: Vec::new(),
             last_title: String::new(),
             serial_ports: None,
@@ -983,6 +980,7 @@ impl TalkerApp {
                 // Fresh slots minted fresh ids, so old entries are unreachable
                 // — clear rather than leak them.
                 self.log_counts.clear();
+                self.channel_logs.clear();
                 self.confirm_remove = None;
                 self.selected = if n > 0 { Some(0) } else { None };
                 self.profile = profile;
@@ -991,7 +989,10 @@ impl TalkerApp {
                 self.dirty = false;
                 tracing::info!("profile '{}' loaded", self.profile.name);
             }
-            Err(e) => tracing::error!("load failed: {e:#}"),
+            Err(e) => {
+                tracing::error!("load failed: {e:#}");
+                profile_failed("Profile not loaded", &e);
+            }
         }
     }
 
@@ -1043,6 +1044,7 @@ impl TalkerApp {
         self.sup.resize_slots(0);
         self.views.clear();
         self.log_counts.clear();
+        self.channel_logs.clear();
         self.confirm_remove = None;
         self.selected = None;
         tracing::info!("new profile");
@@ -1138,7 +1140,10 @@ impl TalkerApp {
                 self.dirty = false;
                 tracing::info!("profile '{}' saved", self.profile.name);
             }
-            Err(e) => tracing::error!("save failed: {e:#}"),
+            Err(e) => {
+                tracing::error!("save failed: {e:#}");
+                profile_failed("Profile not saved", &e);
+            }
         }
     }
 
@@ -1339,18 +1344,27 @@ impl TalkerApp {
                 let c = self.log_counts.entry(id).or_default();
                 c.record(event.level);
             }
-            // Milliseconds are cut, never rounded.
-            let ts = format!(
-                "{:02}:{:02}:{:02}.{:03}",
-                event.timestamp.hour(),
-                event.timestamp.minute(),
-                event.timestamp.second(),
-                event.timestamp.subsec_nanosecond() / 1_000_000
-            );
-            let line = format!("[{ts}] [{:<5}] {}", event.level, event.message);
-            self.log_lines.push((line, event.level));
+            // An entry about a channel goes into that channel's log. One that
+            // names no channel is on the console and in the log file; a
+            // warning or error among them also goes to the notice strip, so
+            // an internal fault, which names no channel on purpose (ADR-054),
+            // is still seen (ADR-090).
+            let Some(severity) = channel_log::severity(event.level) else {
+                continue;
+            };
+            match event.channel {
+                Some(id) => self.channel_logs.entry(id).or_default().record(
+                    severity,
+                    event.timestamp,
+                    event.message,
+                ),
+                None if is_program_notice(&event.target, severity) => {
+                    self.program_notices
+                        .record(severity, event.timestamp, event.message);
+                }
+                None => {}
+            }
         }
-        trim_log_history(&mut self.log_lines);
         if !self.log_rx.is_empty() {
             // Entries already waiting before `frame_started` have no pending
             // wake of their own. Keep this frame bounded, then immediately
@@ -1445,7 +1459,8 @@ impl eframe::App for TalkerApp {
                     line(egui::Color32::WHITE).show(ui, |ui| {
                         self.show_top_bar(ui);
                         self.show_status_bar(ui);
-                        self.show_log_panel(ui);
+                        self.show_log_banners(ui);
+                        self.show_program_notices(ui);
                         // Master–detail (spec §3.2): the channel list on the left
                         // (or its collapsed status strip), the selected channel's
                         // detail pane in the centre.
@@ -1503,19 +1518,38 @@ impl eframe::App for TalkerApp {
     }
 }
 
+/// Whether an entry that names no channel goes to the notice strip: a
+/// warning or an error from Talker's core. The window's own failures are left
+/// out, since each is shown where it happens: a dialog for a profile, a banner
+/// for the log file and its folder.
+fn is_program_notice(target: &str, severity: Severity) -> bool {
+    severity != Severity::Info && !target.starts_with("talker::gui")
+}
+
+/// A profile that could not be loaded or written, said in a dialog as a
+/// refused Save is: these entries belong to no channel, so no Diagnostics
+/// would show them (ADR-090).
+fn profile_failed(title: &str, error: &anyhow::Error) {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(title)
+        .set_description(format!("{error:#}"))
+        .show();
+}
+
 // ── Panel renderers ───────────────────────────────────────────────────────────
 
 /// The status bar's Errors hover: the same count as each channel row's.
 const STATUS_ERRORS_HOVER: Hover = Hover::new(
     "Log entries at the Error level, from every channel since it last started.\n\n\
-     These are the err counts on the channel rows, added up. The Log pane lists them.",
+     These are the err counts on the channel rows, added up. Each channel's Diagnostics lists them.",
 );
 
 /// The status bar's Warnings hover: the same count as each channel row's.
 const STATUS_WARNINGS_HOVER: Hover = Hover::new(
     "Log entries at the Warning level, from every channel since it last started.\n\n\
      These are the warn counts on the channel rows, added up. A send or an open that \
-     failed and is being retried is a warning. The Log pane lists them.",
+     failed and is being retried is a warning. Each channel's Diagnostics lists them.",
 );
 
 impl TalkerApp {
@@ -1544,6 +1578,10 @@ impl TalkerApp {
                 // Theme toggle — the shared button (same storage key as
                 // listener, so the two apps read and behave identically).
                 wiredata_ui::style::theme_toggle_button(ui, &mut self.dark_mode);
+                ui.separator();
+                // Program-wide, like zoom and theme: there is no Log panel to
+                // hold them any more (ADR-090).
+                self.show_log_file_controls(ui);
             });
             ui.add_space(4.0);
         });
@@ -1666,231 +1704,224 @@ impl TalkerApp {
         }
     }
 
-    fn show_log_panel(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::bottom("log_panel")
-            .resizable(true)
-            .default_size(190.0)
-            .show_inside(ui, |ui| {
-                let file_failure = match &self.file_log_state {
-                    FileLogState::Failed(error) => Some(error.clone()),
-                    _ => None,
-                };
-                let folder_failure = match &self.log_folder_state {
-                    LogFolderState::Failed(error) => Some(error.clone()),
-                    LogFolderState::Idle | LogFolderState::Opening => None,
-                };
-                let file_dropped = self.file_log.dropped_events();
-                let pane_dropped = self.gui_log_health.dropped_events();
-
-                ui.horizontal(|ui| {
-                    ui.strong("Log");
-                    ui.separator();
-
-                    let pending = matches!(
-                        self.file_log_state,
-                        FileLogState::Enabling | FileLogState::Disabling
-                    );
-                    let mut file_enabled = matches!(
-                        self.file_log_state,
-                        FileLogState::Enabling | FileLogState::Enabled { .. }
-                    );
-                    let file_available = self.file_log_config.is_some();
-                    let response = ui.add_enabled(
-                        file_available && !pending,
-                        egui::Checkbox::new(&mut file_enabled, "Log file"),
-                    );
-                    let mut file_hint = Hover::from(match &self.file_log_state {
-                        FileLogState::Enabled { directory, prefix } => format!(
-                            "Saving logs in {}.\n\n\
+    /// The Log file box and Open logs folder, in the top bar beside zoom and
+    /// theme (ADR-090).
+    fn show_log_file_controls(&mut self, ui: &mut egui::Ui) {
+        let file_dropped = self.file_log.dropped_events();
+        let pending = matches!(
+            self.file_log_state,
+            FileLogState::Enabling | FileLogState::Disabling
+        );
+        let mut file_enabled = matches!(
+            self.file_log_state,
+            FileLogState::Enabling | FileLogState::Enabled { .. }
+        );
+        let file_available = self.file_log_config.is_some();
+        let response = ui.add_enabled(
+            file_available && !pending,
+            egui::Checkbox::new(&mut file_enabled, "Log file"),
+        );
+        let mut file_hint = Hover::from(match &self.file_log_state {
+            FileLogState::Enabled { directory, prefix } => format!(
+                "Saving logs in {}.\n\n\
                              Files begin with {prefix}, and a new file starts each day. Old log \
                              files are not deleted automatically.\n\n\
                              The folder cannot be changed in this window. File logging stays on \
                              only until Talker closes.",
-                            directory.display()
-                        ),
-                        FileLogState::Enabling => "Starting file logging…".to_owned(),
-                        FileLogState::Disabling => "Finishing the current log file…".to_owned(),
-                        FileLogState::Failed(error) => match &self.file_log_config {
-                            Some(config) => format!(
-                                "File logging is off: {error}.\n\n\
+                directory.display()
+            ),
+            FileLogState::Enabling => "Starting file logging…".to_owned(),
+            FileLogState::Disabling => "Finishing the current log file…".to_owned(),
+            FileLogState::Failed(error) => match &self.file_log_config {
+                Some(config) => format!(
+                    "File logging is off: {error}.\n\n\
                                  Select Log file to try again. Talker saves logs in {}; that \
                                  folder cannot be changed in this window, and old log files are \
                                  not deleted automatically.",
-                                config.directory.display()
-                            ),
-                            None => format!("File logging is off: {error}."),
-                        },
-                        FileLogState::Disabled => match &self.file_log_config {
-                            Some(config) => format!(
-                                "Saves logs in {}.\n\n\
+                    config.directory.display()
+                ),
+                None => format!("File logging is off: {error}."),
+            },
+            FileLogState::Disabled => match &self.file_log_config {
+                Some(config) => format!(
+                    "Saves logs in {}.\n\n\
                                  Files begin with {}, and a new file starts each day. Old log \
                                  files are not deleted automatically.\n\n\
                                  The folder cannot be changed in this window. File logging is off \
                                  each time Talker opens, and profiles do not turn it on.",
-                                config.directory.display(),
-                                config.prefix
-                            ),
-                            None => "File logging is unavailable: this computer has no local \
+                    config.directory.display(),
+                    config.prefix
+                ),
+                None => "File logging is unavailable: this computer has no local \
                                      data folder for it."
-                                .to_owned(),
-                        },
-                    });
-                    if file_dropped > 0 {
-                        file_hint = file_hint.with_paragraph(&format!(
-                            "{file_dropped} log entries were not saved this session because \
+                    .to_owned(),
+            },
+        });
+        if file_dropped > 0 {
+            file_hint = file_hint.with_paragraph(&format!(
+                "{file_dropped} log entries were not saved this session because \
                              saving could not keep up. As long as file logging stays available, \
                              the saved logs mark the gap once saving catches up or file logging \
                              stops."
-                        ));
-                    }
-                    response.clone().on_hover(&file_hint);
-                    if response.changed() {
-                        let result = if file_enabled {
-                            self.file_log_config
-                                .clone()
-                                .context("no default file-log directory is available")
-                                .and_then(|config| self.file_log.enable(config))
-                        } else {
-                            self.file_log.disable()
-                        };
-                        if let Err(error) = result {
-                            tracing::error!("file log change failed: {error:#}");
-                        }
-                    }
-                    ui.separator();
-
-                    let opening_folder = matches!(self.log_folder_state, LogFolderState::Opening);
-                    let folder_button = ui
-                        .add_enabled(
-                            file_available && !opening_folder,
-                            egui::Button::new(if opening_folder {
-                                "Opening folder…"
-                            } else {
-                                "Open folder"
-                            }),
-                        )
-                        .on_hover(&Hover::from(match &self.file_log_config {
-                            Some(config) => format!(
-                                "Opens {}, creating it if needed.\n\n\
+            ));
+        }
+        response.clone().on_hover(&file_hint);
+        if response.changed() {
+            let result = if file_enabled {
+                self.file_log_config
+                    .clone()
+                    .context("no default file-log directory is available")
+                    .and_then(|config| self.file_log.enable(config))
+            } else {
+                self.file_log.disable()
+            };
+            if let Err(error) = result {
+                tracing::error!("file log change failed: {error:#}");
+            }
+        }
+        let opening_folder = matches!(self.log_folder_state, LogFolderState::Opening);
+        let folder_button = ui
+            .add_enabled(
+                file_available && !opening_folder,
+                egui::Button::new(if opening_folder {
+                    "Opening logs folder…"
+                } else {
+                    "Open logs folder"
+                }),
+            )
+            .on_hover(&Hover::from(match &self.file_log_config {
+                Some(config) => format!(
+                    "Opens {}, creating it if needed.\n\n\
                                  This does not turn on file logging.",
-                                config.directory.display()
-                            ),
-                            None => "No local log folder is available on this computer.".to_owned(),
-                        }));
-                    if folder_button.clicked() {
-                        if let Some(config) = &self.file_log_config {
-                            if self.log_folder.open(config.directory.clone()) {
-                                // Preserve the accepted edge locally. A fast
-                                // retry can otherwise go Failed -> Opening ->
-                                // the same Failed value between two frames,
-                                // making the click appear to do nothing.
-                                self.log_folder_state = LogFolderState::Opening;
-                            }
-                        }
-                    }
+                    config.directory.display()
+                ),
+                None => "No local log folder is available on this computer.".to_owned(),
+            }));
+        if folder_button.clicked() {
+            if let Some(config) = &self.file_log_config {
+                if self.log_folder.open(config.directory.clone()) {
+                    // Preserve the accepted edge locally. A fast
+                    // retry can otherwise go Failed -> Opening ->
+                    // the same Failed value between two frames,
+                    // making the click appear to do nothing.
+                    self.log_folder_state = LogFolderState::Opening;
+                }
+            }
+        }
+    }
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .small_button("Clear")
-                            .on_hover(&Hover::new(
-                                "Clears the on-screen log.\n\n\
-                                 Channel counts, saved log files and notices about lost entries \
-                                 are not changed.",
-                            ))
-                            .clicked()
-                        {
-                            self.log_lines.clear();
+    /// Warnings and errors from Talker's core that name no channel: an
+    /// internal fault (ADR-054), or a rare platform failure. They had the Log
+    /// panel; now they have this strip until dismissed (ADR-090). The newest
+    /// three are shown; the console and log file keep them all.
+    fn show_program_notices(&mut self, ui: &mut egui::Ui) {
+        if self.program_notices.is_empty() {
+            return;
+        }
+        let entries: Vec<(Severity, String)> = self
+            .program_notices
+            .newest_first()
+            .into_iter()
+            .map(|entry| (entry.severity, entry.text()))
+            .collect();
+        let mut dismissed = false;
+        egui::Panel::top("program_notices")
+            .resizable(false)
+            .show_inside(ui, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    dismissed = ui
+                        .small_button("Dismiss")
+                        .on_hover_text("Hide these until Talker reports another.")
+                        .clicked();
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        for (severity, text) in entries.iter().take(3) {
+                            attention_label(ui, text, severity.tone());
+                        }
+                        if entries.len() > 3 {
+                            ui.weak(format!(
+                                "and {} more; the console and the log file hold them all",
+                                entries.len() - 3
+                            ));
                         }
                     });
                 });
-                ui.weak("keeps newest 2,000 entries").on_hover(&Hover::new(
-                    "The pane keeps the newest 2,000 entries.\n\n\
-                     Info, Warn and Error share one history, in time order.",
-                ));
+            });
+        if dismissed {
+            self.program_notices = channel_log::ChannelLog::default();
+        }
+    }
+
+    /// Program-wide logging problems, as a strip under the top bar, as
+    /// Listener shows its own (ADR-090). Each lasts while it is true: a file
+    /// that is off until Log file is selected again, entries lost this
+    /// session, a folder that did not open until Open logs folder is tried again.
+    fn show_log_banners(&mut self, ui: &mut egui::Ui) {
+        let file_failure = match &self.file_log_state {
+            FileLogState::Failed(error) => Some(error.clone()),
+            _ => None,
+        };
+        let folder_failure = match &self.log_folder_state {
+            LogFolderState::Failed(error) => Some(error.clone()),
+            LogFolderState::Idle | LogFolderState::Opening => None,
+        };
+        let file_dropped = self.file_log.dropped_events();
+        let pane_dropped = self.gui_log_health.dropped_events();
+        if file_failure.is_none()
+            && folder_failure.is_none()
+            && file_dropped == 0
+            && pane_dropped == 0
+        {
+            return;
+        }
+        egui::Panel::top("log_notices")
+            .resizable(false)
+            .show_inside(ui, |ui| {
                 if let Some(error) = file_failure {
                     let hover = Hover::from(format!(
                         "The log file is off: {error}.\n\n\
                          Select Log file to try again."
                     ))
                     .layout(ui.style());
-                    attention_callout(
-                        ui,
-                        "file_log_unavailable",
-                        "File unavailable",
-                        SignalTone::Fault,
-                        hover,
-                    );
+                    let text = format!("File logging is off: {error}.");
+                    attention_label(ui, &text, SignalTone::Fault).on_hover_text(hover);
                 }
                 if file_dropped > 0 {
                     let hover = Hover::new(
                         "Talker produced log entries faster than they could be saved.\n\n\
                          As long as file logging stays available, the saved logs say how many \
                          are missing once saving catches up or file logging stops.\n\n\
-                         Sending carried on without waiting. The on-screen log is collected \
-                         separately.",
+                         Sending carried on without waiting. Each channel's Diagnostics is \
+                         collected separately.",
                     )
                     .layout(ui.style());
-                    attention_callout(
-                        ui,
-                        "file_log_entries_not_saved",
-                        format!("{file_dropped} log entries not saved this session"),
-                        SignalTone::Fault,
-                        hover,
-                    );
+                    let text =
+                        format!("{file_dropped} log entries were not saved to the log file this session.");
+                    attention_label(ui, &text, SignalTone::Fault).on_hover_text(hover);
                 }
                 if pane_dropped > 0 {
                     let hover = Hover::new(
-                        "The on-screen log could not keep up, so these entries are missing from \
-                         it.\n\n\
+                        "The window could not keep up, so these entries are missing from the \
+                         channels' Diagnostics.\n\n\
                          The Info, Warn and Error counts on each channel may be lower than what \
                          happened.\n\n\
                          Sending carried on without waiting. Saved log files are collected \
                          separately.",
                     )
                     .layout(ui.style());
-                    attention_callout(
-                        ui,
-                        "pane_log_entries_not_shown",
-                        format!("{pane_dropped} log entries not shown this session"),
-                        SignalTone::Fault,
-                        hover,
+                    let text = format!(
+                        "{pane_dropped} log entries were not shown in the channels' Diagnostics this session."
                     );
+                    attention_label(ui, &text, SignalTone::Fault).on_hover_text(hover);
                 }
                 if let Some(error) = folder_failure {
                     let hover = Hover::from(format!(
                         "The log folder could not be created or opened: {error}.\n\n\
-                         Select Open folder to try again."
+                         Select Open logs folder to try again."
                     ))
                     .layout(ui.style());
-                    attention_callout(
-                        ui,
-                        "log_folder_unavailable",
-                        "Log folder did not open",
-                        SignalTone::Fault,
-                        hover,
-                    );
+                    let text = format!("The log folder did not open: {error}.");
+                    attention_label(ui, &text, SignalTone::Fault).on_hover_text(hover);
                 }
-                ui.separator();
-                // Virtualize: `show_rows` lays out only the visible rows
-                // instead of all (up to 2,000) lines every repaint. Rows must be uniform height for virtualization, so
-                // long lines truncate (hover shows the full text) rather than
-                // wrap.
-                let visible: Vec<(&str, tracing::Level)> = self
-                    .log_lines
-                    .iter()
-                    .map(|(line, level)| (line.as_str(), *level))
-                    .collect();
-                let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .auto_shrink([false, false])
-                    .show_rows(ui, row_h, visible.len(), |ui, range| {
-                        for &(line, level) in &visible[range] {
-                            ui.add(egui::Label::new(log_line(ui, line, level)).truncate())
-                                .on_hover_text(line);
-                        }
-                    });
             });
     }
 
@@ -1978,6 +2009,7 @@ impl TalkerApp {
             // tallies stay keyed to their own ids, untouched by the shift.
             if let Some(id) = self.sup.channel_id(i) {
                 self.log_counts.remove(&id);
+                self.channel_logs.remove(&id);
             }
             // The supervisor stops the runner and parks it in its orphan
             // bucket (reaped by poll — never joined on the UI thread).
@@ -2034,46 +2066,6 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     });
 }
 
-/// Log-line colour for `level`, adapted to the active theme.
-///
-/// ERROR / WARN keep saturated reds/ambers that read on either
-/// background. INFO follows the theme's body text. DEBUG / TRACE are
-/// muted greys, lightened on dark and darkened on light so they
-/// stay legible and still read as "less important than INFO".
-/// One log line as the pane draws it. An ERROR or WARN line leads with a ⚠
-/// in its level's colour, and its words are in the text colour: the whole line
-/// in red or amber was too faint to read, and told the level by colour
-/// (ADR-085). The ⚠ is at text size, not enlarged like other status glyphs, so
-/// every row keeps the one height the pane's virtual scrolling needs. Below
-/// INFO the line recedes; INFO is the baseline the others are read against.
-fn log_line(ui: &egui::Ui, line: &str, level: tracing::Level) -> egui::text::LayoutJob {
-    let palette = wiredata_ui::palette::active(ui);
-    let font = egui::TextStyle::Monospace.resolve(ui.style());
-    let format = |color| egui::text::TextFormat {
-        font_id: font.clone(),
-        color,
-        ..egui::text::TextFormat::default()
-    };
-    let mark = match level {
-        // The same red as every other "something is wrong" in both apps.
-        tracing::Level::ERROR => Some(palette.fault),
-        tracing::Level::WARN => Some(palette.warning),
-        _ => None,
-    };
-    let words = match level {
-        // DEBUG and TRACE share one faded colour: every line prints its level,
-        // so the word tells them apart.
-        tracing::Level::DEBUG | tracing::Level::TRACE => ui.visuals().weak_text_color(),
-        _ => ui.visuals().text_color(),
-    };
-    let mut job = egui::text::LayoutJob::default();
-    if let Some(mark) = mark {
-        job.append("\u{26A0} ", 0.0, format(mark));
-    }
-    job.append(line, 0.0, format(words));
-    job
-}
-
 /// How the drafts differ from what a running channel was `started` with:
 /// the interface, and the messages or Timing mode (see `detect_drift`).
 fn drift_from(
@@ -2105,6 +2097,19 @@ fn restarts_for_edit(phase: crate::core::supervisor::ChannelPhase, can_start: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_core_warnings_and_errors_reach_the_notice_strip() {
+        assert!(is_program_notice(
+            "talker::core::supervisor",
+            Severity::Warn
+        ));
+        assert!(is_program_notice("talker::core::runner", Severity::Error));
+        assert!(!is_program_notice("talker::core::runner", Severity::Info));
+        // Shown where they happen: a dialog or a banner.
+        assert!(!is_program_notice("talker::gui", Severity::Error));
+        assert!(!is_program_notice("talker::gui::placement", Severity::Warn));
+    }
 
     /// ADR-080 correction: only a channel started but not open restarts for
     /// an edit, and only when its drafts would start.
@@ -2140,65 +2145,6 @@ mod tests {
         assert_eq!(counts.info, 1);
         assert_eq!(counts.warn, 1);
         assert_eq!(counts.error, 1);
-    }
-
-    #[test]
-    fn log_history_keeps_the_newest_entries_of_every_level_together() {
-        let mut lines = vec![("old error".to_owned(), tracing::Level::ERROR)];
-        lines.extend(
-            (0..LOG_HISTORY_CAP).map(|index| (format!("info {index}"), tracing::Level::INFO)),
-        );
-
-        trim_log_history(&mut lines);
-
-        assert_eq!(lines.len(), LOG_HISTORY_CAP);
-        assert!(
-            lines
-                .iter()
-                .all(|(_, level)| *level == tracing::Level::INFO),
-            "one chronological history: newer entries evict an older error"
-        );
-    }
-
-    /// Log severities come from the shared palette, in both themes, on the
-    /// mark and never on the words.
-    ///
-    /// They used to be six hardcoded literals, so "error" in the log panel was a
-    /// different red from "faulted" everywhere else. INFO is the exception by
-    /// design: it is the baseline the other levels are read against, so it takes
-    /// the theme's body colour and no accent at all.
-    #[test]
-    fn log_severity_colors_come_from_the_shared_palette() {
-        for dark in [false, true] {
-            let ctx = egui::Context::default();
-            ctx.set_theme(if dark {
-                egui::ThemePreference::Dark
-            } else {
-                egui::ThemePreference::Light
-            });
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let palette = wiredata_ui::palette::active(ui);
-                // ERROR and WARN: the ⚠ carries the level's colour, the words
-                // the text colour (ADR-085).
-                for (level, mark) in [
-                    (tracing::Level::ERROR, palette.fault),
-                    (tracing::Level::WARN, palette.warning),
-                ] {
-                    let job = log_line(ui, "line", level);
-                    assert_eq!(job.sections.len(), 2);
-                    assert_eq!(job.sections[0].format.color, mark);
-                    assert_eq!(job.sections[1].format.color, ui.visuals().text_color());
-                }
-                let info = log_line(ui, "line", tracing::Level::INFO);
-                assert_eq!(info.sections.len(), 1, "INFO is the baseline, unmarked");
-                assert_eq!(info.sections[0].format.color, ui.visuals().text_color());
-                // Below INFO the theme supplies the emphasis, not the palette.
-                for below in [tracing::Level::DEBUG, tracing::Level::TRACE] {
-                    let job = log_line(ui, "line", below);
-                    assert_eq!(job.sections[0].format.color, ui.visuals().weak_text_color());
-                }
-            });
-        }
     }
 
     /// A tinted surface is derived from the panel behind it, so one accent

@@ -184,6 +184,7 @@ Ten crates in a Cargo workspace:
   apps (talker ADR-016 / listener ADR-019): the bundled font stack + assets, the named
   color palette (`LIGHT`/`DARK`), the base widget visuals for both themes, shared style
   tweaks, identical decision-card chrome (talker ADR-041 / listener ADR-033), the
+  Diagnostics drop-down's header and log (talker ADR-090 / listener ADR-104), the
   hover-text format (talker ADR-065), the invalid-field outline, the window's
   saved placement (talker ADR-084), pure formatting helpers, and the serial
   port's two settings lines, over neutral values each app maps its own types to
