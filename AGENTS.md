@@ -160,226 +160,61 @@ run `rustup update stable` if the build rejects your toolchain.
 
 ### Workspace layout
 
-Ten crates in a Cargo workspace:
+Each crate's scope and its boundary are decided in the ADR named beside it;
+read that before changing what a crate owns.
 
-- **`nmea0183/`** — library crate; no dependency on `talker` or `listener`; intended for
-  independent crates.io publication. Handles NMEA 0183 sentence construction, parsing,
-  checksum, talker IDs, proprietary sentences (`$PRDID`, `$PASHR`, arbitrary `$P`), and
-  AIS sentences (`!AIVDM`/`!AIVDO` with 6-bit payload armoring). `talker` constructs
-  outgoing NMEA through it. `listener` dropped decoding in v2.0 (ADR-010) and v2.2
-  reacquired the crate only to construct presentation-only ZDA Mark annotations
-  (listener ADR-025); received bytes remain opaque.
-- **`talker/`** — library plus a thin binary (ADR-014). Sends/schedules data out over
-  serial and network interfaces. All application logic lives in `core/`; `cli/` and
-  `gui/` are thin interface layers that contain no business logic. `main.rs` only
-  dispatches; `lib.rs` exports the modules so `core`'s API is unit-testable and the
-  default dead-code lint stays active.
-- **`listener/`** — receives byte-oriented data **streams** from serial and network
-  sources (the inbound counterpart to `talker`). v2.0 is stream-only (ADR-010): it
-  displays/records the verbatim byte stream with no decoding. Its `nmea0183` use is
-  construction-only for ZDA presentation annotations (ADR-025).
-  Single crate with modular internals (listener ADR-004 / spec §127); `lib.rs` + thin
-  `main.rs`, same shape as `talker`.
-- **`wiredata-ui/`** — internal (`publish = false`) shared GUI **chrome** for the two
-  apps (talker ADR-016 / listener ADR-019): the bundled font stack + assets, the named
-  color palette (`LIGHT`/`DARK`), the base widget visuals for both themes, shared style
-  tweaks, identical decision-card chrome (talker ADR-041 / listener ADR-033), the
-  Diagnostics drop-down's header and log (talker ADR-090 / listener ADR-104), the
-  hover-text format (talker ADR-065), the invalid-field outline, the window's
-  saved placement (talker ADR-084), pure formatting helpers, and the serial
-  port's two settings lines, over neutral values each app maps its own types to
-  (talker ADR-071 / listener ADR-074). Depends **only on `egui`** — never on `talker`, `listener`,
-  `eframe`, or any runtime crate. A piece belongs here only if it is purely
-  presentational, identical across both apps, and egui-only; app-specific widgets,
-  layouts, and view-models stay in the apps.
-  Its `diagnostics` module is the **sole authority on the shared readout
-  vocabulary** — how both apps name a measurement's state, and the conventions
-  that go with it. Read it before adding a telemetry readout to either app, so
-  the two panels keep describing the same state the same way, and change it
-  there rather than restating any of it here.
-- **`wiredata-timing/`** — internal (`publish = false`) shared process-timing policy.
-  It owns the refcounted Windows 1 ms timer-resolution guard and the one-time
-  minimized-window throttling opt-out used by both applications. It is a narrow
-  platform boundary, not a general shared runtime or scheduling crate; non-Windows
-  calls preserve the same RAII shape but make no timer-resolution request.
-- **`wiredata-telemetry/`** — internal (`publish = false`) shared bounded telemetry
-  primitives. It owns the fixed duration-histogram buckets, the ten-segment recent
-  window and the five-second rolling-rate meter (`RollingRate`) used by both
-  applications. Measurement boundaries, aggregate report types,
-  timer policy, chunk-shape telemetry, retention, and presentation stay in their apps.
-- **`wiredata-log/`** — internal (`publish = false`) shared bounded log-file worker
-  (talker ADR-061). It owns the worker thread behind a bounded, non-blocking handoff,
-  loss counting and gap lines, visible open/write failure, and daily rotation.
-  It never deletes a log file (talker ADR-069). What is logged, levels, formatting,
-  the folder and prefix, and presentation stay in their apps.
-- **`wiredata-stop/`** — internal (`publish = false`) OS stop requests for both CLIs
-  (listener ADR-049). It catches Windows logoff and shutdown through a hidden
-  window, since these binaries load `user32.dll`, and holds a Windows console
-  close, logoff or shutdown until the app says its graceful stop has finished.
-  Its `tokio` feature adds one async stream of every request, Ctrl-C and SIGTERM
-  included (listener); without it, a plain callback serves talker. The graceful
-  stop, its time limits and its output stay in the apps.
-- **`wiredata-cli/`** — internal (`publish = false`), dependency-free unattended-run
-  reporting for both CLIs (listener ADR-050): the channel health tracker behind the
-  WARNING, reminder, recovery and summary lines, generic over the channel id, and
-  the exit-code rule. Retry policy, stop limits, I/O and what each app adds to the
-  summary stay in the apps.
-- **`wiredata-soak/`** — internal (`publish = false`) soak harness for listener
-  (listener ADR-051): `soak-gen` sends sequence-numbered 64-byte datagrams, and
-  `soak-verify` checks the `.raw` files and event log listener wrote against what
-  was sent. Test tooling only; neither app uses it.
-- **`assets/icons/`** — not a crate: the three programs' icons and
-  `make_icons.py`, the Pillow script that draws them (listener ADR-085).
-  Change an icon in the script and run it; the build only reads its output.
-- **`fuzz/`** — not a workspace member: cargo-fuzz targets for the NMEA parsers,
-  both profile loaders and listener's renderer and matcher, in a workspace of
-  their own so the main one stays on stable and outside `cargo deny`. The
-  Nightly workflow runs them; a crash becomes a regression test in its crate.
-- **`evidence/`** — not a crate: review records kept as they stood (see "What
-  goes where"). `core_redesign_evidence.txt` is the ledger of past defects the
-  core redesign tests against, beside the parallel design `core_redesign.md`
-  and `core_redesign_dispositions.md`, which says how each record is tested.
-  `core_redesign_step3/` holds the approved contract for step 3, the
-  recorder; start with its README. `step3_comparison_codex/` is the
-  bake-off comparison that chose step 3's implementation; start with its
-  report. `core_redesign_step4/` holds the approved contract for step 4, the
-  listener channel lifecycle, and the record of its bake-off; start with its
-  README.
+- **`nmea0183/`** — pure, publishable NMEA 0183 library (sentences, checksum,
+  proprietary, AIS). Imports no application crate (`anyhow`, `eframe`, `clap`,
+  `tokio`). `talker` builds outgoing NMEA with it; `listener` only builds ZDA
+  Mark annotations (listener ADR-025) and never decodes (ADR-010).
+- **`talker/`** — sends scheduled data over serial and UDP. Library plus thin
+  binary (ADR-014): logic in `core/`, `cli/` and `gui/` are thin layers.
+- **`listener/`** — receives byte streams from serial and UDP, displays and
+  records them verbatim, with no decoding (ADR-010). Same shape as `talker`
+  (listener ADR-004).
+- **`wiredata-ui/`** — shared GUI chrome, depends only on `egui` (talker
+  ADR-016 / listener ADR-019). A piece belongs here only if it is purely
+  presentational, identical in both apps, and egui-only. Its `diagnostics`
+  module is the sole authority on the shared readout vocabulary: read it
+  before adding a telemetry readout to either app.
+- **`wiredata-timing/`** — the Windows 1 ms timer guard and throttling opt-out,
+  nothing more (talker ADR-038/039).
+- **`wiredata-telemetry/`** — duration histogram, recent window and
+  `RollingRate`; measurement policy stays in the apps.
+- **`wiredata-log/`** — the bounded log-file worker (talker ADR-061). Never
+  deletes a file (ADR-069); never depends on the apps or GUI crates.
+- **`wiredata-stop/`** — OS stop requests for both CLIs (listener ADR-049).
+- **`wiredata-cli/`** — unattended-run health lines and the exit-code rule
+  (listener ADR-050); no dependencies, no I/O.
+- **`wiredata-soak/`** — soak harness for listener (listener ADR-051); never
+  depends on the apps, so a shared fault cannot hide.
+- **`assets/icons/`** — the icons and `make_icons.py` that draws them
+  (listener ADR-085); change the script, not the output.
+- **`fuzz/`** — cargo-fuzz targets in their own workspace, run nightly; a crash
+  becomes a regression test in its crate.
+- **`evidence/`** — review records kept as they stood (see "What goes where").
+  Each folder's README says where to start.
 
-```
-talker/src/
-├── main.rs          # thin shim: dispatches to CLI or GUI based on args
-├── lib.rs           # pub mod cli; pub mod core; pub mod gui;
-├── cli/             # clap argument parsing; calls into core
-├── gui/             # egui/eframe UI; calls into core
-└── core/
-    ├── channel/     # serial and UDP unicast/broadcast/multicast interfaces
-    ├── message/     # payload formats, encoding, code pages, byte markers, timestamps, checksums
-    ├── scheduler/   # priority-queue schedule: per-message send intervals
-    ├── profile/     # TOML load/save, schema v3 (clean break — no migration)
-    └── logging/     # tracing-subscriber setup; GUI status pane layer
-```
+### Cross-crate rules
 
-### Threading / runtime model
-
-The two binaries deliberately reach **opposite** runtime conclusions, each fitting its
-I/O shape (see talker ADR-002 vs listener ADR-001):
-
-- **`talker` — no async runtime.** Three thread roles, `crossbeam-channel` as the only
-  IPC:
-
-  | Thread | Owns |
-  |--------|------|
-  | UI thread | egui/eframe event loop; never blocks, never does I/O |
-  | Talker thread (one per channel) | channel interface handle; scheduler; send loop |
-  | Logger thread | receives events via a crossbeam channel; writes to file and/or stdout |
-
-  Each talker thread has a dedicated pair of crossbeam channels with the UI (commands
-  down, status up). Interface handles are never shared across threads.
-
-- **`listener` — Tokio hybrid.** Tokio owns orchestration (commands, cancellation,
-  bounded queues, fan-out, async network I/O, shutdown); continuous blocking serial
-  receive loops run on dedicated OS threads that hand data to the async side through
-  bounded `tokio::sync::mpsc` channels. See listener spec §97.
-
-### Key design rules (cross-crate)
-
-- `nmea0183` must not import application-level crates (`anyhow`, `eframe`, `clap`,
-  `tokio`, etc.). It stays a pure, publishable library.
-- `wiredata-ui` imports only `egui`. It must never depend on `talker`, `listener`,
-  `eframe`, or runtime crates — chrome only (talker ADR-016 / listener ADR-019).
-- `wiredata-timing` owns only cross-application OS timing mechanics. Cadence,
-  scheduling, telemetry policy, and application configuration remain in their apps.
-- `wiredata-telemetry` owns only the dependency-free duration histogram and bounded
-  recent-window engine. Application measurement boundaries, aggregate telemetry
-  types, and runtime/configuration policy remain in `talker` and `listener`.
-- `wiredata-log` owns only the log-file mechanism. It must never depend on `talker`,
-  `listener` or GUI crates, and it deletes no files at all.
-- `wiredata-stop` owns only receiving OS stop requests. It depends on
-  `windows-sys` on Windows and on Tokio only behind its `tokio` feature, never on
-  `talker`, `listener` or GUI crates.
-- `wiredata-cli` owns only the health bookkeeping and the exit-code rule. It has no
-  dependencies and does no I/O.
-- `wiredata-soak` never depends on `talker` or `listener`: it reads their output as
-  an operator would, so a fault cannot hide in code the two share.
-- UI threads never perform I/O and never block.
-- `cli/` and `gui/` are thin layers; business logic lives in `core/` (or the equivalent
-  internal modules).
-- `core::channel` (talker) manages a **collection** of channels from day one — there is
-  no single-channel shortcut to refactor away later.
-- Prefer passing shared config by value through channels over `Mutex` where avoidable.
-- **Times are local unless they say UTC** (talker ADR-067). A time of day is the
-  computer's local time unless a format defines it as UTC, the user chose a
-  labelled UTC option, or the feature's name says UTC. Anything written to a
-  file, a log or the wire carries its zone (an ISO 8601 offset, or `Z`).
-  Durations and timeouts use the monotonic clock. A zone's sign follows the
-  format that owns the field: ISO 8601 everywhere, NMEA inside NMEA fields.
-
-### Error handling
-
-- `nmea0183` uses `thiserror` → typed `NmeaError` enum. Add `#[non_exhaustive]` before
-  crates.io publication.
-- `talker` and `listener` use `anyhow` → wrap with `.context()` for user-facing
-  messages. Never panic in production code paths.
-- The `NmeaError`→`anyhow::Error` conversion happens at the crate boundary via `?`.
-
-### Profiles (talker)
-
-- Format: TOML via `serde` + `toml = "1"` (OQ-2 resolved — the 1.x API is sufficient).
-- Every profile struct field gets `#[serde(default)]`, so additive schema changes need
-  no migration code.
-- Header field `version: u32` — current schema is **3** (`CURRENT_VERSION` in
-  `core::profile`; ADR-057). `Profile::load` refuses any profile whose version differs:
-  a newer version is unsupported, and an older one is rejected with a "recreate the
-  profile" error. This is a deliberate clean break — there is no `migration` module
-  (ADR-013 update). Unknown keys and a missing `version` are refused too (ADR-062).
-- An NMEA payload is stored as plain strings (`PayloadConfig::Nmea { talker,
-  sentence_type, fields }`), not `nmea0183` types; the `nmea0183` dependency does not
-  enable the `serde` feature (OQ-3 resolved).
-- Profiles are CLI/GUI compatible. GUI-only state (window geometry, recent profiles)
-  is stored separately by `eframe`'s built-in persistence.
-- Profile enums use `#[non_exhaustive]`.
-
-### NMEA 0183 (`nmea0183` crate)
-
-- NMEA XOR checksum is implemented inline (trivial byte fold) — no `crc` crate dependency.
-- `talker` uses the `crc` crate for general checksums (CRC-8, CRC-16/KERMIT,
-  CRC-16/MODBUS, CRC-32, XOR). MODBUS is appended low byte first (ADR-057).
-- `TalkerId` and sentence type enums have a `Custom(String)` variant for non-standard IDs.
-- `ProprietarySentence` has named variants (`Prdid`, `Pashr`) and a `Raw` variant.
-  `$PRDID` does **not** include a checksum by convention. `$PASHR` field 10 (GNSS
-  quality) is exposed as raw `u8` — Trimble and Novatel define the values differently.
-- AIS sentences (`!AIVDM`/`!AIVDO`) use `!` as the start character and the `AI` talker
-  ID. `AisSentence` builds and parses them; `armor`/`unarmor` handle the 6-bit ASCII
-  payload encoding. AIS is a `nmea0183` library capability only — it is **not** a
-  `talker` message format (spec §5.1 lists five formats, none of them AIS).
-- Serde derives on all public types are gated behind
-  `#[cfg_attr(feature = "serde", derive(...))]`.
-
-### Message formats (`talker` `core::message`)
-
-A channel owns one or more messages; each message has a payload format, an optional
-prepended timestamp, and an optional appended checksum. `PayloadConfig` variants
-(spec §5.1):
-
-- `RawHex` — arbitrary bytes as a hex string (spaces and hyphens stripped).
-- `Utf8` / `Ascii` — text. `Ascii` carries a `CodePage` (CP437, Windows-1252, Mac OS
-  Roman, ISO-8859-1 — hand-written tables, ADR-015).
-- `Utf16` — text with a `ByteOrder` (`BigEndian` default | `LittleEndian`) and an
-  optional BOM.
-- `Nmea` — a sentence built through the `nmea0183` crate.
-
-`Utf8`/`Ascii` text may carry non-printable bytes as inline `‹XX›` markers (U+2039, two
-hex digits, U+203A — spec §5.3); `core::message::marker` splits marker-aware text and
-`compile()` expands the markers into raw bytes. Static payloads are encoded once;
-the timestamp and optional live NMEA time/date fields are rendered per send.
-
-### Logging
-
-`tracing` facade + `tracing-subscriber`. The GUI status pane is a
-`tracing_subscriber::Layer` that forwards events to the UI thread via `crossbeam-channel`.
-File log rotation is `wiredata-log`'s own, on local time boundaries (talker
-ADR-061); `tracing-appender` supplies only the console's non-blocking writer.
+- **Runtimes differ on purpose** (talker ADR-002, listener ADR-001): talker has
+  no async runtime — a thread per channel and `crossbeam-channel`; listener is
+  a Tokio hybrid with blocking serial reads on their own threads (listener
+  spec §97).
+- UI threads never perform I/O and never block. Business logic lives in
+  `core/` (or the equivalent), never in `cli/` or `gui/`.
+- Prefer passing config by value through channels over a `Mutex`.
+- **Times are local unless they say UTC** (talker ADR-067). Anything written to
+  a file, a log or the wire carries its zone. Durations use the monotonic
+  clock. A zone's sign follows the format that owns the field.
+- **Errors:** `nmea0183` uses `thiserror` (`NmeaError`); the apps use `anyhow`
+  with `.context()` and never panic in production paths.
+- **Talker profiles** are TOML, schema `CURRENT_VERSION` in `core::profile`;
+  every field `#[serde(default)]`; a different version, an unknown key or a
+  missing `version` is refused, with no migration (ADR-057, ADR-062). Profile
+  enums are `#[non_exhaustive]`.
+- Message formats, NMEA conventions and logging are in the talker and
+  nmea0183 specs; read them there rather than here.
 
 ---
 
