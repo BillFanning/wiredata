@@ -268,21 +268,16 @@ impl RawFileRecorder {
         timestamps: bool,
         keep: &Keep,
     ) -> Result<Self, RecordError> {
-        // A begin that fails leaves both files as it found them (ADR-101).
-        // The index opens first, so if it cannot, the `.raw` is untouched.
-        // It is truncated only once the `.raw` has opened, and if the `.raw`
-        // cannot open, an index this begin created is removed.
+        // A begin that fails before its `.raw` opens leaves both files as it
+        // found them (ADR-101). The index opens first, so if it cannot, the
+        // `.raw` is untouched. It is changed, truncated or repaired, only once
+        // the `.raw` has opened, and if the `.raw` cannot open, an index this
+        // begin created is removed.
         let index = sidecar_path(path);
         let mut open_note = None;
         let mut sidecar = None;
         let mut created = false;
         if timestamps {
-            // Appending continues an index an interrupted run may have left
-            // damaged; repair it against the `.raw` first (§57). Repair
-            // removes only lines that were already wrong.
-            if policy == OverwritePolicy::AppendIfExists {
-                open_note = repair_index(&index, path, INDEX_REPAIR_WINDOW, keep).await?;
-            }
             let (file, made) = physical::open_sidecar(&index, policy, keep).await?;
             sidecar = Some(file);
             created = made;
@@ -306,6 +301,14 @@ impl RawFileRecorder {
             .filter(|_| policy == OverwritePolicy::Overwrite)
         {
             sidecar.truncate().await?;
+        }
+        if timestamps && !created && policy == OverwritePolicy::AppendIfExists {
+            // Appending continues an index an interrupted run may have left
+            // damaged; repair it against the `.raw` (§57), which opening for
+            // append did not change. Repair removes only lines that were
+            // already wrong. The index is open for append, so its writes still
+            // land at its new end.
+            open_note = repair_index(&index, path, INDEX_REPAIR_WINDOW, keep).await?;
         }
         if !timestamps {
             // An index from an earlier run with timestamps on (§57): an
@@ -922,12 +925,13 @@ mod tests {
         cleanup(&path);
     }
 
-    /// ADR-101: an append whose `.raw` cannot open leaves a whole index as
-    /// it was. (Repair runs first, but a whole index has nothing to repair.)
+    /// ADR-101: an append whose `.raw` cannot open leaves the index as it
+    /// was, even one with a damaged end that the append would have repaired.
     #[tokio::test]
-    async fn a_failed_append_leaves_a_whole_index_as_it_was() {
+    async fn a_failed_append_leaves_the_index_as_it_was() {
         let path = unopenable_raw("append-keeps-index");
-        std::fs::write(sidecar_path(&path), b"").unwrap();
+        let damaged = b"0,1\nnot an entry";
+        std::fs::write(sidecar_path(&path), damaged).unwrap();
         let result = RawFileRecorder::open(
             &path,
             OverwritePolicy::AppendIfExists,
@@ -940,7 +944,7 @@ mod tests {
             sidecar_path(&path).exists(),
             "an index that was there before the begin stays"
         );
-        assert_eq!(std::fs::read(sidecar_path(&path)).unwrap(), b"");
+        assert_eq!(std::fs::read(sidecar_path(&path)).unwrap(), damaged);
         cleanup(&path);
     }
 

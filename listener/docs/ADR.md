@@ -3749,7 +3749,10 @@ when a damaged line shows where that tail began (LT-5).
   open.** It is opened without truncating. Only once the `.raw` has opened
   does an overwrite truncate it. If the `.raw` fails, an index this begin
   created is removed, and one that was already there is left as it was.
-  Append's repair still runs first; it removes only lines already wrong.
+  Append's repair also waits for the `.raw` to open, which opening for
+  append does not change; it removes only lines already wrong. (Corrected
+  2026-12-11: the repair ran first, so a begin whose `.raw` then failed had
+  still cut a damaged index. Codex found it.)
 - **A segment number is taken by its `.raw` or its `.raw.idx`.** The removal
   above can fail for the same reason the `.raw` did, so numbering does not
   rely on it.
