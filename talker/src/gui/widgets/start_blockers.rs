@@ -158,6 +158,9 @@ pub(in crate::gui) enum Field {
     Hex(usize),
     NmeaTalker(usize),
     NmeaSentence(usize),
+    /// A UTF-8, ASCII or UTF-16 message's text: a malformed ‹XX› marker, or
+    /// anything else that stops the text compiling.
+    Text(usize),
 }
 
 impl From<ChannelField> for Field {
@@ -419,8 +422,15 @@ fn message_blockers(
         _ => {}
     }
     if !any {
+        // A text payload's compile error is about its text, so it names the
+        // text box (ADR-087); an NMEA sentence's spans several boxes.
+        let text = matches!(
+            entry.payload_kind,
+            PayloadKind::Utf8 | PayloadKind::Ascii | PayloadKind::Utf16
+        )
+        .then_some(Field::Text(idx));
         match (&analysis.config, &analysis.validation_error) {
-            (Some(_), Some(error)) => sink(None, &|| format!("Message {n}: {error}"))?,
+            (Some(_), Some(error)) => sink(text, &|| format!("Message {n}: {error}"))?,
             (Some(_), None) => {}
             (None, _) => sink(None, &|| {
                 format!("Message {n}: configuration is incomplete or invalid")
@@ -695,7 +705,7 @@ mod tests {
     }
 
     /// A message's own boxes are outlined with the words Start gives for
-    /// them, and a whole message that does not compile names no box.
+    /// them, and a text that does not compile outlines the text box.
     #[test]
     fn a_message_box_is_refused_with_the_reasons_words() {
         let entry = ScheduleDraft {
@@ -724,7 +734,13 @@ mod tests {
             ..ScheduleDraft::default()
         };
         let analysis = MessageDraftAnalysis::build(&marker);
-        assert_eq!(message_refusals(0, &marker, &analysis).len(), 0);
+        let refused = message_refusals(0, &marker, &analysis);
+        assert_eq!(refused.len(), 1);
+        assert!(
+            refused.get(Field::Text(0)).is_some(),
+            "{:?}",
+            refused.iter().collect::<Vec<_>>()
+        );
     }
 
     /// A channel that can start outlines nothing.

@@ -3496,8 +3496,12 @@ core checks every box that reads beside an accepted value in place of each
 box that does not, so its refusals do not wait for the rest of the draft.
 
 **Boundary:** The exception while typing is the only one: nothing records
-whether a box was submitted. A message's text is not outlined; a malformed
-‹XX› marker in it is given only as a reason. The exception lives in the
+whether a box was submitted. A UTF-8, ASCII or UTF-16 message's text that
+does not compile, such as one with a malformed ‹XX› marker, names its text
+box. An NMEA sentence that does not compile names no box, since its fields
+are checked together. (Corrected 2026-12-11: this said a message's text was
+not outlined, which left a refused value in an unmarked box, against the
+consequence below; Codex's review found it.) The exception lives in the
 shared outline (`wiredata_ui::field`), so both apps apply it the same way;
 what counts as refused stays with each app.
 

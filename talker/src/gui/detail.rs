@@ -1460,9 +1460,9 @@ fn show_payload_fields(
 ) -> bool {
     match entry.payload_kind {
         PayloadKind::Hex => show_hex_payload(ui, entry, refused),
-        PayloadKind::Utf8 => show_utf8_payload(ui, entry),
-        PayloadKind::Utf16 => show_utf16_payload(ui, entry),
-        PayloadKind::Ascii => show_ascii_payload(ui, entry, analysis),
+        PayloadKind::Utf8 => show_utf8_payload(ui, entry, refused),
+        PayloadKind::Utf16 => show_utf16_payload(ui, entry, refused),
+        PayloadKind::Ascii => show_ascii_payload(ui, entry, analysis, refused),
         PayloadKind::Nmea => show_nmea_payload(ui, entry, refused),
     }
 }
@@ -1509,18 +1509,34 @@ fn show_hex_payload(
     response.changed()
 }
 
-fn show_utf8_payload(ui: &mut egui::Ui, entry: &mut ScheduleDraft) -> bool {
+/// A message's text box, outlined while Start refuses its text (ADR-087).
+fn refused_text(
+    ui: &mut egui::Ui,
+    refused: &MessageRefused,
+    add: impl FnOnce(&mut egui::Ui) -> egui::Response,
+) -> egui::Response {
+    let bad = refused.refused.get(Field::Text(refused.idx));
+    red_bordered(ui, bad.is_some(), bad.as_deref().unwrap_or_default(), add)
+}
+
+fn show_utf8_payload(
+    ui: &mut egui::Ui,
+    entry: &mut ScheduleDraft,
+    refused: &MessageRefused,
+) -> bool {
     let row_height = message_editor_max_height(ui, &entry.utf8_text);
     top_aligned_grid_cell(ui, row_height, |ui| ui.label("Text"));
     let changed = top_aligned_grid_cell(ui, row_height, |ui| {
-        let edited = marker_aware_text_edit(
-            ui,
-            &mut entry.utf8_text,
-            "payload_utf8",
-            None,
-            300.0,
-            "Unicode text",
-        )
+        let edited = refused_text(ui, refused, |ui| {
+            marker_aware_text_edit(
+                ui,
+                &mut entry.utf8_text,
+                "payload_utf8",
+                None,
+                300.0,
+                "Unicode text",
+            )
+        })
         .changed();
         let inserted = show_insert_byte_button(
             ui,
@@ -1534,7 +1550,11 @@ fn show_utf8_payload(ui: &mut egui::Ui, entry: &mut ScheduleDraft) -> bool {
     changed
 }
 
-fn show_utf16_payload(ui: &mut egui::Ui, entry: &mut ScheduleDraft) -> bool {
+fn show_utf16_payload(
+    ui: &mut egui::Ui,
+    entry: &mut ScheduleDraft,
+    refused: &MessageRefused,
+) -> bool {
     let row_height = message_editor_max_height(ui, &entry.utf16_text);
     top_aligned_grid_cell(ui, row_height, |ui| ui.label("Text"));
     let text_changed = top_aligned_grid_cell(ui, row_height, |ui| {
@@ -1546,14 +1566,16 @@ fn show_utf16_payload(ui: &mut egui::Ui, entry: &mut ScheduleDraft) -> bool {
         //         Code Unit inserts marker pairs with byte order
         //         applied.
         let mut changed = if entry.utf16_allow_raw_bytes {
-            let edited = marker_aware_text_edit(
-                ui,
-                &mut entry.utf16_text,
-                "payload_utf16",
-                None,
-                300.0,
-                "Unicode text",
-            )
+            let edited = refused_text(ui, refused, |ui| {
+                marker_aware_text_edit(
+                    ui,
+                    &mut entry.utf16_text,
+                    "payload_utf16",
+                    None,
+                    300.0,
+                    "Unicode text",
+                )
+            })
             .changed();
             let inserted = show_insert_byte_button(
                 ui,
@@ -1563,13 +1585,15 @@ fn show_utf16_payload(ui: &mut egui::Ui, entry: &mut ScheduleDraft) -> bool {
             );
             edited || inserted
         } else {
-            plain_text_edit_with_cursor(
-                ui,
-                &mut entry.utf16_text,
-                "payload_utf16",
-                300.0,
-                "Unicode text",
-            )
+            refused_text(ui, refused, |ui| {
+                plain_text_edit_with_cursor(
+                    ui,
+                    &mut entry.utf16_text,
+                    "payload_utf16",
+                    300.0,
+                    "Unicode text",
+                )
+            })
             .changed()
         };
         changed |= show_insert_unit_button(
@@ -1616,18 +1640,22 @@ fn show_ascii_payload(
     ui: &mut egui::Ui,
     entry: &mut ScheduleDraft,
     analysis: Option<&MessageDraftAnalysis>,
+    refused: &MessageRefused,
 ) -> bool {
     let row_height = message_editor_max_height(ui, &entry.ascii_text);
     top_aligned_grid_cell(ui, row_height, |ui| ui.label("Text"));
     let text_changed = top_aligned_grid_cell(ui, row_height, |ui| {
-        let edited = marker_aware_text_edit(
-            ui,
-            &mut entry.ascii_text,
-            "payload_ascii",
-            Some(entry.ascii_code_page),
-            300.0,
-            "text",
-        )
+        let code_page = entry.ascii_code_page;
+        let edited = refused_text(ui, refused, |ui| {
+            marker_aware_text_edit(
+                ui,
+                &mut entry.ascii_text,
+                "payload_ascii",
+                Some(code_page),
+                300.0,
+                "text",
+            )
+        })
         .changed();
         let inserted = show_insert_byte_button(
             ui,
