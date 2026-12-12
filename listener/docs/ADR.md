@@ -3461,8 +3461,8 @@ projects failed members into its existing channel error presentation.
 
 ## ADR-095 — One lifecycle authority per Channel, with work that outlives its waiter
 
-**Status:** Proposed 2026-12-05 (core redesign step 4, entry C, with ideas
-from entry A).
+**Status:** Accepted 2026-12-12. Proposed 2026-12-05 (core redesign step 4,
+entry C, with ideas from entry A).
 
 **Context:** A Channel's lifecycle was spread over a stored state, a fault
 flag, the handle's presence and the driver's flags. A Stop during a slow open
@@ -3510,7 +3510,7 @@ includes Starting Channels.
 
 ## ADR-096 — Stop has a lane of its own, and commands are ordered by when they were sent
 
-**Status:** Proposed 2026-12-05.
+**Status:** Accepted 2026-12-12. Proposed 2026-12-05.
 
 **Context:** A full command queue could refuse a Stop, and a Stop waited
 behind Starts queued before it.
@@ -3551,7 +3551,8 @@ would let results pile up without limit.
 
 ## ADR-097 — A recorder file call holds its recording's lock until it returns
 
-**Status:** Proposed 2026-12-05; revised 2026-12-06 for run reservations.
+**Status:** Accepted 2026-12-12. Proposed 2026-12-05; revised 2026-12-06 for
+run reservations.
 
 **Context:** Recordings held their destination lock as a plain `std::fs::File`
 beside a `tokio::fs` writer. A cancelled recorder task closed the lock at once
@@ -3580,8 +3581,9 @@ write one file, and its stuck writes keep their run's units taken.
 
 ## ADR-098 — Blocked work is a fixed total, reserved per run
 
-**Status:** Proposed 2026-12-06. Replaces the first design (a count of opens,
-drains and file calls against an admission limit), which Codex's review
+**Status:** Accepted 2026-12-12. Proposed 2026-12-06. Replaces the first
+design (a count of opens, drains and file calls against an admission limit),
+which Codex's review
 (2103Z, 2323Z) showed bounded only what was admitted, not what could be
 running.
 
@@ -3639,9 +3641,9 @@ Channels at once.
 
 ## ADR-099 — An automatic reconnect is admitted after it drains the faulted run
 
-**Status:** Proposed 2026-12-06. Amends ADR-098's admission for reconnects,
-after Codex's return review found that a faulted run that filled the pool
-could not be replaced.
+**Status:** Accepted 2026-12-12. Proposed 2026-12-06. Amends ADR-098's
+admission for reconnects, after Codex's return review found that a faulted
+run that filled the pool could not be replaced.
 
 **Context:** ADR-098 reserves a run's units when its open is admitted. A
 reconnect was admitted before its task drained the faulted run. That run
