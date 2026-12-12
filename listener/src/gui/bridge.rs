@@ -27,7 +27,7 @@ use crate::runtime::lifecycle::Deadline;
 use crate::runtime::listener::{Landing, StartTicket};
 use crate::runtime::{
     ChannelSnapshot, ChannelStats, DrainedStop, Listener, OrchestratorError, PipelineCapacities,
-    ReconnectAttempt, StreamDelta,
+    ReconnectAttempt, StreamDelta, ViewMark,
 };
 use crate::transport::udp::UdpMode;
 use crate::transport::SerialControlLines;
@@ -47,10 +47,34 @@ const POLL_ROUND_LIMIT: Duration = crate::runtime::channel::POLL_ROUND_LIMIT;
 /// surface, ADR-006). 5 Hz is responsive without busy-polling.
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(200);
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct StreamPollCursor {
     generation: Option<u64>,
     offset: u64,
+    /// The Marks the last delta the GUI took held. A caught-up delta returns
+    /// the Marks placed at the end of the stream every time, so this tells a
+    /// Mark placed while the stream is quiet, such as a quiet-time rule's,
+    /// from one already sent.
+    marks: Vec<ViewMark>,
+}
+
+impl StreamPollCursor {
+    /// Whether `delta` holds anything the GUI has not taken: bytes, a new
+    /// run, or a Mark it was not sent.
+    fn wants(&self, delta: &StreamDelta) -> bool {
+        Some(delta.generation) != self.generation
+            || !delta.bytes.is_empty()
+            || delta.marks.iter().any(|m| !self.marks.contains(m))
+    }
+
+    /// The cursor once the GUI has taken `delta`.
+    fn past(delta: &StreamDelta) -> Self {
+        Self {
+            generation: Some(delta.generation),
+            offset: delta.end_offset,
+            marks: delta.marks.clone(),
+        }
+    }
 }
 
 /// A command from the GUI to the runtime — the GUI's on-the-wire command form, which
@@ -2322,7 +2346,7 @@ impl Driver {
         if !linemon.open || linemon.waiting.is_some() {
             return;
         }
-        let (id, cursor) = (linemon.id, linemon.cursor);
+        let (id, cursor) = (linemon.id, linemon.cursor.clone());
         if let Some(snap) = self.listener.snapshot(id).await {
             self.push(UiUpdate::Linemon(LinemonUpdate::Snapshot(Box::new(snap))));
         }
@@ -2331,17 +2355,12 @@ impl Driver {
             self.push(UiUpdate::Linemon(LinemonUpdate::ControlLines(lines)));
         }
         if let Some(delta) = self.listener.stream_delta(id, cursor.offset).await {
-            let end = delta.end_offset;
-            let generation = delta.generation;
-            let needs_update = Some(generation) != cursor.generation || !delta.bytes.is_empty();
-            let advance = !needs_update
+            let next = StreamPollCursor::past(&delta);
+            let advance = !cursor.wants(&delta)
                 || self.push(UiUpdate::Linemon(LinemonUpdate::Stream(Box::new(delta))));
             if advance {
                 if let Some(linemon) = self.linemon.as_mut() {
-                    linemon.cursor = StreamPollCursor {
-                        generation: Some(generation),
-                        offset: end,
-                    };
+                    linemon.cursor = next;
                 }
             }
         }
@@ -2375,28 +2394,21 @@ impl Driver {
 
     /// Incremental live stream (§87, ADR-009): fetch only the bytes new since
     /// the Channel's cursor, so we never re-ship the whole scrollback. A
-    /// "caught up" empty delta is a no-op (just advance past it). For a
-    /// non-empty delta, advance the cursor ONLY if the push was accepted — if
-    /// the bounded update channel was full and dropped it, keep the cursor so
-    /// the next poll re-fetches those bytes instead of skipping them.
+    /// "caught up" delta with nothing new is a no-op (just advance past it).
+    /// A delta with new bytes, a new run, or a Mark placed while the stream
+    /// was quiet goes to the GUI, and the cursor advances ONLY if the push was
+    /// accepted — if the bounded update channel was full and dropped it, keep
+    /// the cursor so the next poll re-fetches it instead of skipping it.
     async fn poll_stream(&mut self, id: ChannelId) {
-        let cursor = self.stream_cursors.get(&id).copied().unwrap_or_default();
+        let cursor = self.stream_cursors.get(&id).cloned().unwrap_or_default();
         if let Some(delta) = self.listener.stream_delta(id, cursor.offset).await {
-            let end = delta.end_offset;
-            let generation = delta.generation;
-            // Empty caught-up deltas normally stay off the UI channel. A new
-            // generation is different: forward even an empty window so a
-            // restart clears stale bytes when no new data has arrived yet.
-            let needs_update = Some(generation) != cursor.generation || !delta.bytes.is_empty();
-            let advance = !needs_update || self.push(UiUpdate::StreamDelta(id, Box::new(delta)));
+            // A new generation goes even with no bytes, so a restart clears
+            // stale bytes when no new data has arrived yet.
+            let next = StreamPollCursor::past(&delta);
+            let advance =
+                !cursor.wants(&delta) || self.push(UiUpdate::StreamDelta(id, Box::new(delta)));
             if advance {
-                self.stream_cursors.insert(
-                    id,
-                    StreamPollCursor {
-                        generation: Some(generation),
-                        offset: end,
-                    },
-                );
+                self.stream_cursors.insert(id, next);
             }
         }
     }
@@ -3693,6 +3705,20 @@ mod tests {
         u16,
         tokio::task::JoinHandle<()>,
     ) {
+        udp_driver(|_| {}).await
+    }
+
+    /// A driver with one UDP Channel on a free port, its config changed by
+    /// `edit` before it is added.
+    async fn udp_driver(
+        edit: impl FnOnce(&mut ChannelConfig),
+    ) -> (
+        CommandSender,
+        UpdateReceiver,
+        ChannelId,
+        u16,
+        tokio::task::JoinHandle<()>,
+    ) {
         let (cmd_tx, cmd_rx) = command_lanes(16);
         let (upd_tx, mut upd_rx) = update_lanes(256);
         let mut listener = Listener::with_default_capacities();
@@ -3700,8 +3726,10 @@ mod tests {
         let handle =
             tokio::spawn(Driver::new(listener, events, cmd_rx, upd_tx, Box::new(|| {})).run());
         let port = free_udp_port();
+        let mut config = udp_config(port);
+        edit(&mut config);
         cmd_tx
-            .send(UiCommand::AddChannel(Box::new(udp_config(port))))
+            .send(UiCommand::AddChannel(Box::new(config)))
             .await
             .unwrap();
         let id = loop {
@@ -3727,6 +3755,52 @@ mod tests {
                 return;
             }
         }
+    }
+
+    /// Spec §50.2: a Mark a quiet-time rule places after the last bytes have
+    /// reached the GUI still reaches it while the line stays quiet, and only
+    /// once. The bytes alone carry no Mark, so the Mark proves the
+    /// annotation-only delta was sent.
+    #[tokio::test]
+    async fn a_quiet_time_mark_reaches_the_gui_while_the_line_stays_quiet() {
+        use crate::config::{MatchAction, MatchCondition, MatchRule};
+        let (cmd_tx, mut upd_rx, id, port, handle) = udp_driver(|config| {
+            config.match_rules = vec![MatchRule {
+                name: "quiet".into(),
+                enabled: true,
+                condition: MatchCondition::Idle { timeout_ms: 300 },
+                actions: vec![MatchAction::Mark { timestamp: None }],
+            }];
+        })
+        .await;
+        cmd_tx.send(UiCommand::Select(Some(id))).await.unwrap();
+        cmd_tx.send(UiCommand::Start(id)).await.unwrap();
+        wait_started(&mut upd_rx, id).await;
+
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(b"hello", ("127.0.0.1", port)).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let (mut bytes, mut fired, mut sent) = (false, false, 0);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(100), upd_rx.recv()).await {
+                Ok(Some(UiUpdate::StreamDelta(sid, delta))) if sid == id => {
+                    bytes |= !delta.bytes.is_empty();
+                    sent += delta.marks.len();
+                }
+                Ok(Some(UiUpdate::Event(RuntimeEvent::MatchTriggered(sid, _)))) if sid == id => {
+                    fired = true;
+                }
+                Ok(None) => panic!("update stream closed early"),
+                _ => {}
+            }
+        }
+        cmd_tx.send(UiCommand::Shutdown).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("driver did not shut down")
+            .unwrap();
+        assert!(bytes && fired, "the channel never received or never fired");
+        assert_eq!(sent, 1, "the quiet-time Mark reached the GUI once");
     }
 
     /// Spec §50.4: a Channel with a pop-out open gets its stream whether or not
