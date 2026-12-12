@@ -453,12 +453,10 @@ struct HeldRead {
     /// The stream just before the read, ending at `offset`: the start of a
     /// trigger that began in an earlier read.
     before: Vec<u8>,
-    /// The Mark annotations on the bytes released with the read, for the
-    /// Display recording.
-    marks: Vec<Anchor>,
-    /// Where in `before` followed by the read the released bytes begin:
-    /// bytes an earlier read held come first (ADR-102).
-    display_start: usize,
+    /// The pieces released with the read, with their Mark annotations, for
+    /// the Display recording: bytes an earlier read held come first
+    /// (ADR-102), each piece with its own read's arrival time.
+    released: Vec<Released>,
     /// Whether the Raw recording waits for this read's actions.
     raw: bool,
     /// Whether the Display recording does.
@@ -802,7 +800,6 @@ impl ChannelPipeline {
         // (§50.2, ADR-102), all but the bytes that could still start a match
         // placing something before it. A read whose `Record` actions drive
         // the Display recording, or that fired a Pause, keeps nothing back.
-        let released_from = self.release.start(chunk_offset);
         let keep = if hold_display || std::mem::take(&mut self.release_now) {
             0
         } else {
@@ -813,7 +810,7 @@ impl ChannelPipeline {
             marks,
             keep,
         );
-        let display_marks = self.deliver(released, !hold_display);
+        let released = self.deliver(released, !hold_display);
 
         if hold_raw || hold_display {
             let (carry_offset, mut before) = before;
@@ -824,15 +821,17 @@ impl ChannelPipeline {
             }
             // Bytes an earlier read held are released with this one, and
             // are in the carry, which is never shorter than a hold.
-            let held = (chunk_offset - released_from) as usize;
-            debug_assert!(held <= before.len(), "a hold is inside the carry");
-            let display_start = before.len().saturating_sub(held);
+            debug_assert!(
+                released
+                    .first()
+                    .is_none_or(|r| r.piece.offset + before.len() as u64 >= chunk_offset),
+                "a hold is inside the carry"
+            );
             self.held_read = Some(HeldRead {
                 data: Arc::clone(&data),
                 offset: chunk_offset,
                 before,
-                marks: display_marks,
-                display_start,
+                released,
                 raw: hold_raw,
                 display: hold_display,
             });
@@ -1397,7 +1396,11 @@ impl ChannelPipeline {
         }
 
         if read.display {
-            let mut from = read.display_start;
+            // The released bytes, which begin with any an earlier read held.
+            let mut from = read
+                .released
+                .first()
+                .map_or(read_start, |r| r.piece.offset.saturating_sub(base) as usize);
             for &(at, control, target) in &cuts {
                 if !matches!(target, RecordTarget::Display | RecordTarget::Both) {
                     continue;
@@ -1461,8 +1464,13 @@ impl ChannelPipeline {
         );
     }
 
-    /// Render `joined[from..to]` of a held read, with the Mark annotations
-    /// that fall in it, and offer it to the Display recording when one is on.
+    /// Offer `joined[from..to]` of a held read to the Display recording, with
+    /// the Mark annotations that fall in it. `base` is the stream offset of
+    /// `joined[0]`. Each released piece keeps its own read's arrival time, so
+    /// a rotating recording files it by arrival (§59). Bytes a Begin reaches
+    /// back for that were released before this read, and recorded by
+    /// nothing, have no arrival time kept: they take the oldest released
+    /// piece's, which keeps the recording's times in order.
     fn record_display_span(
         &mut self,
         read: &HeldRead,
@@ -1474,23 +1482,57 @@ impl ChannelPipeline {
         if from >= to {
             return;
         }
+        let (lo, hi) = (base + from as u64, base + to as u64);
+        let first = read
+            .released
+            .first()
+            .map_or((read.offset, read.data.received_at), |r| {
+                (r.piece.offset, r.piece.data.received_at)
+            });
+        if lo < first.0 {
+            let end = hi.min(first.0);
+            let bytes = &joined[from..(end - base) as usize];
+            self.record_display_bytes(bytes, &[], lo, first.1);
+        }
+        for r in &read.released {
+            let start = lo.max(r.piece.offset);
+            let end = hi.min(r.piece.offset + r.piece.len() as u64);
+            if start >= end {
+                continue;
+            }
+            let within = (start - r.piece.offset) as usize..(end - r.piece.offset) as usize;
+            let bytes = &r.piece.bytes()[within];
+            self.record_display_bytes(bytes, &r.marks, start, r.piece.data.received_at);
+        }
+    }
+
+    /// Render `bytes`, at stream offset `offset`, with those of `marks` that
+    /// fall in them, and offer them to the Display recording when one is on.
+    fn record_display_bytes(
+        &mut self,
+        bytes: &[u8],
+        marks: &[Anchor],
+        offset: u64,
+        arrival: ChunkTime,
+    ) {
         let channel_id = self.channel_id;
         let Some(rec) = self.display_recorder.as_mut() else {
             return;
         };
-        let offset = base + from as u64;
-        let marks = render_annotations_for_chunk(&read.marks, offset, to - from);
-        let text = rec.renderer.render_chunk(&joined[from..to], &marks);
+        // Streaming render (ADR-018): the concatenated .disp is the exact
+        // rendered stream, read boundaries leaving no trace.
+        let annotations = render_annotations_for_chunk(marks, offset, bytes.len());
+        let text = rec.renderer.render_chunk(bytes, &annotations);
         if !text.is_empty() {
             rec.recording.try_record(
                 RenderedOutput {
                     channel_id,
                     text,
-                    timestamp: Some(read.data.received_at),
+                    timestamp: Some(arrival),
                 },
                 StreamPos {
                     offset,
-                    at: read.data.received_at.wall_clock,
+                    at: arrival.wall_clock,
                 },
             );
         }
@@ -2411,15 +2453,15 @@ impl ChannelPipeline {
     }
 
     /// Give released pieces to the view and, when `record` is set, to the
-    /// Display recording, each with the annotations on its bytes. Returns
-    /// those annotations, for a read the Display recording takes later.
-    fn deliver(&mut self, released: Vec<Released>, record: bool) -> Vec<Anchor> {
-        let mut all = Vec::new();
-        for Released { piece, marks } in released {
+    /// Display recording, each with the annotations on its bytes and its
+    /// read's arrival time (§59). Returns the pieces when `record` is not
+    /// set, for a read the Display recording takes later.
+    fn deliver(&mut self, released: Vec<Released>, record: bool) -> Vec<Released> {
+        for Released { piece, marks } in &released {
             if let Some(view) = piece.view {
                 debug_assert_eq!(view, self.stream_end_offset(), "view bytes in order");
                 self.append_view(piece.bytes());
-                for mark in &marks {
+                for mark in marks {
                     self.place_view_mark(ViewMark {
                         offset: view + (mark.offset - piece.offset),
                         rule_id: mark.rule_id,
@@ -2429,34 +2471,19 @@ impl ChannelPipeline {
                 }
             }
             if record {
-                let channel_id = self.channel_id;
-                if let Some(rec) = self.display_recorder.as_mut() {
-                    // Streaming render (ADR-018): the concatenated .disp is
-                    // the exact rendered stream, read boundaries leaving no
-                    // trace. A piece keeps its read's arrival time, so a
-                    // rotating recording files it by arrival (§59).
-                    let annotations =
-                        render_annotations_for_chunk(&marks, piece.offset, piece.len());
-                    let text = rec.renderer.render_chunk(piece.bytes(), &annotations);
-                    if !text.is_empty() {
-                        let arrival = piece.data.received_at;
-                        rec.recording.try_record(
-                            RenderedOutput {
-                                channel_id,
-                                text,
-                                timestamp: Some(arrival),
-                            },
-                            StreamPos {
-                                offset: piece.offset,
-                                at: arrival.wall_clock,
-                            },
-                        );
-                    }
-                }
+                self.record_display_bytes(
+                    piece.bytes(),
+                    marks,
+                    piece.offset,
+                    piece.data.received_at,
+                );
             }
-            all.extend(marks);
         }
-        all
+        if record {
+            Vec::new()
+        } else {
+            released
+        }
     }
 
     /// Keep `bytes` in the stream scrollback (§87), exactly as received,
@@ -6559,6 +6586,48 @@ mod placement_tests {
         assert!(writes[0].0.ends_with("|$GP"), "{writes:?}");
         assert_eq!(writes[0].1, Some(first.wall_clock));
         assert_eq!(writes[1], ("GGA".to_owned(), Some(second.wall_clock)));
+    }
+
+    /// Test 7, when the read that releases the held bytes also drives the
+    /// Display recording: the held bytes still keep their own arrival time,
+    /// on either side of the Stop.
+    #[tokio::test]
+    async fn held_bytes_keep_their_arrival_when_the_next_read_stops_the_recording() {
+        let rules = [
+            rule("gga", b"$GPGGA", vec![marker()]),
+            rule(
+                "end",
+                b"END",
+                vec![MatchAction::Record {
+                    target: RecordTarget::Display,
+                    control: RecordControl::Stop,
+                }],
+            ),
+        ];
+        let cid = ChannelId::new();
+        let (mut p, captured) = recorded(cid, &rules);
+        let first = ChunkTime::now();
+        let mut second = first;
+        second.wall_clock = first.wall_clock + Duration::from_secs(3600);
+        p.ingest(read(cid, b"$GP", first));
+        p.ingest(read(cid, b"GGA END", second));
+        p.apply_pending_records().await;
+        p.finish().await;
+        let writes = captured.writes();
+        let held = writes.iter().find(|(text, _)| text.contains("$GP"));
+        assert_eq!(
+            held.map(|w| w.1),
+            Some(Some(first.wall_clock)),
+            "{writes:?}"
+        );
+        assert!(
+            writes
+                .iter()
+                .filter(|(text, _)| text.contains("GGA"))
+                .all(|w| w.1 == Some(second.wall_clock)),
+            "{writes:?}"
+        );
+        assert!(captured.text().ends_with("$GPGGA END"), "{writes:?}");
     }
 
     /// Test 8: the `.raw` never waits, and an After timestamp never holds
