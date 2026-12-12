@@ -248,19 +248,20 @@ fn existing_numbers(base: &Path) -> std::io::Result<Vec<u32>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(numbers),
         Err(error) => return Err(error),
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let name = name
-            .strip_suffix(".idx")
-            .map_or(name.clone(), str::to_owned);
-        if Some(&name) == base_name.as_ref() {
-            numbers.push(1);
-        } else if let Some(n) = name
-            .strip_prefix(&prefix)
+    let number = |name: &str| {
+        if base_name.as_deref() == Some(name) {
+            return Some(1);
+        }
+        name.strip_prefix(&prefix)
             .and_then(|rest| rest.strip_suffix(ext.as_str()))
             .and_then(|digits| digits.parse::<u32>().ok())
             .filter(|n| *n >= 2)
-        {
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // The name as a segment first, so a recording whose own name ends
+        // in `.idx` is not taken for an index; then as a segment's index.
+        if let Some(n) = number(&name).or_else(|| name.strip_suffix(".idx").and_then(number)) {
             numbers.push(n);
         }
     }
@@ -949,6 +950,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("run.raw.idx"), b"").unwrap();
         assert_eq!(existing_numbers(&dir.join("run.raw")).unwrap(), [1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A recording whose own name ends in `.idx` is numbered as a segment,
+    /// not taken for an index, so it can roll to its next file.
+    #[test]
+    fn a_recording_named_with_idx_is_a_segment_not_an_index() {
+        let dir = temp_dir("idx-named");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("capture.idx"), b"").unwrap();
+        std::fs::write(dir.join("capture_2.idx"), b"").unwrap();
+        std::fs::write(dir.join("capture_3.idx.idx"), b"").unwrap();
+        let mut numbers = existing_numbers(&dir.join("capture.idx")).unwrap();
+        numbers.sort_unstable();
+        assert_eq!(numbers, [1, 2, 3]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
