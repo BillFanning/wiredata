@@ -3681,8 +3681,8 @@ after the drain, as a failed attempt, rather than when the reconnect begins.
 
 ## ADR-100 — A start's result is never lost, and every task names its owner
 
-**Status:** Proposed 2026-12-07. Core redesign step 9 (tasks), after Codex's
-reviews of the step 9 plan.
+**Status:** Accepted 2026-12-11 (proposed 2026-12-07). Core redesign step 9
+(tasks), after Codex's reviews of the step 9 plan.
 
 **Context:** A start's open runs as a task of its own. Its result reached the
 waiter through a channel, and a result nobody received was queued for the
@@ -3728,8 +3728,8 @@ asking who owns it.
 
 ## ADR-101 — A failed begin leaves a recording's files as it found them
 
-**Status:** Proposed 2026-12-08. Core redesign step 10 (recording files),
-closing the review's LT-5, LT-6 and LT-9.
+**Status:** Accepted 2026-12-11 (proposed 2026-12-08). Core redesign step 10
+(recording files), closing the review's LT-5, LT-6 and LT-9.
 
 **Context:** The timestamp index opens before the `.raw`, so a failure to
 open the index never touches the recording. The reverse was not covered.
@@ -3768,7 +3768,12 @@ when a damaged line shows where that tail began (LT-5).
 **Boundary:** This does not change the index's format or what is written to
 it while recording, and it adds no flush. A `.raw` that a begin opened is
 never removed or restored: an overwrite that opened it has emptied it, as
-asked.
+asked. So "as it found them" holds only for a begin that fails before its
+`.raw` opens. With timestamps off, an overwrite removes the old index after
+the `.raw` has opened, and a begin whose removal fails leaves the `.raw`
+empty. Removing the index first was rejected: a `.raw` that then failed to
+open would keep its bytes and lose their timestamps (corrected 2026-12-11,
+after Codex's review found the spec promising more).
 
 **Alternatives:** Keeping the index at most one write behind the `.raw`,
 by writing the index's buffer before each write of the `.raw`'s, would close
@@ -3783,8 +3788,8 @@ its last entry that have no timestamp of their own.
 
 ## ADR-102 — Annotations are placed once, on a released stream
 
-**Status:** Proposed 2026-12-08. Core redesign step 11 (annotated stream),
-closing the review's LR-1, LR-5 and LR-7.
+**Status:** Accepted 2026-12-11 (proposed 2026-12-08). Core redesign step 11
+(annotated stream), closing the review's LR-1, LR-5 and LR-7.
 
 **Context:** Marks were placed twice: once for the `.disp` as each read was
 rendered, and once for the view, which redrew its history to fit one in.

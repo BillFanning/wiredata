@@ -12,6 +12,12 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-10) — triggers and actions under Configure display:
+
+- **§50.2 Editing.** Configure triggers and actions moves inside Configure
+  display, under Scroll buffer, and opens with a line saying its changes take
+  effect with Apply & Restart (ADR-083).
+
 Revision note (2026-12-10) — row counts since the last Start:
 
 - **§89.1, §3.2.** A Channel row's INFO, WARN and ERROR counts, and the
