@@ -5119,6 +5119,74 @@ mod tests {
         let _ = tokio::fs::remove_file(&path).await;
     }
 
+    /// §50.2 Placement: a Begin trigger that started in bytes released by an
+    /// earlier read, an hour earlier, records them, and the byte that read
+    /// held, in order, in the file the Begin opened, with its own read's
+    /// bytes. A new recording's first file is for the current hour, and
+    /// rotation only moves forward, so the arrival time the reach-back bytes
+    /// are given cannot move them to another file: this proves where they
+    /// land, not which time they carry, which no file records.
+    #[tokio::test]
+    async fn bytes_a_begin_reaches_back_for_go_into_the_file_it_opens() {
+        let cid = ChannelId::new();
+        let folder = temp_path("reach-back");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut p = pipeline(cid, PipelineCapacities::default())
+            .with_match_rules(&[
+                byte_rule(
+                    "begin",
+                    b"XY$G",
+                    vec![MatchAction::Record {
+                        target: RecordTarget::Display,
+                        control: RecordControl::Begin,
+                    }],
+                ),
+                // Holds back a `$` at the end of a read: it may start `$GP`.
+                byte_rule("gp", b"$GP", vec![MatchAction::Mark { timestamp: None }]),
+            ])
+            .with_display_recording_settings(DisplayRecordingSettings {
+                destination: folder.clone(),
+                channel_name: "reach".to_string(),
+                overwrite: OverwritePolicy::AppendIfExists,
+                file_rotation: FileRotationPolicy::Hourly,
+                queue_budget: DEFAULT_QUEUE_BUDGET,
+                size_cap: DEFAULT_SIZE_CAP,
+                extra: DisplayExtra {
+                    renderer: DisplayView::default(),
+                    mark_gaps: false,
+                },
+            });
+        let second = ChunkTime::now();
+        let mut first = second;
+        first.wall_clock = second.wall_clock - Duration::from_secs(3600);
+        let read = |payload: &[u8], received_at| ReceivedData {
+            channel_id: cid,
+            payload: payload.to_vec(),
+            received_at,
+        };
+        // `aXY` is released unrecorded and `$` held; the next read completes
+        // the Begin trigger, which reaches back for `XY`.
+        p.ingest(read(b"aXY$", first));
+        p.apply_pending_records().await;
+        p.ingest(read(b"Gzz", second));
+        p.apply_pending_records().await;
+        p.finish().await;
+
+        let mut files: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "disp"))
+            .collect();
+        files.sort();
+        let texts: Vec<String> = files
+            .iter()
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(texts, ["XY$Gzz"], "{files:?}");
+    }
+
     #[tokio::test]
     async fn record_action_both_target_drives_raw_and_display_together() {
         // §50.2: Record { target: Both } begins/stops the byte-exact .raw and the
