@@ -39,6 +39,26 @@ found again. Remove an item when it is done: the commit says what changed.
   already carry the state, so this is about reinforcement one reader does not
   receive. Revisit if a third state ever wants a colour.
 
+## Decisions to make
+
+- [ ] **Should a CLI run stop or warn when its output goes away?** Raised in a
+  hand check on 2026-12-15. A `talker.exe --profile` run whose stdout pipe was
+  closed kept sending, with nothing on screen to show it was still there; only
+  its log file knew. That is the CLI working as built, since a headless sender
+  sends until stopped, but nothing tells anyone it is running. Options: stop
+  gracefully, as for Ctrl-C; log a warning and keep sending; or keep the
+  current behaviour and say so in the spec. Talker itself never starts such a
+  run. The work lands in `talker/src/cli/mod.rs`, and listener's CLI should
+  match.
+- [ ] **Should ASCII accept a lone `‹` or `›` as itself, as UTF-8 does?**
+  Raised in a hand check on 2026-12-15. In UTF-8, a `‹` or `›` that is not part
+  of a complete `‹XX›` marker is sent as the character. In ASCII,
+  `compile_ascii` refuses it, and §5.2 says malformed marker syntax is an
+  error. That holds even for code pages that contain the character
+  (Windows-1252 and Mac OS Roman), where it can be sent only as a marker, such
+  as `‹8B›`. Accepting it would make the two formats agree, but a half-typed
+  marker would then be sent silently. Changing it needs a spec amendment.
+
 ## macOS (planned)
 
 - [ ] **App Nap opt-out.** macOS timers are fine-grained, but App Nap throttles the
