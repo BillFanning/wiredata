@@ -12,6 +12,15 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-11) — after Codex's review of the work since step 9:
+
+- **§50.2 Placement.** Bytes a Begin trigger reaches back for, released
+  before its read, take the arrival time of the oldest byte released with
+  the read (ADR-102).
+- **§57.** A failed begin leaves both files as it found them only if it fails
+  before its `.raw` opens; an overwrite that opened the `.raw` has emptied it
+  (ADR-101).
+
 Revision note (2026-12-10) — triggers and actions under Configure display:
 
 - **§50.2 Editing.** Configure triggers and actions moves inside Configure

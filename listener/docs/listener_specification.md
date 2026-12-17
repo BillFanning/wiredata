@@ -1,18 +1,15 @@
-# Listener Specification v2.7.12
+# Listener Specification v2.7.13
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-12-11) — after Codex's review of the work since step 9:
+Revision note (2026-12-17) — the stop reason in the event log:
 
-- **§50.2 Placement.** Bytes a Begin trigger reaches back for, released
-  before its read, take the arrival time of the oldest byte released with
-  the read (ADR-102).
-- **§57.** A failed begin leaves both files as it found them only if it fails
-  before its `.raw` opens; an overwrite that opened the `.raw` has emptied it
-  (ADR-101).
+- **§3.1 Stop signals.** The event log records which request stopped a CLI
+  run. Windows closes the console as a sign-out begins, so the console's line
+  alone could lose it.
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -108,7 +105,8 @@ ADR-046:
 - **Stop signals.** Ctrl-C, SIGTERM on Linux, and console close, logoff and
   shutdown on Windows all perform the graceful stop of §113. A stop request is
   acted on even while a port is still opening: the open is left behind, and the
-  other Channels stop gracefully (ADR-052).
+  other Channels stop gracefully (ADR-052). The event log (§118) records which
+  request stopped the run.
 - **Exit codes:**
 
   | Code | Meaning |

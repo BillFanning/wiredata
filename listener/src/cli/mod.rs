@@ -381,6 +381,9 @@ async fn run_cli(
         ..
     } = serving;
 
+    // Also to the event log: Windows closes the console as a sign-out
+    // begins, so the console's line can go with it.
+    tracing::info!("Stopping the run: {stop_reason}");
     console.out(format_args!("stopping ({stop_reason})…"));
     // A start still opening when the stop came is left behind: an open cannot
     // be cancelled, and its Channel is still Starting, which the shutdown skips.
@@ -1334,6 +1337,66 @@ mod tests {
         .unwrap();
         assert_eq!(end.code, ExitCode::from(EXIT_CANNOT_START));
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A `tracing` writer into a shared buffer, standing in for the event log.
+    #[derive(Clone, Default)]
+    struct LogLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogLines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_log_says_which_request_stopped_the_run() {
+        // The console says why a run stopped, but Windows closes the console
+        // as a sign-out begins, so only the event log can keep the reason. A
+        // 2026-12-17 sign-out check could not tell a console close from a
+        // logoff for want of it. This checks the line reaches `tracing`, which
+        // feeds the event log; it does not check the event log's file.
+        let lines = LogLines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _log = tracing::subscriber::set_default(subscriber);
+
+        let mut path = std::env::temp_dir();
+        path.push(format!("listener-cli-{}.toml", uuid::Uuid::new_v4()));
+        let mut profile = Profile::new("stop reason");
+        let mut channel = templates::udp_template();
+        channel.name = crate::core::ChannelName::new("Quiet");
+        profile.channels = vec![channel];
+        profile.save(&path).unwrap();
+
+        let (stop, mut stops) = no_stops();
+        stop.send("console close".to_owned()).unwrap();
+        let cli = Cli {
+            profile: Some(path.clone()),
+            ..base_cli()
+        };
+        let _ = run_cli(
+            cli,
+            EventLogStatus::absent(),
+            &Console::discard(),
+            &mut stops,
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let logged = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("Stopping the run: console close"),
+            "{logged}"
+        );
     }
 
     #[test]
