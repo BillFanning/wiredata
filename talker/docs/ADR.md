@@ -1002,7 +1002,8 @@ ADR-033 itself.
 ## ADR-035 — Capacity preflight separates physical proof from measured estimates
 
 **Status:** Accepted 2026-07-19 (spec v2.4). The source of demand was amended on
-2026-08-03; this entry states the current rule.
+2026-08-03; this entry states the current rule. ADR-091 amends measured
+application headroom for serial channels.
 
 **Context:** Timing percentiles and observed throughput explain an active run, but a
 user should see obvious capacity limits before Start. Serial provides enough facts
@@ -3622,6 +3623,44 @@ bar and the channel rows' "since Start" counts are unchanged.
 diagnostics. Entries about no channel and below Warning, such as "profile
 saved", are no longer on screen. Clear is gone; a channel's log is bounded and
 goes with the channel.
+
+## ADR-091 — On serial, app headroom counts rendering only
+
+**Status:** Accepted 2026-12-17. Amends ADR-035's measured application
+headroom for serial channels.
+
+**Context:** ADR-035 adds the render p99 bound to the send-call p99 bound,
+expecting a send call to end at a driver or kernel buffer. A serial send call
+does not: it waits while its bytes go out — the whole message on Windows, and
+on other systems once the driver's buffer is full. A hand check sent two NMEA
+sentences at 6.5 msg/s over a 9600-baud line. The line estimate read 46%; each
+send call took about 75 ms, whose histogram bucket bound is 128 ms, so app
+headroom read 1.2x and warned. The line was counted twice, the second time
+rounded up.
+
+**Decision:** A serial channel's app headroom counts the render p99 bound only.
+The estimate records which costs it counted (`ServiceCost`), and the readouts
+name them: the detailed line says "render p99 bound" instead of "summed p99
+bounds", its hover says why, and the missed-send lead names rendering only.
+Network channels are unchanged. The warm-up still needs 20 paired samples, so
+both kinds warm up alike.
+
+**Boundary:** The send-call times are still recorded and shown under Timing;
+only the headroom figure leaves them out. Time a serial send spends beyond its
+own line time — waiting on flow control, behind another message, or in the
+driver — is counted by neither figure; missed sends, lateness and the timing
+lines show it.
+
+**Alternatives considered:**
+
+- **Subtract each send's own wire time:** closer to the true app cost, but a
+  send that waits behind the previous message is still counted, so messages
+  due together still warn falsely.
+- **No app headroom on serial:** loses a figure that does say something about
+  Talker's own work.
+
+**Consequences:** On serial, app headroom describes Talker's own work and the
+line figure describes the line, so neither warns for the other.
 
 ## Open questions
 

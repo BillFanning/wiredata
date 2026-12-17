@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use talker::core::capacity::{
-    measured_service_estimate, service_sample_count, ChannelDemand, MessageDemand,
+    measured_service_estimate, service_sample_count, ChannelDemand, MessageDemand, ServiceCost,
     MIN_SERVICE_SAMPLES,
 };
 use talker::core::channel::{ChannelConfig, InterfaceConfig, PreparedRun, UdpConfig};
@@ -399,12 +399,14 @@ fn fast_then_dormant_snapshot_expires_without_further_counters() {
             .map(|m| MessageDemand::new(m.wire_bytes, m.interval_ms())),
     );
     assert!(
-        measured_service_estimate(demand, expired.recent_timing).is_some(),
+        measured_service_estimate(demand, expired.recent_timing, ServiceCost::RenderAndSend)
+            .is_some(),
         "the stale recent window still gives an estimate, so only expiry keeps it out"
     );
     assert!(
         service_sample_count(expired.timing) >= MIN_SERVICE_SAMPLES
-            && measured_service_estimate(demand, expired.timing).is_some(),
+            && measured_service_estimate(demand, expired.timing, ServiceCost::RenderAndSend)
+                .is_some(),
         "run-wide timing must be enough to fall back on"
     );
 

@@ -229,16 +229,28 @@ pub(in crate::gui) fn missed_send_routing(
                  caused these missed sends."
                 )],
             )
-        } else if service.is_some_and(|estimate| estimate.headroom_factor() < 1.0) {
+        } else if let Some(estimate) = service.filter(|estimate| estimate.headroom_factor() < 1.0) {
             // Still a projection even with the running schedule as its input: it
-            // divides summed p99 bounds into a requested rate, so "may" stays the
+            // divides p99 bounds into a requested rate, so "may" stays the
             // strongest honest verb.
-            MissedSendRouting::new(
-            "Sends are being missed. Rendering and sending each message may take longer than \
-             this rate allows. See Capacity.",
-            &["This is an estimate from recent render and send times, not a measurement of the \
-               missed sends themselves."],
-        )
+            match estimate.cost {
+                ServiceCost::RenderAndSend => MissedSendRouting::new(
+                    "Sends are being missed. Rendering and sending each message may take longer \
+                     than this rate allows. See Capacity.",
+                    &[
+                        "This is an estimate from recent render and send times, not a measurement \
+                       of the missed sends themselves.",
+                    ],
+                ),
+                ServiceCost::Render => MissedSendRouting::new(
+                    "Sends are being missed. Rendering each message may take longer than this \
+                     rate allows. See Capacity.",
+                    &[
+                        "This is an estimate from recent render times, not a measurement of the \
+                       missed sends themselves.",
+                    ],
+                ),
+            }
         } else if active_messages == 1 {
             // With one active message there is nothing else to hold the channel, so
             // the blocking branch above can never fire. What is ruled out is only
@@ -400,7 +412,8 @@ mod tests {
             &MissedSendEvidence {
                 service: Some(ServiceEstimate {
                     samples: 20,
-                    summed_p99_upper_bounds: Duration::from_millis(1),
+                    cost: ServiceCost::RenderAndSend,
+                    p99_upper_bounds: Duration::from_millis(1),
                     capacity_messages_per_second: 1_000.0,
                     utilization: 0.5,
                 }),
@@ -419,7 +432,8 @@ mod tests {
             &MissedSendEvidence {
                 service: Some(ServiceEstimate {
                     samples: 20,
-                    summed_p99_upper_bounds: Duration::from_millis(100),
+                    cost: ServiceCost::RenderAndSend,
+                    p99_upper_bounds: Duration::from_millis(100),
                     capacity_messages_per_second: 10.0,
                     utilization: 2.0,
                 }),
@@ -432,6 +446,32 @@ mod tests {
             too_slow.text,
             "Sends are being missed. Rendering and sending each message may take longer than \
              this rate allows. See Capacity."
+        );
+
+        // On serial the estimate counts rendering only (ADR-091), and the
+        // lead names only what it counted.
+        let serial_too_slow = missed_send_routing(
+            &MissedSendEvidence {
+                service: Some(ServiceEstimate {
+                    samples: 20,
+                    cost: ServiceCost::Render,
+                    p99_upper_bounds: Duration::from_millis(100),
+                    capacity_messages_per_second: 10.0,
+                    utilization: 2.0,
+                }),
+                ..evidence(12, false, 0, false)
+            },
+            &[active, second],
+        )
+        .unwrap();
+        assert_eq!(
+            serial_too_slow.text,
+            "Sends are being missed. Rendering each message may take longer than this rate \
+             allows. See Capacity."
+        );
+        assert!(
+            !serial_too_slow.hover.text().contains("send times"),
+            "{serial_too_slow:?}"
         );
 
         // Only after the current and measured leads are exhausted does an old
@@ -641,7 +681,8 @@ mod tests {
             };
         let too_slow = Some(ServiceEstimate {
             samples: 20,
-            summed_p99_upper_bounds: Duration::from_millis(100),
+            cost: ServiceCost::RenderAndSend,
+            p99_upper_bounds: Duration::from_millis(100),
             capacity_messages_per_second: 10.0,
             utilization: 2.0,
         });

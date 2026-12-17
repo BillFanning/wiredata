@@ -13,6 +13,11 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-10) — Last completed run inside Diagnostics:
+
+- **§4.4** — the Last completed run moves inside the channel's Diagnostics
+  drop-down, between the card and the log, as Listener's does (ADR-090).
+
 Revision note (2026-12-10) — diagnostics per channel, as in Listener:
 
 - **GUI Logging** — the GUI collects Info, Warn and Error, with no Detail

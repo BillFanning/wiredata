@@ -139,12 +139,40 @@ const fn stop_bits(bits: StopBits) -> u8 {
     }
 }
 
-/// Advisory application-service estimate formed by adding the separate render
-/// and synchronous-send p99 histogram upper bounds. The sum is not a joint p99.
+/// Which measured costs an application-service estimate counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceCost {
+    /// Render time plus send-call time: a network channel, whose send call
+    /// is Talker's own work up to the socket.
+    RenderAndSend,
+    /// Render time only: a serial channel. A serial send call waits while its
+    /// bytes go out — for the whole message on Windows, and on other systems
+    /// once the driver's buffer is full — so its time is mostly line time,
+    /// which the line estimate already counts. Counting it here too would
+    /// count the line twice (ADR-091).
+    Render,
+}
+
+impl ServiceCost {
+    /// The cost a channel's estimate counts, from whether it is serial.
+    pub fn for_interface(serial: bool) -> Self {
+        if serial {
+            Self::Render
+        } else {
+            Self::RenderAndSend
+        }
+    }
+}
+
+/// Advisory application-service estimate formed from p99 histogram upper
+/// bounds: the render bound, plus the send-call bound when `cost` counts it.
+/// A sum of two bounds is not a joint p99.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ServiceEstimate {
     pub samples: u64,
-    pub summed_p99_upper_bounds: Duration,
+    pub cost: ServiceCost,
+    /// The counted p99 upper bounds, added together.
+    pub p99_upper_bounds: Duration,
     pub capacity_messages_per_second: f64,
     pub utilization: f64,
 }
@@ -174,11 +202,13 @@ pub fn service_sample_count(timing: SendTimingTelemetry) -> u64 {
         .min(timing.send_duration.sample_count())
 }
 
-/// Estimate application-side throughput from recent timing. Returns `None`
-/// until there is active demand and enough paired render/send samples.
+/// Estimate application-side throughput from recent timing, counting the
+/// costs `cost` names. Returns `None` until there is active demand and enough
+/// paired render/send samples; the warm-up is the same whichever is counted.
 pub fn measured_service_estimate(
     demand: ChannelDemand,
     timing: SendTimingTelemetry,
+    cost: ServiceCost,
 ) -> Option<ServiceEstimate> {
     if !demand.is_active() {
         return None;
@@ -188,16 +218,21 @@ pub fn measured_service_estimate(
         return None;
     }
     let render = timing.render_duration.percentile_upper_bound(99)?;
-    let send = timing.send_duration.percentile_upper_bound(99)?;
-    let summed_p99_upper_bounds = render.saturating_add(send);
-    let service_seconds = summed_p99_upper_bounds.as_secs_f64();
+    let p99_upper_bounds = match cost {
+        ServiceCost::RenderAndSend => {
+            render.saturating_add(timing.send_duration.percentile_upper_bound(99)?)
+        }
+        ServiceCost::Render => render,
+    };
+    let service_seconds = p99_upper_bounds.as_secs_f64();
     if service_seconds == 0.0 {
         return None;
     }
     let capacity_messages_per_second = 1.0 / service_seconds;
     Some(ServiceEstimate {
         samples,
-        summed_p99_upper_bounds,
+        cost,
+        p99_upper_bounds,
         capacity_messages_per_second,
         utilization: demand.messages_per_second / capacity_messages_per_second,
     })
@@ -262,23 +297,62 @@ mod tests {
             timing.send_duration.record(Duration::from_micros(400));
         }
         assert_eq!(service_sample_count(timing), MIN_SERVICE_SAMPLES - 1);
-        assert_eq!(measured_service_estimate(demand, timing), None);
+        for cost in [ServiceCost::RenderAndSend, ServiceCost::Render] {
+            assert_eq!(measured_service_estimate(demand, timing, cost), None);
+        }
 
         timing.render_duration.record(Duration::from_micros(100));
         timing.send_duration.record(Duration::from_micros(400));
-        let estimate = measured_service_estimate(demand, timing).unwrap();
+        let estimate =
+            measured_service_estimate(demand, timing, ServiceCost::RenderAndSend).unwrap();
         // Histogram upper bounds are 100 us + 500 us, not the raw 400 us.
-        assert_eq!(estimate.summed_p99_upper_bounds, Duration::from_micros(600));
+        assert_eq!(estimate.p99_upper_bounds, Duration::from_micros(600));
         assert!((estimate.capacity_messages_per_second - 1_666.666_666).abs() < 0.001);
         assert!((estimate.utilization - 0.6).abs() < f64::EPSILON * 4.0);
         assert!((estimate.headroom_factor() - 1.666_666_666).abs() < 0.001);
+    }
+
+    /// The hand check that found ADR-091: two NMEA sentences at 6.5 msg/s on
+    /// a 9600-baud line, each send call waiting about 75 ms for its bytes.
+    /// Counting the send call put the line in the app figure as well; its
+    /// 128 ms bucket bound read as 1.2x headroom and warned. Counting render
+    /// time only leaves the line to the line estimate.
+    #[test]
+    fn a_serial_estimate_leaves_the_send_call_to_the_line() {
+        let demand = ChannelDemand::from_messages([
+            MessageDemand::new(72, 250),
+            MessageDemand::new(70, 400),
+        ]);
+        let mut timing = SendTimingTelemetry::default();
+        for _ in 0..MIN_SERVICE_SAMPLES {
+            timing.render_duration.record(Duration::from_micros(40));
+            timing.send_duration.record(Duration::from_millis(75));
+        }
+
+        let both = measured_service_estimate(demand, timing, ServiceCost::RenderAndSend).unwrap();
+        assert!(both.utilization >= 0.8, "{both:?}");
+
+        let render = measured_service_estimate(demand, timing, ServiceCost::Render).unwrap();
+        assert_eq!(render.cost, ServiceCost::Render);
+        assert_eq!(render.p99_upper_bounds, Duration::from_micros(50));
+        assert!(render.headroom_factor() > 1_000.0, "{render:?}");
+    }
+
+    #[test]
+    fn only_a_serial_channel_leaves_out_the_send_call() {
+        assert_eq!(ServiceCost::for_interface(true), ServiceCost::Render);
+        assert_eq!(
+            ServiceCost::for_interface(false),
+            ServiceCost::RenderAndSend
+        );
     }
 
     #[test]
     fn service_headroom_has_defined_results_for_public_edge_values() {
         let with_utilization = |utilization| ServiceEstimate {
             samples: MIN_SERVICE_SAMPLES,
-            summed_p99_upper_bounds: Duration::from_millis(1),
+            cost: ServiceCost::RenderAndSend,
+            p99_upper_bounds: Duration::from_millis(1),
             capacity_messages_per_second: 1_000.0,
             utilization,
         };
@@ -298,6 +372,8 @@ mod tests {
             timing.render_duration.record(Duration::from_micros(100));
             timing.send_duration.record(Duration::from_micros(100));
         }
-        assert_eq!(measured_service_estimate(demand, timing), None);
+        for cost in [ServiceCost::RenderAndSend, ServiceCost::Render] {
+            assert_eq!(measured_service_estimate(demand, timing, cost), None);
+        }
     }
 }

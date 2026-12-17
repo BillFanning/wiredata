@@ -18,9 +18,45 @@ pub(in crate::gui) const CAPACITY_TOOLTIP: Hover = Hover::new(
      Serial is how much of the line's capacity at this baud rate the schedule needs. It is \
      calculated, not measured. A network line's capacity is unknown, so none is shown.\n\n\
      App headroom estimates how many times faster Talker could build and send messages than \
-     the schedule needs; below 1x, it cannot keep up. It uses timing from the last ~10 s once \
-     there are enough sends, and the whole run otherwise, and says when it does. It is an \
-     estimate, not a promise.",
+     the schedule needs; below 1x, it cannot keep up. On a serial channel it counts building \
+     only: a serial send waits while its bytes go out, and Serial already counts that time. It \
+     uses timing from the last ~10 s once there are enough sends, and the whole run otherwise, \
+     and says when it does. It is an estimate, not a promise.",
+);
+
+/// Hover text for the detailed application-headroom line on a network
+/// channel, which counts render and send-call time.
+pub(in crate::gui) const APP_HEADROOM_TOOLTIP: Hover = Hover::new(
+    "Application headroom estimates how many times faster Talker could build and send \
+     messages than the schedule needs.\n\n\
+     It adds the 99th-percentile render time to the 99th-percentile send-call time, and \
+     compares the result with the message rate the running schedule asks for. A channel that \
+     is not running is estimated from the settings shown, with timing from its last run.\n\n\
+     It uses timing from the last ~10 s once there are 20 sends with both times. Otherwise it \
+     uses the whole run, once that has enough; recent timing is no longer used once its update \
+     is ten seconds old.\n\n\
+     It is an estimate, not a promise. Adding two 99th percentiles is not the same as the 99th \
+     percentile of the total. A write can return as soon as the data is in a driver's buffer, \
+     and messages due at the same moment still go one after another.",
+);
+
+/// Hover text for the detailed application-headroom line on a serial
+/// channel, which counts render time only (ADR-091).
+pub(in crate::gui) const SERIAL_APP_HEADROOM_TOOLTIP: Hover = Hover::new(
+    "Application headroom estimates how many times faster Talker could build messages than \
+     the schedule needs.\n\n\
+     On a serial channel it counts building only. A serial send waits while its bytes go out, \
+     so its time is mostly the line's, and the Serial figure above already counts the line. \
+     Counting the send here too would count the line twice. The send-call times are still \
+     shown under Timing.\n\n\
+     It compares the 99th-percentile render time with the message rate the running schedule \
+     asks for. A channel that is not running is estimated from the settings shown, with timing \
+     from its last run.\n\n\
+     It uses timing from the last ~10 s once there are 20 sends with both times. Otherwise it \
+     uses the whole run, once that has enough; recent timing is no longer used once its update \
+     is ten seconds old.\n\n\
+     It is an estimate, not a promise. A send can still be held up by flow control or the \
+     driver; Missed sends and Timing show when that happens.",
 );
 
 pub(in crate::gui) fn analyzed_channel_demand(

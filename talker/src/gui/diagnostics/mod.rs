@@ -25,7 +25,8 @@
 
 use super::draft::ConnKind;
 use crate::core::capacity::{
-    service_sample_count, ChannelDemand, MessageDemand, ServiceEstimate, MIN_SERVICE_SAMPLES,
+    service_sample_count, ChannelDemand, MessageDemand, ServiceCost, ServiceEstimate,
+    MIN_SERVICE_SAMPLES,
 };
 use crate::core::telemetry::{
     DurationHistogram, MessageTiming, RecentSnapshotState, SendTimingTelemetry, RECENT_WINDOW,

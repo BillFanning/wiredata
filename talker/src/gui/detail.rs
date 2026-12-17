@@ -8,7 +8,7 @@ use egui::{Align, Layout};
 use crate::core::{
     capacity::{
         measured_service_estimate, serial_line_estimate, service_sample_count, ChannelDemand,
-        MessageDemand, MIN_SERVICE_SAMPLES,
+        MessageDemand, ServiceCost, MIN_SERVICE_SAMPLES,
     },
     channel::InterfaceConfig,
     message::NmeaChecksumMode,
@@ -430,9 +430,15 @@ impl TalkerApp {
         );
         let service_source_label =
             service_timing_source_label(service_source, recent_snapshot_state);
+        // On serial the send call's wait is line time, which `serial`
+        // already counts (ADR-091).
+        let service_cost = ServiceCost::for_interface(matches!(
+            capacity_interface,
+            Some(InterfaceConfig::Serial(_))
+        ));
         let service_estimate = demand
             .filter(|demand| demand.is_active())
-            .and_then(|demand| measured_service_estimate(demand, service_timing));
+            .and_then(|demand| measured_service_estimate(demand, service_timing, service_cost));
         let service_samples = service_sample_count(service_timing);
         // Demand now comes from the running schedule whenever there is one, so
         // unapplied edits no longer make this figure describe something other
@@ -909,35 +915,24 @@ impl TalkerApp {
                                     } else {
                                         "running configuration"
                                     };
+                                    let (bounds, hover) = match estimate.cost {
+                                        ServiceCost::RenderAndSend => {
+                                            ("summed p99 bounds", &APP_HEADROOM_TOOLTIP)
+                                        }
+                                        ServiceCost::Render => {
+                                            ("render p99 bound", &SERIAL_APP_HEADROOM_TOOLTIP)
+                                        }
+                                    };
                                     detail_line(
                                         ui,
                                         format!(
-                                            "Application headroom ({estimate_kind}; {service_source_label}): {} · summed p99 bounds ≤ {} · capacity ~{}",
+                                            "Application headroom ({estimate_kind}; {service_source_label}): {} · {bounds} ≤ {} · capacity ~{}",
                                             compact_factor(estimate.headroom_factor()),
-                                            compact_duration(estimate.summed_p99_upper_bounds),
+                                            compact_duration(estimate.p99_upper_bounds),
                                             compact_rate(estimate.capacity_messages_per_second, "msg/s"),
                                         ),
                                         estimate.utilization >= 0.8,
-                                        &Hover::new(
-                                            "Application headroom estimates how many times \
-                                             faster Talker could build and send messages than the \
-                                             schedule needs.\n\n\
-                                             It adds the 99th-percentile render time to the \
-                                             99th-percentile send-call time, and compares the \
-                                             result with the message rate the running schedule \
-                                             asks for. A channel that is not running is estimated \
-                                             from the settings shown, with timing from its last \
-                                             run.\n\n\
-                                             It uses timing from the last ~10 s once there are 20 \
-                                             sends with both times. Otherwise it uses the whole \
-                                             run, once that has enough; recent timing is no \
-                                             longer used once its update is ten seconds old.\n\n\
-                                             It is an estimate, not a promise. Adding two 99th \
-                                             percentiles is not the same as the 99th percentile \
-                                             of the total. A write can return as soon as the data \
-                                             is in a driver's buffer, and messages due at the \
-                                             same moment still go one after another.",
-                                        ),
+                                        hover,
                                     );
                                 } else {
                                     let text = if service_samples == 0 {

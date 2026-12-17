@@ -1,12 +1,14 @@
 # Talker — Program Specification
-**Version:** 2.6.17
+**Version:** 2.6.18
 **Language:** Rust
 **Target Platforms:** Windows, macOS, Linux
 
-Revision note (2026-12-10) — Last completed run inside Diagnostics:
+Revision note (2026-12-17) — app headroom on serial:
 
-- **§4.4** — the Last completed run moves inside the channel's Diagnostics
-  drop-down, between the card and the log, as Listener's does (ADR-090).
+- **§4.4 and Capacity** — on a Serial channel, application headroom counts
+  render time only. A serial send call waits while its bytes go out, so
+  counting it counted the line twice and warned at about half the line's
+  capacity (ADR-091).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -314,7 +316,8 @@ The **detail pane** (right) shows the selected channel:
     not running; for Serial it reports UART line utilization and headroom against
     that configuration. A second line shows measured application
     headroom after warm-up from eligible timing covering the last ~10 seconds or
-    from cumulative run-wide timing. Recent timing whose update is ten seconds
+    from cumulative run-wide timing; on Serial it counts render time only
+    (ADR-091). Recent timing whose update is ten seconds
     old cannot supply this estimate; a warmed run-wide fallback is labelled
     explicitly. Low margin and physical serial oversubscription are amber.
   - *Cadence:* leads with the schedule — how many messages are sending and at
@@ -1166,6 +1169,10 @@ telemetry schema or runtime policy.
   slow-schedule or expired-snapshot fallback. The sum is not a joint p99. A
   retained run can describe an older draft, and a send call can return before bytes
   physically leave a driver or kernel buffer.
+- On a Serial channel, application headroom uses the render-p99 bound only
+  (ADR-091). A serial send call waits while its bytes go out, so its time is
+  mostly line time, which the line utilization already counts. The detailed
+  line names the bound it used, and send-call times stay in the timing lines.
 
 All capacity findings are advisory. They do not disable Start because deliberately
 oversubscribed schedules are useful tests; actual deadline, unsent, and throughput
