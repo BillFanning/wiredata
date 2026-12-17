@@ -30,6 +30,28 @@ found again. Remove an item when it is done: the commit says what changed.
   `try_send`, the port list's lock is not held while the system lists ports, and
   the join at close, the one wait, gives up after 2 s (ADR-076). If it happens
   again, leave the window open and record its thread states before closing it.
+- [ ] **App headroom warns falsely on a serial channel.** Found in a hand
+  check on 2026-12-17: two NMEA messages at 6.5 msg/s over COM4 at 9600 baud
+  showed "serial 46%" beside "app ~1.20x headroom" and a warning. On Windows a
+  serial send waits while its bytes go out, about 75 ms for a 72-byte
+  sentence, so the send-call p99 in `measured_service_estimate` is mostly line
+  time. Rounding to the top of its histogram bucket counts it as 128 ms. The
+  line is then counted twice: once, accurately, as "serial 46%", and again as
+  an app limit at about 83%. The spec's capacity section expects a send to
+  return early, never to wait on the wire. To fix: keep wire time out of the
+  app figure on serial, or replace the app figure there with the serial one.
+  Either way it needs an amendment to the spec's capacity section and an ADR.
+  The readout is built in `talker/src/gui/detail.rs`.
+- [ ] **A widget changes id between passes.** Seen in a hand check on
+  2026-12-17, in a debug build just after loading a two-channel profile, and
+  again later while it ran: egui's debug-only check reported "Widget rect
+  [[23.9 226.7] - [67.0 245.1]] changed id between passes", and the same at
+  y 187.5. Both rects are 43 by 18 points near the left edge, 39 points
+  apart, so probably the same widget in two channel-list rows. Two old ids
+  became one new one, which points at an id taken from a counter or from
+  changing state rather than from the channel. Find it and give it a stable
+  id (`id_salt` from the channel's identity). Release builds skip the check,
+  but an unstable id can still lose a widget's state or a click.
 - [ ] **Cache the Cadence grouping and its tooltip.** `cadence_groups` allocates
   and `cadence_tooltip` builds about 1 kB of text every repaint, hovered or not.
   The better shape is a `wiredata-ui` change so `signal_row` builds its tooltip

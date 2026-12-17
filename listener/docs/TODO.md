@@ -16,7 +16,17 @@ again. Remove an item when it is done: the commit says what changed.
   (ADR-049, ADR-052).** While the CLI is still opening a slow serial port, a
   Windows logoff should stop it and finalize the recordings already running.
   An automated test covers the code path; this checks the real OS. Optional:
-  do it when convenient.
+  do it when convenient. A plain sign-out was tried on 2026-12-17, with no
+  slow port to hand (FTDI ports open at once): Windows closed the CLI's
+  console as soon as sign-out began, and Listener stopped gracefully on
+  that, a minute before the sign-out was cancelled. So a CLI in a console
+  window stops through the console's close, not through `WM_ENDSESSION`. Still
+  to do: a port that is slow to open, and a run with no console window.
+- [ ] **Say in the event log which request stopped a CLI run.** The reason
+  (Ctrl-C, console close, logoff, shutdown) reaches only the console, so when
+  Windows closes the console the reason goes with it. The 2026-12-17 sign-out
+  check could not tell a console close from a logoff for that reason. The
+  work lands in `listener/src/cli/mod.rs`; talker's CLI should match.
 - [ ] **Check Mark placement on serial, by hand (§50.2 Placement, ADR-102).**
   With a Display recording on and a Timestamp rule (Before) on `$GPGGA`, feed
   NMEA over serial, where reads are short. Every `$GPGGA` line should have its
