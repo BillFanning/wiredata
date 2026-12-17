@@ -251,29 +251,13 @@ impl TalkerApp {
                     });
                     // Line 2: connection details.
                     ui.weak(&row.summary);
-                    // Line 3: live local-acceptance stats,
-                    // weak like listener's stats line. A stopped channel
-                    // keeps the line's height, so starting one does not push
-                    // the cards below it down.
-                    if row.phase == crate::core::supervisor::ChannelPhase::Stopped {
-                        ui.scope_builder(egui::UiBuilder::new().invisible(), |ui| {
-                            ui.weak("Sent: 0");
-                        });
-                    } else {
-                        let rate = if row.per_sec > 0.05 {
-                            format!(" \u{00B7} {:.1} msg/s", row.per_sec)
-                        } else {
-                            String::new()
-                        };
-                        ui.label(
-                            egui::RichText::new(format!("Sent: {}{rate}", row.sent)).weak(),
-                        )
-                        .on_hover(&Hover::new(
-                            "The messages the interface accepted since this channel started.\n\n\
-                             That does not confirm they reached the wire or a receiver. The rate \
-                             is the average over the last five seconds.",
-                        ));
-                    }
+                    // Line 3: live local-acceptance stats.
+                    sent_line(
+                        ui,
+                        row.phase == crate::core::supervisor::ChannelPhase::Stopped,
+                        row.sent,
+                        row.per_sec,
+                    );
                     // Line 4: per-severity log counts (since the channel's
                     // last start) — the shared row line (info · warn · err;
                     // historical counts recede on background tabs).
@@ -370,5 +354,62 @@ impl TalkerApp {
             ui.add_space(selection::TAB_JOIN_MARGIN);
         }
         selected_tab_rect.map(|rect| selection::SelectedTab::new(rect, clip_rect))
+    }
+}
+
+/// A channel card's "Sent:" line, weak like listener's stats line, and the
+/// label's response. A stopped channel draws it invisibly, so the line keeps
+/// its height and starting a channel does not push the cards below it down.
+/// Both states draw inside one scope, so the label keeps its id when the
+/// channel starts.
+fn sent_line(ui: &mut egui::Ui, stopped: bool, sent: u64, per_sec: f32) -> egui::Response {
+    let builder = if stopped {
+        egui::UiBuilder::new().invisible()
+    } else {
+        egui::UiBuilder::new()
+    };
+    ui.scope_builder(builder, |ui| {
+        if stopped {
+            return ui.weak("Sent: 0");
+        }
+        let rate = if per_sec > 0.05 {
+            format!(" \u{00B7} {per_sec:.1} msg/s")
+        } else {
+            String::new()
+        };
+        ui.label(egui::RichText::new(format!("Sent: {sent}{rate}")).weak())
+            .on_hover(&Hover::new(
+                "The messages the interface accepted since this channel started.\n\n\
+                 That does not confirm they reached the wire or a receiver. The rate \
+                 is the average over the last five seconds.",
+            ))
+    })
+    .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The "Sent:" line's label id in one frame of a fresh context.
+    fn sent_label_id(ctx: &egui::Context, stopped: bool) -> egui::Id {
+        let mut id = None;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            id = Some(sent_line(ui, stopped, 0, 0.0).id);
+        });
+        id.expect("the frame ran")
+    }
+
+    #[test]
+    fn the_sent_line_keeps_its_id_when_a_channel_starts() {
+        // A channel that has just started still reads "Sent: 0", in the
+        // same place as the stopped line. Under a new id there, egui's debug
+        // check reports a widget that changed id between passes, and any
+        // state kept under the old id is lost. Equal ids do not show the
+        // rects match; the text is the same, so they do.
+        let ctx = egui::Context::default();
+        let stopped = sent_label_id(&ctx, true);
+        let started = sent_label_id(&ctx, false);
+        assert_eq!(stopped, started);
     }
 }

@@ -42,16 +42,6 @@ found again. Remove an item when it is done: the commit says what changed.
   app figure on serial, or replace the app figure there with the serial one.
   Either way it needs an amendment to the spec's capacity section and an ADR.
   The readout is built in `talker/src/gui/detail.rs`.
-- [ ] **A widget changes id between passes.** Seen in a hand check on
-  2026-12-17, in a debug build just after loading a two-channel profile, and
-  again later while it ran: egui's debug-only check reported "Widget rect
-  [[23.9 226.7] - [67.0 245.1]] changed id between passes", and the same at
-  y 187.5. Both rects are 43 by 18 points near the left edge, 39 points
-  apart, so probably the same widget in two channel-list rows. Two old ids
-  became one new one, which points at an id taken from a counter or from
-  changing state rather than from the channel. Find it and give it a stable
-  id (`id_salt` from the channel's identity). Release builds skip the check,
-  but an unstable id can still lose a widget's state or a click.
 - [ ] **Cache the Cadence grouping and its tooltip.** `cadence_groups` allocates
   and `cadence_tooltip` builds about 1 kB of text every repaint, hovered or not.
   The better shape is a `wiredata-ui` change so `signal_row` builds its tooltip

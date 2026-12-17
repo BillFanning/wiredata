@@ -813,16 +813,7 @@ impl ListenerApp {
             };
             ui.checkbox(flag, "Record on start").on_hover(hover);
         }
-        if status != ChannelStatus::Running {
-            // The button is taller than the checkbox: keep its space while
-            // stopped, so the row does not grow when the channel starts.
-            ui.scope_builder(egui::UiBuilder::new().invisible(), |ui| {
-                ui.add(
-                    egui::Button::new("Record").min_size(egui::vec2(CONTROL_BUTTON_SIZE.x, 0.0)),
-                );
-            });
-            return;
-        }
+        let running = status == ChannelStatus::Running;
         let draft = self
             .edit_draft
             .as_ref()
@@ -834,15 +825,12 @@ impl ListenerApp {
         });
         // A recording in a gap is still on — it resumes by itself — so it
         // offers Stop, not Record.
-        let recording_now = recording.is_some_and(RecordingState::is_on);
+        let recording_now = running && recording.is_some_and(RecordingState::is_on);
         let label = if recording_now { "Stop" } else { "Record" };
-        // Match the start-channel button's *width* (96) but keep the default height —
-        // a full CONTROL_BUTTON_SIZE min_size plus a long label made it both too wide
-        // and too tall. Short labels fit the 96px width.
-        let resp = ui.add_enabled(
-            has_dest || recording_now,
-            egui::Button::new(label).min_size(egui::vec2(CONTROL_BUTTON_SIZE.x, 0.0)),
-        );
+        let resp = record_control(ui, running, label, has_dest || recording_now);
+        if !running {
+            return;
+        }
         let resp = if !has_dest && !recording_now {
             resp.on_hover_text("Set a destination below first")
         } else {
@@ -1056,14 +1044,53 @@ fn port_problem_changed(seen: &mut Option<(ChannelId, bool)>, id: ChannelId, sho
     changed
 }
 
+/// A tap's Record or Stop button, and its response. It keeps the start
+/// button's width (96) with the default height: a full `CONTROL_BUTTON_SIZE`
+/// made a long label both too wide and too tall. A channel that is not
+/// running draws it invisibly: the button is taller than the checkbox, so the
+/// row would otherwise grow when the channel starts. Both states draw inside
+/// one scope, so the button keeps its id when the channel starts.
+fn record_control(ui: &mut egui::Ui, running: bool, label: &str, enabled: bool) -> egui::Response {
+    let builder = if running {
+        egui::UiBuilder::new()
+    } else {
+        egui::UiBuilder::new().invisible()
+    };
+    let button = egui::Button::new(label).min_size(egui::vec2(CONTROL_BUTTON_SIZE.x, 0.0));
+    ui.scope_builder(builder, |ui| ui.add_enabled(enabled, button))
+        .inner
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        port_problem_changed, problem_text, udp_bind_hint, unbroken_facts, FINAL_SNAPSHOT_TOOLTIP,
-        THROUGHPUT_TOOLTIP,
+        port_problem_changed, problem_text, record_control, udp_bind_hint, unbroken_facts,
+        FINAL_SNAPSHOT_TOOLTIP, THROUGHPUT_TOOLTIP,
     };
     use crate::core::ChannelId;
     use crate::transport::serial::open_error_prefix;
+
+    /// The Record button's id in one frame of `ctx`.
+    fn record_button_id(ctx: &egui::Context, running: bool) -> egui::Id {
+        let mut id = None;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            id = Some(record_control(ui, running, "Record", true).id);
+        });
+        id.expect("the frame ran")
+    }
+
+    #[test]
+    fn the_record_button_keeps_its_id_when_a_channel_starts() {
+        // The stopped row holds the button's place with an invisible copy.
+        // Under a new id there once the channel runs, egui's debug check
+        // reports a widget that changed id between passes, and any state
+        // kept under the old id is lost. Equal ids do not show the rects
+        // match; the label and size are the same, so they do.
+        let ctx = egui::Context::default();
+        let stopped = record_button_id(&ctx, false);
+        let started = record_button_id(&ctx, true);
+        assert_eq!(stopped, started);
+    }
 
     /// The facts line wraps only at its separators: within a fact every
     /// space is non-breaking, and the separators keep their plain spaces.
