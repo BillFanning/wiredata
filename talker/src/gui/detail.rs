@@ -90,12 +90,12 @@ fn show_per_message_table(ui: &mut egui::Ui, rows: &[MessageRow]) {
                 ui.label(egui::RichText::new(&row.sends).size(12.0));
                 ui.label(egui::RichText::new(&row.late).size(12.0));
                 ui.label(egui::RichText::new(&row.send_call).size(12.0));
-                // Only the culprit column is toned. Lateness is not scored
-                // against an invented budget, so a late row stays neutral;
-                // having delayed another message is an attributable fact.
-                // The culprit's cells carry the ⚠; their words stay in the
-                // text colour (ADR-085).
-                let tone = if row.costs_others {
+                // Only the culprit columns are toned, and only on the row of
+                // the message that cost the others most (ADR-092). Lateness is
+                // not scored against an invented budget, so a late row stays
+                // neutral. The culprit's cells carry the ⚠; their words stay
+                // in the text colour (ADR-085).
+                let tone = if row.culprit {
                     wiredata_ui::diagnostics::SignalTone::Warning
                 } else {
                     wiredata_ui::diagnostics::SignalTone::Neutral

@@ -1468,7 +1468,8 @@ interface behavior changes.
 
 ## ADR-045 — Deadline delay is charged to the send that caused it
 
-**Status:** Accepted 2026-07-31. Its scope limit is amended by ADR-051.
+**Status:** Accepted 2026-07-31. Its scope limit is amended by ADR-051, and
+which rows the table marks by ADR-092.
 
 **Context:** A channel runs every one of its messages on a single thread, so any
 send holds that thread against every other message's deadline. Every
@@ -1874,7 +1875,8 @@ colour alone is the bug.**
 
 ## ADR-051 — A missed send is attributed where it was missed
 
-**Status:** Accepted 2026-08-06. Amends the scope limit in ADR-045.
+**Status:** Accepted 2026-08-06. Amends the scope limit in ADR-045. ADR-092
+amends the order of the callout's lines.
 
 **Context:** ADR-045 measured which send caused a deadline to be *late*, and was
 explicit that this could not explain a send that was *missed*: a skipped cadence
@@ -3661,6 +3663,48 @@ lines show it.
 
 **Consequences:** On serial, app headroom describes Talker's own work and the
 line figure describes the line, so neither warns for the other.
+
+## ADR-092 — The missed-send callout leads with the larger share, and marks one message
+
+**Status:** Accepted 2026-12-18. Amends the wording of ADR-051's
+amount-stating branch and the per-message marks of ADR-045.
+
+**Context:** A hand check ran five messages every 3 ms. Of 792 misses, 37 came
+due during another message's send and 755 while no send was in progress; the
+card showed the channel up to 14 ms behind schedule. The callout led with the
+37, named message #1 for 32 of them, and called the 755 "no cause is known".
+The per-message table marked every message with any cost ⚠, including blocks
+of under 10 µs that cost three misses in 20,000 sends. Both drew the eye to
+the least of it; the late wake that caused most of the misses was the line
+the reader had to work out.
+
+**Decision:**
+
+- **The larger share leads.** When the remainder is at least as large as the
+  measured part, it comes first: "came due while no message was being sent",
+  then the run's worst lateness and "so it most likely woke late from its
+  timer". The measured part follows, with the message behind most of it.
+  When the measured part is larger, the order and wording are as before.
+- **One message is marked.** The message that cost the others most — most
+  misses measured behind its sends, or else the longest total delay — is the
+  one the callout names, and its row alone marks Longest block and Cost to
+  others ⚠. One rule (`culprit`) chooses it for both.
+- "1 send", not "1 sends", in Longest block.
+
+**Boundary:** "Most likely woke late" is a reading of measured lateness, not a
+measurement, and the hover says so: time spent preparing a message leaves the
+same gap. The remainder is still never called idle. Attribution itself is
+unchanged.
+
+**Alternatives considered:**
+
+- **A threshold for the per-message mark:** any fixed share is an invented
+  budget, which ADR-045 rejects for lateness for the same reason.
+- **Keep the order and add the lateness to "no cause is known":** still leads
+  with the smaller figure.
+
+**Consequences:** The callout's first line after the total is where most of
+the misses came from, and the table points at one message.
 
 ## Open questions
 

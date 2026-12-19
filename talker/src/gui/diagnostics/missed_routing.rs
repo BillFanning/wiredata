@@ -63,6 +63,35 @@ pub(in crate::gui) struct MissedSendEvidence {
     pub service: Option<ServiceEstimate>,
 }
 
+/// The message whose sends were in progress when the most other cadence
+/// points were skipped, measured as each one happened (ADR-051).
+fn most_missed(per_message: &[MessageTiming]) -> Option<(usize, &MessageTiming)> {
+    per_message
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.missed_others > 0)
+        .max_by_key(|(_, message)| message.missed_others)
+}
+
+/// The message whose sends delayed the others longest in total (ADR-045).
+fn most_blocking(per_message: &[MessageTiming]) -> Option<(usize, &MessageTiming)> {
+    per_message
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| !message.blocked_others.is_zero())
+        .max_by_key(|(_, message)| message.blocked_others)
+}
+
+/// The message that cost the others most: the one the missed-send callout
+/// names, and the one per-message row that carries the attention tone
+/// (ADR-092). Misses outrank delay, because they are measured where they
+/// happened.
+pub(in crate::gui) fn culprit(per_message: &[MessageTiming]) -> Option<usize> {
+    most_missed(per_message)
+        .or_else(|| most_blocking(per_message))
+        .map(|(index, _)| index)
+}
+
 /// "1 send" or "12 sends", with a thousands separator on the count.
 fn sends(count: u64) -> String {
     let noun = if count == 1 { "send" } else { "sends" };
@@ -71,12 +100,15 @@ fn sends(count: u64) -> String {
 
 /// The amount-stating branch: how many sends were skipped while some message
 /// was being sent, which message accounts for most of them, and how many
-/// remain with no known cause, so the numbers add up.
+/// remain with no known cause, so the numbers add up. The larger share leads
+/// (ADR-092). When it is the remainder, the run's worst lateness, `worst_late`,
+/// says what most likely caused it.
 fn measured_routing(
     missed: u64,
     index: usize,
     message: &MessageTiming,
     attributed: u64,
+    worst_late: Option<std::time::Duration>,
 ) -> MissedSendRouting {
     let number = index + 1;
     // ", whose longest send took 120 ms", or nothing when no send was seen to
@@ -108,15 +140,41 @@ fn measured_routing(
     };
 
     // With a remainder, one line each for the total, the measured part and the
-    // remainder, so the arithmetic can be read down the callout.
-    let text = if attributed >= missed {
+    // remainder, so the arithmetic can be read down the callout. The larger
+    // share comes first (ADR-092).
+    let remainder = missed.saturating_sub(attributed);
+    let remainder_leads = remainder > 0 && remainder >= attributed;
+    let text = if remainder == 0 {
         let all = if missed == 1 { "" } else { "all " };
         format!("{total}, {all}while {busy}.")
+    } else if remainder_leads {
+        let behind = worst_late.map_or_else(String::new, |worst| {
+            format!(
+                " The channel was up to {} behind schedule, so it most likely woke late from \
+                 its timer.",
+                compact_duration(worst)
+            )
+        });
+        let during = if only_one_message {
+            format!("while it was sending message #{number}{longest}")
+        } else {
+            format!(
+                "while it was sending another message, {} of them during message \
+                 #{number}{longest}",
+                thousands(message.missed_others)
+            )
+        };
+        format!(
+            "{total}.\n{} came due while no message was being sent.{behind}\n{} came due \
+             {during}.",
+            thousands(remainder),
+            thousands(attributed)
+        )
     } else {
         format!(
             "{total}.\n{} came due while {busy}.\nNo cause is known for the remaining {}.",
             thousands(attributed),
-            thousands(missed - attributed)
+            thousands(remainder)
         )
     };
 
@@ -131,7 +189,15 @@ fn measured_routing(
     let table = "Per-message timing lists every message's figures; the longest send is its \
                  Longest block column.";
     let mut explanation = vec![counted, table];
-    if attributed < missed {
+    if remainder_leads {
+        explanation.push(
+            "\"Most likely woke late\" is a reading of the lateness, not a measurement. No \
+             message was being sent when those sends came due, and the channel was more than \
+             an interval behind its schedule. A late wake from the timer leaves exactly that; so \
+             would time spent preparing a message, which the render times under Timing & \
+             runtime details show. It does not mean the channel was idle.",
+        );
+    } else if remainder > 0 {
         explanation.push(
             "\"No cause is known\" means no message was being sent when those sends came due. \
              That does not mean the channel was idle: it may have woken late from its timer, or \
@@ -174,18 +240,10 @@ pub(in crate::gui) fn missed_send_routing(
         return None;
     }
 
-    let blocker = per_message
-        .iter()
-        .enumerate()
-        .filter(|(_, message)| !message.blocked_others.is_zero())
-        .max_by_key(|(_, message)| message.blocked_others);
+    let blocker = most_blocking(per_message);
     // Measured where the miss happened rather than inferred from lateness, so
     // this outranks `blocker` when both are present.
-    let measured = per_message
-        .iter()
-        .enumerate()
-        .filter(|(_, message)| message.missed_others > 0)
-        .max_by_key(|(_, message)| message.missed_others);
+    let measured = most_missed(per_message);
     let active_messages = per_message
         .iter()
         .filter(|message| !message.interval.is_zero())
@@ -214,7 +272,13 @@ pub(in crate::gui) fn missed_send_routing(
                 .iter()
                 .map(|message| message.missed_others)
                 .sum();
-            measured_routing(missed, index, message, attributed)
+            // The run's worst lateness, over every message: what a late
+            // wake would have shown.
+            let worst_late = per_message
+                .iter()
+                .filter_map(|message| message.deadline_lateness.max())
+                .max();
+            measured_routing(missed, index, message, attributed, worst_late)
         } else if let Some((index, message)) = blocker {
             let number = index + 1;
             MissedSendRouting::new(
@@ -500,6 +564,54 @@ mod tests {
             !none_active.text.contains("This message's send"),
             "zero active messages must not be described as one: {none_active:?}"
         );
+    }
+
+    /// The hand check that raised ADR-092: five messages every 3 ms, 792
+    /// misses, 37 placed behind another message's send and 755 not, with the
+    /// channel up to 14 ms behind. The callout led with the 37 and called the
+    /// 755 unknown, though the lateness on the same card points at a late wake.
+    #[test]
+    fn misses_mostly_unplaced_lead_with_the_lateness_that_explains_them() {
+        let message = |missed_others, worst_late_ms| {
+            let mut timing = MessageTiming {
+                interval: Duration::from_millis(3),
+                missed_others,
+                longest_block: Duration::from_micros(if missed_others > 0 { 8 } else { 0 }),
+                ..MessageTiming::default()
+            };
+            timing
+                .deadline_lateness
+                .record(Duration::from_millis(worst_late_ms));
+            timing
+        };
+        let per_message = [message(32, 14), message(3, 9), message(2, 9), message(0, 9)];
+        let routing = missed_send_routing(
+            &MissedSendEvidence {
+                missed: 792,
+                interface_erroring: false,
+                failed: 0,
+                serial_oversubscribed: false,
+                service: None,
+            },
+            &per_message,
+        )
+        .unwrap();
+        assert_eq!(
+            routing.text,
+            "792 scheduled sends were missed.\n\
+             755 came due while no message was being sent. The channel was up to 14 ms behind \
+             schedule, so it most likely woke late from its timer.\n\
+             37 came due while it was sending another message, 32 of them during message #1, \
+             whose longest send took 8.00 µs."
+        );
+        let hover = routing.hover.text();
+        assert!(hover.contains("not a measurement"), "{hover}");
+        assert!(
+            hover.contains("does not mean the channel was idle"),
+            "{hover}"
+        );
+        assert!(!hover.contains("No cause is known"), "{hover}");
+        assert_eq!(culprit(&per_message), Some(0), "the row it names is #1");
     }
 
     /// The one branch entitled to state an amount rather than a lead, and the

@@ -13,6 +13,13 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-17) — app headroom on serial:
+
+- **§4.4 and Capacity** — on a Serial channel, application headroom counts
+  render time only. A serial send call waits while its bytes go out, so
+  counting it counted the line twice and warned at about half the line's
+  capacity (ADR-091).
+
 Revision note (2026-12-10) — Last completed run inside Diagnostics:
 
 - **§4.4** — the Last completed run moves inside the channel's Diagnostics

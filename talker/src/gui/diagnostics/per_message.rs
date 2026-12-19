@@ -29,9 +29,10 @@ pub(in crate::gui) struct MessageRow {
     /// every message it delayed, so it can exceed `longest_block` and is never
     /// an elapsed time), and cadence points others lost outright.
     pub cost_to_others: String,
-    /// This message delayed or displaced others, so its row carries the
-    /// attention tone.
-    pub costs_others: bool,
+    /// This is the message that cost the others most, the one the missed-send
+    /// callout names, so its row alone carries the attention tone (ADR-092).
+    /// Smaller costs on other rows stay plain.
+    pub culprit: bool,
 }
 
 /// Per-message cells follow the shared timing readout model (ADR-046), but the
@@ -54,6 +55,7 @@ pub(in crate::gui) fn per_message_rows(
     counts: &[u64],
     timing: &[MessageTiming],
 ) -> Vec<MessageRow> {
+    let culprit = culprit(timing);
     timing
         .iter()
         .enumerate()
@@ -83,8 +85,13 @@ pub(in crate::gui) fn per_message_rows(
                 longest_block: if message.longest_block.is_zero() {
                     NO_MEASUREMENT.to_owned()
                 } else {
+                    let noun = if message.blocking_sends == 1 {
+                        "send"
+                    } else {
+                        "sends"
+                    };
                     format!(
-                        "{} in {} sends",
+                        "{} in {} {noun}",
                         compact_duration(message.longest_block),
                         thousands(message.blocking_sends)
                     )
@@ -102,7 +109,7 @@ pub(in crate::gui) fn per_message_rows(
                         thousands(message.missed_others)
                     ),
                 },
-                costs_others: !message.blocked_others.is_zero() || message.missed_others > 0,
+                culprit: culprit == Some(index),
             }
         })
         .collect()
@@ -171,7 +178,7 @@ mod tests {
         assert_eq!(rows[0].late, "worst 9 ms of 1");
         assert_eq!(rows[0].longest_block, "—");
         assert_eq!(rows[0].cost_to_others, "—");
-        assert!(!rows[0].costs_others);
+        assert!(!rows[0].culprit);
 
         // #2 is barely late itself, and is charged for what it cost.
         assert_eq!(rows[1].label, "#2");
@@ -182,7 +189,50 @@ mod tests {
         // so neither may be read as a duration the channel actually spent.
         assert_eq!(rows[1].longest_block, "120 ms in 4 sends");
         assert_eq!(rows[1].cost_to_others, "430 ms late · 37 missed");
-        assert!(rows[1].costs_others);
+        assert!(rows[1].culprit);
+    }
+
+    #[test]
+    fn one_blocking_send_is_one_send() {
+        let message = MessageTiming {
+            interval: Duration::from_millis(3),
+            blocked_others: Duration::from_micros(5),
+            blocking_sends: 1,
+            longest_block: Duration::from_micros(8),
+            ..MessageTiming::default()
+        };
+        let rows = per_message_rows(&[10], &[MessageTiming::default(), message]);
+        assert_eq!(rows[1].longest_block, "8.00 µs in 1 send");
+    }
+
+    /// The hand check that raised ADR-092: five messages due together every
+    /// 3 ms. Message #1 was charged with 32 misses, #2 and #3 with a few each
+    /// for blocks of under 10 µs. Only the message the callout names is
+    /// marked; the small costs keep their figures and lose the mark.
+    #[test]
+    fn only_the_message_that_cost_the_others_most_is_marked() {
+        let cost = |missed_others, blocked_us| MessageTiming {
+            interval: Duration::from_millis(3),
+            missed_others,
+            blocked_others: Duration::from_micros(blocked_us),
+            blocking_sends: u64::from(blocked_us > 0),
+            longest_block: Duration::from_micros(blocked_us),
+            ..MessageTiming::default()
+        };
+        let timing = [cost(32, 0), cost(3, 5), cost(2, 5), cost(0, 0)];
+        let rows = per_message_rows(&[20_316, 20_307, 20_306, 20_305], &timing);
+        let marked: Vec<bool> = rows.iter().map(|row| row.culprit).collect();
+        assert_eq!(marked, [true, false, false, false]);
+        assert_eq!(rows[1].cost_to_others, "5.00 µs late · 3 missed");
+
+        // With no misses, the message that delayed the others longest is the
+        // one named and marked.
+        let timing = [cost(0, 40), cost(0, 400), cost(0, 0)];
+        let marked: Vec<bool> = per_message_rows(&[1, 1, 1], &timing)
+            .iter()
+            .map(|row| row.culprit)
+            .collect();
+        assert_eq!(marked, [false, true, false]);
     }
 
     /// The Sends column already carries the count, so a timing cell repeats it

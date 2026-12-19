@@ -1,14 +1,15 @@
 # Talker — Program Specification
-**Version:** 2.6.18
+**Version:** 2.6.19
 **Language:** Rust
 **Target Platforms:** Windows, macOS, Linux
 
-Revision note (2026-12-17) — app headroom on serial:
+Revision note (2026-12-18) — missed-send wording:
 
-- **§4.4 and Capacity** — on a Serial channel, application headroom counts
-  render time only. A serial send call waits while its bytes go out, so
-  counting it counted the line twice and warned at about half the line's
-  capacity (ADR-091).
+- **§4.4 Missed-send routing** — the larger share of the misses comes first.
+  When most came due while no message was being sent, the line gives the
+  run's worst lateness and says the channel most likely woke late (ADR-092).
+- **§4.4 Per-message timing** — only the message that cost the others most
+  marks its Longest block and Cost to others cells ⚠ (ADR-092).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -358,9 +359,12 @@ The **detail pane** (right) shows the selected channel:
     The amount-stating branch closes its arithmetic in full sentences, one line
     each: the total missed; how many came due while another message was being
     sent, with the message behind most of them and its longest send; and the
-    remainder, for which no cause is known. It never calls the channel idle: a
-    late wake, other work, and a genuinely free thread all leave the same gap
-    in this measurement. A message is not counted against its own missed
+    remainder, which came due while no message was being sent. The larger of
+    the two shares comes first (ADR-092). A remainder that leads also states
+    the run's worst lateness and that the channel most likely woke late from
+    its timer; one that follows reads "no cause is known". It never calls the
+    channel idle: a late wake, other work, and a genuinely free thread all
+    leave the same gap in this measurement. A message is not counted against its own missed
     points; a send lasting longer than that message's interval is compared
     through **Send call** instead.
 
@@ -385,7 +389,10 @@ The **detail pane** (right) shows the selected channel:
     be presented as a duration the channel was held — and the cadence points
     others lost outright while it was sending. Neither converts into the other.
     All three are attributed by matching each deadline and skipped point to the
-    send that was holding the channel when it passed. Because a channel handles
+    send that was holding the channel when it passed. Only the row of the
+    message that cost the others most — the one the missed-send callout
+    names — marks those two cells ⚠; smaller costs on other rows keep their
+    figures unmarked (ADR-092). Because a channel handles
     its messages one at a time, the message
     recording the lateness and the message causing it are routinely different
     rows; the table exists so that comparison is a single read across a row. An
