@@ -13,6 +13,14 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-18) — missed-send wording:
+
+- **§4.4 Missed-send routing** — the larger share of the misses comes first.
+  When most came due while no message was being sent, the line gives the
+  run's worst lateness and says the channel most likely woke late (ADR-092).
+- **§4.4 Per-message timing** — only the message that cost the others most
+  marks its Longest block and Cost to others cells ⚠ (ADR-092).
+
 Revision note (2026-12-17) — app headroom on serial:
 
 - **§4.4 and Capacity** — on a Serial channel, application headroom counts

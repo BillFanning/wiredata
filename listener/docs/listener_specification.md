@@ -1,15 +1,16 @@
-# Listener Specification v2.7.13
+# Listener Specification v2.7.14
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-12-17) — the stop reason in the event log:
+Revision note (2026-12-18) — console output that goes away:
 
-- **§3.1 Stop signals.** The event log records which request stopped a CLI
-  run. Windows closes the console as a sign-out begins, so the console's line
-  alone could lose it.
+- **§3.1 Output that goes away.** When writing to standard output or standard
+  error fails, as on a pipe whose reader has ended, a CLI run keeps running
+  and the event log says so once. No console write can end the run
+  (ADR-106).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -102,6 +103,12 @@ ADR-046:
   counted, and the closing lines say how many. The final summary is printed
   after the Channels have stopped and is never dropped. The event log (§118)
   is the record.
+- **Output that goes away never ends a run** (ADR-106). When writing to
+  standard output or standard error fails, such as on a pipe whose reader has
+  ended, the Channels keep running and the event log gets one WARNING per
+  stream, naming it and the error. A lost standard output is also said on
+  standard error. Listener learns of the loss only when it next writes to that
+  stream, and the exit code does not change.
 - **Stop signals.** Ctrl-C, SIGTERM on Linux, and console close, logoff and
   shutdown on Windows all perform the graceful stop of §113. A stop request is
   acted on even while a port is still opening: the open is left behind, and the

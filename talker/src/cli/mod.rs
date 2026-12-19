@@ -9,6 +9,7 @@ use wiredata_ui::format::thousands;
 
 use crate::core::{
     channel::{describe_problems, ChannelConfig, ChannelId, PreparedRun},
+    console::{self, Console, Stream},
     logging::{self, FileLogConfig, Rotation},
     message::decode_utf8_lossy_latin1,
     profile::{self, Profile},
@@ -252,7 +253,7 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
     let (mut profile, path) = match load_profile(&args) {
         Ok(loaded) => loaded,
         Err(err) => {
-            eprintln!("ERROR: {err:#}");
+            console::print(Stream::Err, format_args!("ERROR: {err:#}"));
             return Ok(EXIT_CANNOT_START);
         }
     };
@@ -274,10 +275,11 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
         logging_config.file = Some(resolve_log_file(log_file.as_deref())?);
     }
     let log = logging::init(&logging_config, None).context("initializing logging")?;
+    let console = log.console();
 
     tracing::info!("profile {:?} loaded", profile.name);
     if profile.channels.is_empty() {
-        eprintln!("ERROR: the profile has no channels");
+        console.err_line("ERROR: the profile has no channels");
         return Ok(EXIT_CANNOT_START);
     }
 
@@ -289,7 +291,7 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
         Ok(runs) => runs,
         Err(problems) => {
             for problem in problems {
-                eprintln!("ERROR: {problem}");
+                console.err_line(format_args!("ERROR: {problem}"));
             }
             return Ok(EXIT_CANNOT_START);
         }
@@ -324,11 +326,11 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
             match config.open() {
                 Ok(interface) => opened.push(interface),
                 Err(err) => {
-                    eprintln!(
+                    console.err_line(format_args!(
                         "ERROR: channel {} did not open: {err:#} — stopping, because \
                          --require-all is set",
                         who.label
-                    );
+                    ));
                     return Ok(EXIT_CANNOT_START);
                 }
             }
@@ -424,10 +426,11 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
     // formatted here, in one order, so they cannot interleave mid-line across
     // channels, and written to stdout on their own thread (TG-3). The health
     // lines go to stderr, so they are never mixed into echoed data and
-    // `--quiet` does not hide them.
+    // `--quiet` does not hide them. No console write can end the run: a
+    // stream that stops taking lines is said once in the log (ADR-093).
     let echo = args.echo;
     let mut echo_out = if echo {
-        Some(EchoWriter::start().context("starting the --echo writer")?)
+        Some(EchoWriter::start(&console).context("starting the --echo writer")?)
     } else {
         None
     };
@@ -439,7 +442,7 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
     let ticker = crossbeam_channel::tick(Duration::from_secs(1));
     let say = |line: Option<String>| {
         if let Some(line) = line {
-            eprintln!("{line}");
+            console.err_line(line);
         }
     };
     loop {
@@ -450,9 +453,7 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
                 match status {
                     TalkerStatus::SendSample { channel, payload, .. } => {
                         if let (Some(out), Some(&index)) = (echo_out.as_mut(), echo_index.get(&channel)) {
-                            if let Some(line) = out.write(echo_line(index, &payload, echo_format, tag)) {
-                                eprintln!("{line}");
-                            }
+                            out.write(echo_line(index, &payload, echo_format, tag));
                         }
                     }
                     TalkerStatus::OpenFailed {
@@ -509,8 +510,9 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
                     }
                 }
                 for line in health.reminders(Instant::now()) {
-                    eprintln!("{line}");
+                    console.err_line(line);
                 }
+                report_lost_output(&console);
                 if stopping_since.is_some_and(|since| since.elapsed() >= STOP_LIMIT) {
                     stop_incomplete = true;
                     break;
@@ -568,6 +570,9 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
         ));
     }
     let status = exit_status(stop_incomplete, health.degraded());
+    // A stream lost since the last tick is said while the log can still
+    // take it.
+    report_lost_output(&console);
     // Writes out what the log queue holds. A held Windows logoff or shutdown
     // goes ahead only after this and the closing lines: Windows may end the
     // process straight away.
@@ -575,7 +580,7 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
         closing.push(warning);
     }
     for line in closing {
-        eprintln!("{line}");
+        console.err_line(line);
     }
     windows_stop.finish();
     Ok(status)
@@ -585,6 +590,28 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
 /// drive that stopped answering is given up on, so it cannot hold the
 /// process open after the channels have stopped.
 const LOG_STOP_LIMIT: Duration = Duration::from_secs(2);
+
+/// Say once, in the log, that a console stream stopped taking lines
+/// (ADR-093). A lost standard output is also said on standard error, where it
+/// may still be seen.
+fn report_lost_output(console: &Console) {
+    for (stream, error) in console.newly_lost() {
+        let warning = lost_output_warning(stream, &error);
+        tracing::warn!("{warning}");
+        if stream == Stream::Out {
+            console.err_line(format_args!("WARNING: {warning}"));
+        }
+    }
+}
+
+/// The warning for a console stream whose writes have started failing.
+fn lost_output_warning(stream: Stream, error: &str) -> String {
+    format!(
+        "Writing to {} failed ({error}), so lines sent there may be lost. The channels \
+         keep sending.",
+        stream.name()
+    )
+}
 
 /// The closing line for a log file that was not completely written; `None`
 /// when it was.
@@ -690,7 +717,7 @@ fn counters_note(counts: Option<&FinalCounts>, echo: bool) -> String {
 }
 
 /// Print one echo line. Payload bytes pass straight through the
-/// chosen format; `println!` adds the one terminating newline.
+/// chosen format; the echo writer adds the one terminating newline.
 /// (Earlier revisions stripped trailing `0x0D` / `0x0A` from the
 /// payload to avoid a "double newline" in some output formats; the
 /// extra blank line turned out to be a terminal-rendering thing,
@@ -716,9 +743,9 @@ const ECHO_FINISH_LIMIT: Duration = Duration::from_secs(1);
 /// `println!` on the main thread panicked when the reader closed the pipe
 /// (`talker --echo | head -5` exited 101, skipping the graceful stop and the
 /// summary), and blocked when the reader stopped reading, so the main loop
-/// never got back to the stop limit. A write that fails ends the echo, said
-/// once; a full queue drops lines and counts them; the stop never waits on
-/// stdout.
+/// never got back to the stop limit. A write that fails ends the echo, and
+/// the run says so once through the console's watch (ADR-093); a full queue
+/// drops lines and counts them; the stop never waits on stdout.
 struct EchoWriter {
     lines: Option<crossbeam_channel::Sender<String>>,
     done: crossbeam_channel::Receiver<()>,
@@ -726,8 +753,11 @@ struct EchoWriter {
 }
 
 impl EchoWriter {
-    fn start() -> std::io::Result<Self> {
-        Self::start_with(ECHO_QUEUE_LINES, || std::io::stdout().lock())
+    fn start(console: &Console) -> std::io::Result<Self> {
+        let console = console.clone();
+        Self::start_with(ECHO_QUEUE_LINES, move || {
+            console.watched(std::io::stdout().lock(), Stream::Out)
+        })
     }
 
     /// [`start`](Self::start) writing to what `open` returns on the writer's
@@ -757,21 +787,23 @@ impl EchoWriter {
         })
     }
 
-    /// Queue `line`. Returns a line for stderr the first time the echo ends
-    /// because stdout stopped taking writes.
-    fn write(&mut self, line: String) -> Option<&'static str> {
-        let lines = self.lines.as_ref()?;
+    /// Queue `line`. After stdout has stopped taking writes, nothing is
+    /// queued: the writer's thread has ended.
+    fn write(&mut self, line: String) {
+        let Some(lines) = self.lines.as_ref() else {
+            return;
+        };
         match lines.try_send(line) {
-            Ok(()) => None,
-            Err(crossbeam_channel::TrySendError::Full(_)) => {
-                self.dropped += 1;
-                None
-            }
-            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                self.lines = None;
-                Some("WARNING: --echo stopped: standard output was closed")
-            }
+            Ok(()) => {}
+            Err(crossbeam_channel::TrySendError::Full(_)) => self.dropped += 1,
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => self.lines = None,
         }
+    }
+
+    /// Whether the echo has ended because stdout stopped taking writes.
+    #[cfg(test)]
+    fn ended(&self) -> bool {
+        self.lines.is_none()
     }
 
     /// Let the queued lines be written, for up to [`ECHO_FINISH_LIMIT`], and
@@ -879,15 +911,21 @@ fn list_profiles(args: &Args) -> anyhow::Result<()> {
     let dir = match args.profile_dir() {
         Ok(d) => d,
         Err(_) => {
-            println!("Cannot determine profile directory on this platform.");
+            console::print(
+                Stream::Out,
+                "Cannot determine profile directory on this platform.",
+            );
             return Ok(());
         }
     };
 
     if !dir.exists() {
-        println!(
-            "No profiles found (directory {} does not exist).",
-            dir.display()
+        console::print(
+            Stream::Out,
+            format_args!(
+                "No profiles found (directory {} does not exist).",
+                dir.display()
+            ),
         );
         return Ok(());
     }
@@ -901,11 +939,14 @@ fn list_profiles(args: &Args) -> anyhow::Result<()> {
         .collect();
 
     if names.is_empty() {
-        println!("No profiles found in {}.", dir.display());
+        console::print(
+            Stream::Out,
+            format_args!("No profiles found in {}.", dir.display()),
+        );
     } else {
         names.sort();
         for name in &names {
-            println!("{name}");
+            console::print(Stream::Out, name);
         }
     }
 
@@ -936,10 +977,10 @@ mod tests {
             .map_err(|problems| problems.join("\n"))
     }
 
-    /// TG-3: a closed stdout ends the echo with one warning instead of
-    /// panicking the thread that enforces the stop.
+    /// TG-3, ADR-093: a closed stdout ends the echo instead of panicking the
+    /// thread that enforces the stop, and is reported once as a lost stream.
     #[test]
-    fn a_closed_stdout_ends_the_echo_once() {
+    fn a_closed_stdout_ends_the_echo_and_is_reported_once() {
         struct Closed;
         impl std::io::Write for Closed {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
@@ -949,20 +990,33 @@ mod tests {
                 Ok(())
             }
         }
-        let mut echo = EchoWriter::start_with(4, || Closed).unwrap();
+        let console = Console::default();
+        let watching = console.clone();
+        let mut echo =
+            EchoWriter::start_with(4, move || watching.watched(Closed, Stream::Out)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        let warning = loop {
-            if let Some(warning) = echo.write("line".to_owned()) {
-                break warning;
-            }
+        while !echo.ended() {
+            echo.write("line".to_owned());
             assert!(
                 Instant::now() < deadline,
                 "the closed pipe was never noticed"
             );
             std::thread::yield_now();
-        };
-        assert!(warning.contains("standard output was closed"), "{warning}");
-        assert_eq!(echo.write("after".to_owned()), None, "said once");
+        }
+        echo.write("after".to_owned());
+        let lost: Vec<Stream> = console.newly_lost().into_iter().map(|(s, _)| s).collect();
+        assert_eq!(lost, [Stream::Out]);
+        assert!(console.newly_lost().is_empty(), "reported once");
+    }
+
+    #[test]
+    fn a_lost_stream_warning_names_the_stream_and_its_error_and_says_sending_goes_on() {
+        let warning = lost_output_warning(Stream::Err, "The pipe is being closed.");
+        assert_eq!(
+            warning,
+            "Writing to standard error failed (The pipe is being closed.), so lines sent \
+             there may be lost. The channels keep sending."
+        );
     }
 
     /// TG-3: a reader that stops reading neither blocks the echo nor the
@@ -984,7 +1038,7 @@ mod tests {
         let mut echo = EchoWriter::start_with(2, move || Stalled(stall)).unwrap();
         let started = Instant::now();
         for _ in 0..10 {
-            assert_eq!(echo.write("line".to_owned()), None);
+            echo.write("line".to_owned());
         }
         assert!(started.elapsed() < Duration::from_millis(500));
         let closing = echo.finish();

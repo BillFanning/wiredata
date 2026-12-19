@@ -8,7 +8,7 @@
 
 mod console;
 
-pub use console::{Console, ConsoleGuard, CONSOLE_QUEUE_LINES};
+pub use console::{print, Console, ConsoleGuard, Stream, CONSOLE_QUEUE_LINES};
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

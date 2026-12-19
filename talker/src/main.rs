@@ -1,5 +1,6 @@
 use clap::{CommandFactory, Parser};
 
+use talker::core::console::{self, Stream};
 use talker::{cli, gui};
 
 #[derive(Parser)]
@@ -53,8 +54,9 @@ fn main() {
     // version, our own help-on-no-args, or the GUI / CLI's own
     // logs). Visually separates talker from a busy shell prompt.
     // Clap strips leading whitespace from `about` strings, so this
-    // can't be done declaratively in the attribute.
-    println!();
+    // can't be done declaratively in the attribute. Nothing printed here
+    // may panic on a stream nobody reads (ADR-093).
+    console::print(Stream::Out, "");
     let args = TopArgs::parse();
 
     // No actionable arg → behave like `-h` rather than dropping
@@ -66,7 +68,7 @@ fn main() {
         && !args.cli.list_profiles;
     if nothing_to_do {
         let _ = TopArgs::command().print_help();
-        println!();
+        console::print(Stream::Out, "");
         return;
     }
 
@@ -74,12 +76,12 @@ fn main() {
         let initial_profile = match args.cli.profile_file() {
             Ok(path) => path,
             Err(e) => {
-                eprintln!("\nerror: {e:#}");
+                console::print(Stream::Err, format_args!("\nerror: {e:#}"));
                 std::process::exit(1);
             }
         };
         if let Err(e) = gui::run(initial_profile, args.cli.profile_dir) {
-            eprintln!("\nerror: {e:#}");
+            console::print(Stream::Err, format_args!("\nerror: {e:#}"));
             std::process::exit(1);
         }
         return;
@@ -90,7 +92,7 @@ fn main() {
         Ok(0) => {}
         Ok(code) => std::process::exit(i32::from(code)),
         Err(e) => {
-            eprintln!("\nerror: {e:#}");
+            console::print(Stream::Err, format_args!("\nerror: {e:#}"));
             std::process::exit(1);
         }
     }

@@ -2394,6 +2394,8 @@ counts never claim a message was delivered whole when it may not have been.
 **Status:** Accepted 2026-09-30. Workspace-level; listener ADR-046 adopts it.
 Amended 2026-11-20: exit code 3 no longer counts retries running out, since
 nothing gives up (listener ADR-072).
+Extended 2026-12-18: console output that goes away never ends a run
+(ADR-093).
 
 **Context:** Talker's CLI opens every channel or none, so one missing USB adapter
 stops the whole run. Listener's gives up only when nothing starts. Neither
@@ -2576,7 +2578,8 @@ its threshold.
 
 ## ADR-064 — The stdout log goes through a bounded queue that drops
 
-**Status:** Accepted 2026-11-12.
+**Status:** Accepted 2026-11-12. Extended by ADR-093, which watches the
+queue's stream for failed writes.
 
 **Context:** The thread model gives log writing to a logger thread, so that it
 never blocks a talker thread. File lines went that way. Stdout lines did not:
@@ -3705,6 +3708,51 @@ unchanged.
 
 **Consequences:** The callout's first line after the total is where most of
 the misses came from, and the table points at one message.
+
+## ADR-093 — Console output that goes away never ends a CLI run
+
+**Status:** Accepted 2026-12-18. Extends ADR-060's unattended contract and
+ADR-064's console queue. Listener ADR-106 is the same decision for Listener.
+
+**Context:** A hand check on 2026-12-15 ran `talker.exe --profile` with its
+standard output piped to a reader that then ended. The run kept sending with
+nothing on screen to say so. Windows tells nobody when a pipe's reader ends;
+the writer learns of it only when its next write fails. The CLI wrote its
+health lines, closing lines and startup errors with `eprintln!` and
+`println!`, which panic on a failed write, so the first health line after
+standard error went would have ended the run with exit code 101, outside
+ADR-060's table and without the graceful stop.
+
+**Decision:**
+
+- **Keep sending.** A lost console stream is not a sending fault. The run
+  goes on and the exit code does not change.
+- **Say it once.** Both streams are watched where they are written: under the
+  log queue, under `--echo`, and for every line written directly. The first
+  failed write on a stream is noted with its error; the run's one-second tick
+  logs it as a WARNING, once per stream, so a log file has it. A lost standard
+  output is also said on standard error.
+- **Nothing panics.** No console write in `talker.exe` uses `println!` or
+  `eprintln!`. A failure is noted when the run is watching, and ignored
+  before it starts or after it ends.
+- `--echo`'s own "stopped" warning is gone: the lost-stream warning covers it.
+
+**Boundary:** The loss is found only on a write. A run that writes nothing to
+a stream, such as one with `--quiet`, no `--echo` and no health events, does
+not notice it, and no test write is made to find out. A run with no console
+at all (no handles) is not a loss: Rust treats those writes as succeeding.
+
+**Alternatives considered:**
+
+- **Stop gracefully, as for Ctrl-C:** usual for command-line tools
+  (`talker --echo | head -5`), but an unattended sender would stop over a
+  fault in its output, the opposite of what ADR-060 asks.
+- **Keep the behaviour and document it:** leaves the crash and leaves no
+  record of why the output stopped.
+
+**Consequences:** A run whose output goes away is still running and says so
+in its log file. Without a log file, the warning reaches only the stream that
+still works, if either does.
 
 ## Open questions
 

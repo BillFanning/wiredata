@@ -9,9 +9,16 @@
 //! queue to a worker thread, one per stream. When a queue is full the line is
 //! dropped and counted, and nothing waits. Console output is therefore
 //! best-effort; the event log (§118) is the record.
+//!
+//! A stream can also go away: a pipe whose reader has ended fails every
+//! write. The workers note a failed write, and the run says once, in the
+//! event log, that the stream has gone (ADR-106). The closing lines, written
+//! after the workers have ended, go through [`print`], which never panics.
 
 use std::fmt::Display;
 use std::io::Write;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuard};
 
@@ -64,6 +71,94 @@ fn terminal_interprets_colour() -> bool {
     }
 }
 
+/// One of the two console streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    Out,
+    Err,
+}
+
+impl Stream {
+    /// The stream's name in a sentence.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Out => "standard output",
+            Self::Err => "standard error",
+        }
+    }
+}
+
+/// Write `line` and a newline to `stream` directly, ignoring a failure:
+/// `println!` and `eprintln!` panic on one, which would end the process with
+/// an exit code no caller expects.
+pub fn print(stream: Stream, line: impl Display) {
+    let _ = match stream {
+        Stream::Out => write_line(std::io::stdout().lock(), line),
+        Stream::Err => write_line(std::io::stderr().lock(), line),
+    };
+}
+
+/// `line` and a newline, flushed so that a failure shows now.
+fn write_line(mut out: impl Write, line: impl Display) -> std::io::Result<()> {
+    writeln!(out, "{line}")?;
+    out.flush()
+}
+
+const WORKING: u8 = 0;
+const LOST: u8 = 1;
+const REPORTED: u8 = 2;
+
+/// Whether writing to a stream has failed, and the first failure. Clones
+/// share one record.
+#[derive(Debug, Clone, Default)]
+struct Watch(Arc<WatchState>);
+
+#[derive(Debug, Default)]
+struct WatchState {
+    state: AtomicU8,
+    first_error: OnceLock<String>,
+}
+
+impl Watch {
+    fn note(&self, error: &std::io::Error) {
+        let _ = self.0.first_error.set(error.to_string());
+        let _ = self
+            .0
+            .state
+            .compare_exchange(WORKING, LOST, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// The first failure, the first time this is asked after one.
+    fn take_new(&self) -> Option<String> {
+        self.0
+            .state
+            .compare_exchange(LOST, REPORTED, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| self.0.first_error.get().cloned().unwrap_or_default())
+    }
+}
+
+/// `inner`, noting each write or flush that fails. The failure is still
+/// returned to the worker, which goes on to the next line.
+struct Watched<W> {
+    inner: W,
+    watch: Watch,
+}
+
+impl<W: Write> Write for Watched<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner
+            .write(buf)
+            .inspect_err(|error| self.watch.note(error))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner
+            .flush()
+            .inspect_err(|error| self.watch.note(error))
+    }
+}
+
 /// Standard output and standard error, each behind its own bounded queue.
 /// Cheap to clone; every clone feeds the same two queues, so lines on one
 /// stream come out in the order they were written.
@@ -71,6 +166,8 @@ fn terminal_interprets_colour() -> bool {
 pub struct Console {
     out: NonBlocking,
     err: NonBlocking,
+    out_watch: Watch,
+    err_watch: Watch,
 }
 
 impl Console {
@@ -95,6 +192,18 @@ impl Console {
         let dropped =
             self.out.error_counter().dropped_lines() + self.err.error_counter().dropped_lines();
         dropped as u64
+    }
+
+    /// Each stream whose writes have started failing since the last call,
+    /// with its first failure. A stream is reported once.
+    pub fn newly_lost(&self) -> Vec<(Stream, String)> {
+        [
+            (Stream::Out, &self.out_watch),
+            (Stream::Err, &self.err_watch),
+        ]
+        .into_iter()
+        .filter_map(|(stream, watch)| Some((stream, watch.take_new()?)))
+        .collect()
     }
 
     /// The standard-output queue as a `tracing` writer, so log lines keep
@@ -134,10 +243,22 @@ impl ConsoleGuard {
                 .thread_name("listener-console")
                 .finish(stream)
         };
-        let (out, out_guard) = queue(Box::new(out) as Box<dyn Write + Send>);
-        let (err, err_guard) = queue(Box::new(err) as Box<dyn Write + Send>);
+        let (out_watch, err_watch) = (Watch::default(), Watch::default());
+        let watched = |inner: Box<dyn Write + Send>, watch: &Watch| {
+            Box::new(Watched {
+                inner,
+                watch: watch.clone(),
+            }) as Box<dyn Write + Send>
+        };
+        let (out, out_guard) = queue(watched(Box::new(out), &out_watch));
+        let (err, err_guard) = queue(watched(Box::new(err), &err_watch));
         Self {
-            console: Console { out, err },
+            console: Console {
+                out,
+                err,
+                out_watch,
+                err_watch,
+            },
             _out: out_guard,
             _err: err_guard,
         }
@@ -272,5 +393,53 @@ mod tests {
         };
         assert!(at("before") < at("logged in between"));
         assert!(at("logged in between") < at("after"));
+    }
+
+    /// A pipe whose reader has ended.
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[test]
+    fn a_stream_that_has_gone_is_reported_once_with_its_error() {
+        let out = Shared::default();
+        let guard = ConsoleGuard::over(out.clone(), Closed);
+        let console = guard.console();
+        console.err("WARNING: [GPS] is down");
+        console.err("a second line");
+        console.out("still shown");
+        // Dropping the guard writes out what is queued.
+        drop(guard);
+
+        assert_eq!(out.text(), "still shown\n", "the other stream carries on");
+        let lost = console.newly_lost();
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        assert_eq!(lost[0].0, Stream::Err);
+        assert_eq!(
+            lost[0].1,
+            std::io::Error::from(std::io::ErrorKind::BrokenPipe).to_string()
+        );
+        assert!(console.newly_lost().is_empty(), "reported once");
+        assert_eq!(
+            console.lines_not_shown(),
+            0,
+            "a failed write is not a full queue"
+        );
+    }
+
+    #[test]
+    fn a_working_console_reports_nothing_lost() {
+        let guard = ConsoleGuard::over(std::io::sink(), std::io::sink());
+        let console = guard.console();
+        console.out("shown");
+        drop(guard);
+        assert!(console.newly_lost().is_empty());
     }
 }

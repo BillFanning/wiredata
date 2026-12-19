@@ -2015,7 +2015,8 @@ Faulted and says why.
 
 ## ADR-055 — Console output goes through a bounded queue that drops
 
-**Status:** Accepted 2026-11-12.
+**Status:** Accepted 2026-11-12. Extended by ADR-106, which watches the
+queues' streams for failed writes.
 
 **Context:** Listener wrote to the console from the threads doing the work.
 Each Channel's pipeline wrote its own log lines, and the CLI's loop, which also
@@ -3951,6 +3952,39 @@ cap.
 
 **Consequences:** A row and the header beside the log can differ after a
 restart: the row counts this run, the header the whole log.
+
+## ADR-106 — Console output that goes away never ends a CLI run
+
+**Status:** Accepted 2026-12-18. Extends ADR-055's console queue. Talker
+ADR-093 is the same decision for Talker.
+
+**Context:** ADR-055 already keeps a console that stops taking output from
+holding up reception, and the queue's workers ignore a failed write, so a
+pipe whose reader has ended could not crash a run. It also went unnoticed:
+nothing said the output had gone. The closing lines, written after the
+workers end, used `println!` and `eprintln!`, which panic on a failed write,
+so the run's exit code would become 101 at the very end.
+
+**Decision:**
+
+- **Keep running.** A lost console stream is not a reception fault. The exit
+  code does not change.
+- **Say it once.** Each worker's stream is watched. The first failed write on
+  a stream is noted with its error; the run loop's tick writes it to the event
+  log as a WARNING, once per stream, and once more after the stop in case it
+  came late. A lost standard output is also said on standard error.
+- **Nothing panics.** The closing lines are written directly, ignoring a
+  failure.
+
+**Boundary:** The loss is found only on a write; no test write is made. A
+failed write is not counted among the lines not shown, which counts only a
+full queue.
+
+**Alternatives considered:** Stopping gracefully, or documenting the silence,
+as in talker ADR-093.
+
+**Consequences:** The event log says when and why the console stopped showing
+the run.
 
 ## Open questions
 

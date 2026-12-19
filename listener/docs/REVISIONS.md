@@ -12,6 +12,12 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-17) — the stop reason in the event log:
+
+- **§3.1 Stop signals.** The event log records which request stopped a CLI
+  run. Windows closes the console as a sign-out begins, so the console's line
+  alone could lose it.
+
 Revision note (2026-12-11) — after Codex's review of the work since step 9:
 
 - **§50.2 Placement.** Bytes a Begin trigger reaches back for, released

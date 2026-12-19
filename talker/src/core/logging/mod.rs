@@ -11,6 +11,7 @@ use tracing_subscriber::{
     filter::LevelFilter, layer::SubscriberExt, util::SubscriberInitExt, Layer, Registry,
 };
 
+use crate::core::console::Console;
 use crate::core::message::{offset_text, to_timestamp};
 
 pub(crate) use folder::{LogFolderOpener, LogFolderState};
@@ -263,6 +264,8 @@ pub struct LoggingHandle {
     /// Counts the stdout log lines dropped at a full queue; `None` when
     /// nothing is logged to stdout.
     console_dropped: Option<ErrorCounter>,
+    /// Whether writing to the console has failed (ADR-093).
+    console: Console,
     runtime_file_guard: Option<wiredata_log::FileSinkGuard>,
     file_log: Option<FileLogToggle>,
     gui_log_health: Option<GuiLogHealth>,
@@ -281,6 +284,12 @@ impl LoggingHandle {
     /// `None` in CLI mode. Pane loss is independent of file-log loss.
     pub fn gui_log_health(&self) -> Option<GuiLogHealth> {
         self.gui_log_health.clone()
+    }
+
+    /// The console the stdout log writes to, for the rest of the process to
+    /// write to and to ask whether a stream has gone.
+    pub fn console(&self) -> Console {
+        self.console.clone()
     }
 
     /// How many log lines stdout did not show because its queue was full: the
@@ -342,6 +351,7 @@ pub fn init(
 ) -> anyhow::Result<LoggingHandle> {
     let mut guards: Vec<WorkerGuard> = vec![];
     let mut console_dropped = None;
+    let console = Console::default();
     let (gui_layer, gui_log_health) = match gui_sender {
         Some(sender) => {
             let health = GuiLogHealth::new();
@@ -361,7 +371,7 @@ pub fn init(
     let mut layers: Vec<Box<dyn Layer<Registry> + Send + Sync + 'static>> = vec![];
 
     if config.stdout {
-        let (stdout, guard) = console_writer(std::io::stdout());
+        let (stdout, guard) = console_writer(console.watched_stdout());
         console_dropped = Some(stdout.error_counter());
         guards.push(guard);
         layers.push(
@@ -408,6 +418,7 @@ pub fn init(
     Ok(LoggingHandle {
         _guards: guards,
         console_dropped,
+        console,
         runtime_file_guard,
         file_log,
         gui_log_health,

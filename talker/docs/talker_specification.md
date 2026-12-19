@@ -1,15 +1,14 @@
 # Talker — Program Specification
-**Version:** 2.6.19
+**Version:** 2.6.20
 **Language:** Rust
 **Target Platforms:** Windows, macOS, Linux
 
-Revision note (2026-12-18) — missed-send wording:
+Revision note (2026-12-18) — console output that goes away:
 
-- **§4.4 Missed-send routing** — the larger share of the misses comes first.
-  When most came due while no message was being sent, the line gives the
-  run's worst lateness and says the channel most likely woke late (ADR-092).
-- **§4.4 Per-message timing** — only the message that cost the others most
-  marks its Longest block and Cost to others cells ⚠ (ADR-092).
+- **Unattended Operation** — when writing to standard output or standard
+  error fails, as on a pipe whose reader has ended, a CLI run keeps sending
+  and says so once in its log. No console write can end the run (ADR-093).
+- **§5.8** — `--echo` ends after a failed write; that warning covers it.
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -223,6 +222,12 @@ nobody watches the terminal:
   these lines, the summary or the exit code wrong.
 - **Final summary.** At exit the CLI prints each channel's outcome, its final send
   counters (§4.4), and the number of `--echo` lines dropped (§5.8).
+- **Output that goes away.** No console write can end a run. When writing to
+  standard output or standard error fails, such as on a pipe whose reader has
+  ended or a redirect to a full disk, the channels keep sending and the run
+  logs one WARNING per stream, naming it and the error. A lost standard output
+  is also said on standard error. The CLI learns of the loss only when it next
+  writes to that stream, and the exit code does not change (ADR-093).
 - **Stop signals.** Ctrl-C, SIGTERM on Linux, and console close, logoff and
   shutdown on Windows all stop every channel gracefully, bounded by a shutdown
   time limit.
@@ -876,6 +881,9 @@ Output data is optionally echoed to stdout. This is toggled by the user and is a
 Echo asks for every send, which is a sample interval of zero: every successful
 send is sampled. The rule that skips repeats of one message so that others get
 a turn applies only when a sample interval is set.
+
+In CLI mode, a failed write to stdout ends the echo for the rest of the run.
+The warning for lost output (Unattended Operation) says so; sending goes on.
 
 ---
 

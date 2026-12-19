@@ -41,15 +41,6 @@ found again. Remove an item when it is done: the commit says what changed.
 
 ## Decisions to make
 
-- [ ] **Should a CLI run stop or warn when its output goes away?** Raised in a
-  hand check on 2026-12-15. A `talker.exe --profile` run whose stdout pipe was
-  closed kept sending, with nothing on screen to show it was still there; only
-  its log file knew. That is the CLI working as built, since a headless sender
-  sends until stopped, but nothing tells anyone it is running. Options: stop
-  gracefully, as for Ctrl-C; log a warning and keep sending; or keep the
-  current behaviour and say so in the spec. Talker itself never starts such a
-  run. The work lands in `talker/src/cli/mod.rs`, and listener's CLI should
-  match.
 - [ ] **Should ASCII accept a lone `‹` or `›` as itself, as UTF-8 does?**
   Raised in a hand check on 2026-12-15. In UTF-8, a `‹` or `›` that is not part
   of a complete `‹XX›` marker is sent as the character. In ASCII,

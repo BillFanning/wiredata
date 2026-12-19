@@ -21,7 +21,7 @@ use crate::config::{
     DefaultConfig, InterfaceConfig, Profile, SkippedChannel,
 };
 use crate::core::{ChannelId, ChannelState, RuntimeEvent};
-use crate::diagnostics::{Console, EventLogChange, EventLogStatus};
+use crate::diagnostics::{print, Console, EventLogChange, EventLogStatus, Stream};
 use crate::runtime::{
     Listener, OpenedStart, ReconnectAttempt, ShutdownOutcome, RUNTIME_SHUTDOWN_LIMIT,
 };
@@ -194,6 +194,9 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
     // A file operation stuck in the blocking pool would otherwise keep the
     // process alive after every Channel has been stopped (§113).
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_LIMIT);
+    // A stream lost since the last tick is said while the event log can
+    // still take it.
+    report_lost_output(&console);
     // Only once the event log is flushed may a Windows logoff or shutdown that
     // is waiting on the stop go ahead: it may end the process straight away.
     // The wait is limited, so a log on a drive that stopped answering cannot
@@ -208,19 +211,43 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
     let not_shown = console.lines_not_shown();
     drop(console_guard);
     let end = result?;
+    // Written directly, and never with `println!`: a stream nobody reads any
+    // more must not turn the run's exit code into a panic's (ADR-106).
     for line in &end.closing {
         match line {
-            Closing::Out(line) => println!("{line}"),
-            Closing::Err(line) => eprintln!("{line}"),
+            Closing::Out(line) => print(Stream::Out, line),
+            Closing::Err(line) => print(Stream::Err, line),
         }
     }
     if not_shown > 0 {
-        eprintln!("{}", lines_not_shown_warning(not_shown));
+        print(Stream::Err, lines_not_shown_warning(not_shown));
     }
     if let Some(warning) = log_warning {
-        eprintln!("{warning}");
+        print(Stream::Err, warning);
     }
     Ok(end.code)
+}
+
+/// Say once, in the event log, that a console stream stopped taking lines
+/// (ADR-106). A lost standard output is also said on standard error, where
+/// it may still be seen.
+fn report_lost_output(console: &Console) {
+    for (stream, error) in console.newly_lost() {
+        let warning = lost_output_warning(stream, &error);
+        tracing::warn!("{warning}");
+        if stream == Stream::Out {
+            console.err(format_args!("WARNING: {warning}"));
+        }
+    }
+}
+
+/// The warning for a console stream whose writes have started failing.
+fn lost_output_warning(stream: Stream, error: &str) -> String {
+    format!(
+        "Writing to {} failed ({error}), so lines sent there may be lost. The channels \
+         keep running, and the event log keeps the record.",
+        stream.name()
+    )
 }
 
 /// How long the exit waits for the event log to be written out.
@@ -571,6 +598,7 @@ impl Serving {
                         }
                         None => {}
                     }
+                    report_lost_output(console);
                 }
                 Some(landed) = opening.join_next(), if !opening.is_empty() => {
                     // An open that panicked would otherwise leave its Channel
@@ -1067,6 +1095,16 @@ mod tests {
         );
         config.reconnect.enabled = true;
         assert_eq!(reconnect_off_warning(&config), None);
+    }
+
+    #[test]
+    fn a_lost_stream_warning_names_the_stream_and_its_error_and_says_the_run_goes_on() {
+        assert_eq!(
+            lost_output_warning(Stream::Out, "The pipe is being closed."),
+            "Writing to standard output failed (The pipe is being closed.), so lines sent \
+             there may be lost. The channels keep running, and the event log keeps the \
+             record."
+        );
     }
 
     #[test]
