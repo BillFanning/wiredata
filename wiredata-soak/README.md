@@ -10,7 +10,7 @@ A run passes when every one of these holds:
 
 | Check | How it is measured |
 |---|---|
-| Every sequence number sent is recorded, except inside a gap listener logged, with nothing repeated or out of order | `soak-verify` |
+| Every sequence number in the manifest appears exactly once and in order in each stream | `soak-verify` |
 | Peak memory stays within budget: about 800 MiB at 16 Channels (ADR-048) | memory sampled every 10 s |
 | After the first hour, memory grows by less than 1 MiB per hour | the same samples |
 | Every recording file stays within its size cap (2 GiB by default) | the largest file |
@@ -149,10 +149,23 @@ Channel runs beside them, so it can be unplugged.
    data carry no sequence numbers, so it is not verified. Its recovery shows in
    the exit code and the event log.
 
-**Expected:** every check PASS. In `verify.txt`, the USB Channels show the gap as
-excused, for example `excused by 1 logged gaps`. The local Channels show none.
+**Expected.** Local channels pass strict verification. A deliberate outage
+that lost records fails strict verification. Keep that verdict. To evaluate
+recovery separately, run `soak-verify` with the original arguments for a
+single affected channel and add `--recovery evidence.txt`. Each line contains
 
-## Run 2: headroom (PLAN 7.5)
+```text
+run_id channel stream first_missing last_missing next_raw_filename_or_- reason_token
+```
+
+Use the numeric ID in the complete generator manifest. Supply inclusive
+sequence bounds in order from independent outage evidence. Use the next
+segment's filename or `-` for a terminal loss. Without those bounds leave
+the failure unresolved. Free-text log messages never excuse loss. Legacy
+manifests support strict checks only. Save the generator exit status, logs,
+manifest and recordings in a fresh run directory.
+
+## Run 2:## Run 2: headroom (PLAN 7.5)
 
 24 hours, 16 Channels × 1,000 datagrams a second, about 90 GB of Raw, with
 Display on one Channel, on Windows and then on Linux, to a local disk:
@@ -171,8 +184,7 @@ pwsh -File wiredata-soak/scripts/run-soak.ps1 -Channels 16 -Rate 1000 -Seconds 8
   Linux, the Diagnostics panel's "UDP kernel receive-queue drops" says whether
   the socket dropped them; raise `net.core.rmem_max`. Otherwise it is a
   listener fault.
-- **Missing before a file, with no gap logged:** a new file began without a
-  logged gap. That is a listener fault, since segments must be contiguous.
+- **Missing before a file** fails strict verification. Check independent outage evidence before evaluating recovery.
 - **Duplicate or reordered:** a listener fault.
 - **Memory over budget or still growing:** keep `memory.csv` and the profile.
 - **Exit code other than 0:** `listener.err` ends with the run summary, which

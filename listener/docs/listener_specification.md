@@ -1337,6 +1337,10 @@ only offers items through a bounded, non-blocking handoff.
   entries and annotations are excluded. A partial write or a successful raw
   write followed by an index failure makes the attempted item uncertain. A
   failed annotation before payload dispatch leaves that payload discarded.
+- **Live write failure.** Discard pending buffers after settling physical writes.
+  Restore data and index to the last jointly confirmed lengths, starting with
+  the existing append lengths after repair. If restoration cannot be verified,
+  report an uncertain tail. Gap counts describe unconfirmed bytes (ADR-114).
 - **A deleted file is a failed write** (ADR-110). Each write checks that the
   file still has a name. A write that lands in a file deleted while it was open
   fails, so every byte written after the deletion is uncertain and the
@@ -1446,11 +1450,10 @@ fact that cannot be regenerated from them.
   reader then takes those bytes as part of the last entry's block. Index offsets
   must increase. With timestamps off, overwriting removes the `.raw.idx`;
   appending keeps it, as it still describes the earlier bytes, and reports that
-  the new bytes have no timestamp. A begin that fails before its `.raw` opens
-  leaves both files as it found them, and removes a `.raw.idx` it created
-  (ADR-101). An overwrite empties the `.raw` when it opens it, as asked, so a
-  begin that fails after that, as when the old `.raw.idx` cannot be removed
-  with timestamps off, leaves the `.raw` empty.
+  the new bytes have no timestamp. A failed begin preserves the old data and
+  index. Overwrite stages the replacement and commits the data last. An
+  interrupted replacement or failed restoration blocks reuse pending
+  inspection of `<file>.wiredata-replace` (ADR-114).
 - **Display Recording:** the recorder writes the rendered text verbatim and adds **no**
   timestamps of its own. The only display timestamp is the per-match `Mark` timestamp
   (§50.2), which is spliced inline into the rendered text *before* the recorder sees it
@@ -1628,6 +1631,10 @@ Profiles shall not contain:
 - Recording Enabled/Faulted runtime state
 
 ## 70. Profile Load Behavior
+
+The GUI shall change the Save target and recent list only after a successful
+Load, Resume or Save. New clears the target on completion. Refuse overlapping
+profile changes while a request is pending (ADR-115).
 
 Loading a Profile shall:
 
@@ -2862,8 +2869,11 @@ locks), and advisory locks over a network filesystem are unreliable.
 
 **The lock is a file of its own.** A recording to one file locks `<file>.lock`
 beside it, so `GPS.raw` has `GPS.raw.lock`; a rotating recording locks
-`<channel>.raw.lock` or `<channel>.disp.lock` in its folder. The file is empty,
-is locked for the recording's whole life, and stays in place after recording
+`<channel>.raw.lock` or `<channel>.disp.lock` in its folder. These allocation locks last
+for the recording. Each selected segment also holds `<segment>.lock` and Raw
+reserves `<segment>.idx.lock` even with timestamps off. Reuse an identical
+allocation lock. Locks cover outstanding I/O. Reject ambiguous leaf aliases
+including symbolic and hard links (ADR-114). Each empty lock stays after recording
 stops: deleting it on release could let two recorders write at once, since on
 Unix a deleted file can stay locked. It may be deleted only while no Listener is
 running.

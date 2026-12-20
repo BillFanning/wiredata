@@ -195,6 +195,15 @@ pub(super) fn apply_style(ctx: &egui::Context) {
 /// The name eframe keys listener's storage on.
 const APP_ID: &str = "Listener";
 
+// Only one identity-changing request may be awaiting the reliable driver reply.
+// No optimistic changes to Save's destination or to the recent list.
+enum ProfileRequest {
+    Load(std::path::PathBuf),
+    Resume(std::path::PathBuf),
+    Save,
+    New,
+}
+
 struct ListenerApp {
     bridge: BridgeHandle,
     /// Where the window is, saved with the rest of the GUI state (ADR-091).
@@ -269,6 +278,7 @@ struct ListenerApp {
     /// loaded). `Save` writes here silently; `Save As…` always re-prompts. `None`
     /// until the first save/load, so the first `Save` falls through to a picker.
     current_profile_path: Option<std::path::PathBuf>,
+    profile_request: Option<ProfileRequest>,
     /// The profile to resume when Listener starts (ADR-045), registered from the
     /// Profile menu. Kept in application state, never in a profile.
     resume_profile: Option<std::path::PathBuf>,
@@ -418,6 +428,7 @@ impl ListenerApp {
             popouts: Vec::new(),
             last_popouts_sent: Vec::new(),
             current_profile_path: None,
+            profile_request: None,
             resume_profile,
             recent_profiles,
             command_drop: None,
@@ -458,7 +469,33 @@ impl ListenerApp {
     /// added channel takes focus; a removed one that was selected clears it.
     fn drain_updates(&mut self) {
         while let Ok(update) = self.bridge.updates.try_recv() {
+            use bridge::UiUpdate;
             match &update {
+                UiUpdate::ProfileLoaded(_) => {
+                    if let Some(ProfileRequest::Load(path) | ProfileRequest::Resume(path)) =
+                        self.profile_request.take()
+                    {
+                        self.current_profile_path = Some(path.clone());
+                        self.remember_recent_profile(path);
+                    }
+                }
+                UiUpdate::ProfileSaved(path) => {
+                    self.profile_request = None;
+                    self.current_profile_path = Some(path.clone());
+                    self.remember_recent_profile(path.clone());
+                }
+                UiUpdate::ProfileNew => {
+                    self.profile_request = None;
+                    self.current_profile_path = None;
+                }
+                UiUpdate::ResumeChecked(_, Err(_))
+                    if matches!(self.profile_request, Some(ProfileRequest::Resume(_))) =>
+                {
+                    self.profile_request = None;
+                }
+                UiUpdate::ProfileError(_) => {
+                    self.profile_request = None;
+                }
                 bridge::UiUpdate::ChannelAdded(id, ..) => self.selected = Some(*id),
                 // When the selected channel goes away, fall back to the one above it
                 // (or below, if it was the first) instead of clearing focus (#2).
@@ -508,7 +545,28 @@ impl ListenerApp {
     }
 
     pub(super) fn send(&mut self, command: UiCommand) {
+        let request = match &command {
+            UiCommand::Resume(path) => Some(ProfileRequest::Resume(path.clone())),
+            UiCommand::LoadProfile(path) => Some(ProfileRequest::Load(path.clone())),
+            UiCommand::SaveProfile(_) => Some(ProfileRequest::Save),
+            UiCommand::NewProfile => Some(ProfileRequest::New),
+            _ => None,
+        };
+        let resume = matches!(command, UiCommand::Resume(_));
+        if request.is_some() && self.profile_request.is_some() {
+            self.command_drop = Some((
+                "Profile operation still in progress. Retry when it finishes.".into(),
+                std::time::Instant::now(),
+            ));
+            if resume {
+                self.state.clear_resume();
+            }
+            return;
+        }
         if let Err(e) = self.bridge.commands.try_send(command) {
+            if resume {
+                self.state.clear_resume();
+            }
             tracing::warn!("UI command dropped ({e}) — the driver is busy or stopped; retry");
             self.command_drop = Some((
                 "a command was not delivered (the runtime is busy or stopped) — \
@@ -516,6 +574,8 @@ impl ListenerApp {
                     .to_owned(),
                 std::time::Instant::now(),
             ));
+        } else if let Some(request) = request {
+            self.profile_request = Some(request);
         }
     }
 
@@ -1179,5 +1239,82 @@ mod start_config_tests {
             "edited in the draft",
             "the draft's own edits stay"
         );
+    }
+}
+
+#[cfg(test)]
+mod profile_identity_tests {
+    use super::*;
+
+    fn wait(app: &mut ListenerApp, prefix: &str) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.drain_updates();
+            if app.profile_request.is_none()
+                && app
+                    .state
+                    .workspace_status()
+                    .or(Some(""))
+                    .is_some_and(|s| s.starts_with(prefix))
+            {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "waiting for {prefix}, got {:?}",
+                app.state.workspace_status()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn p0_failed_load_keeps_the_confirmed_save_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "wiredata-profile-{}",
+            crate::core::ChannelId::new()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let a = dir.join("A.toml");
+        let b = dir.join("B.toml");
+        std::fs::write(&a, "schema_version = 3\nname = \"A\"\nchannels = []\n").unwrap();
+        std::fs::write(&b, "bad = [").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = ListenerApp::new(
+            bridge::spawn(|| {}).unwrap(),
+            wiredata_ui::repaint::RepaintCoalescer::for_ctx(ctx.clone()),
+            &ctx,
+            None,
+            crate::diagnostics::EventLogStatus::absent(),
+        );
+        app.load_profile_path(a.clone());
+        wait(&mut app, "Loaded");
+        app.load_profile_path(b.clone());
+        wait(&mut app, "load failed");
+        app.save_profile();
+        wait(&mut app, "Saved");
+        app.send(UiCommand::SaveProfile(dir.clone()));
+        app.load_profile_path(b.clone());
+        assert!(app.command_drop.is_some());
+        wait(&mut app, "save failed");
+        let copy = dir.join("copy.toml");
+        assert_eq!(app.current_profile_path.as_ref(), Some(&a));
+        assert_eq!(app.recent_profiles, vec![a.clone()]);
+        app.send(UiCommand::SaveProfile(copy.clone()));
+        wait(&mut app, "Saved");
+        assert_eq!(app.current_profile_path.as_ref(), Some(&copy));
+        app.send(UiCommand::NewProfile);
+        wait(&mut app, "");
+        assert_eq!(app.current_profile_path, None);
+        app.send(UiCommand::Resume(a.clone()));
+        wait(&mut app, "Loaded");
+        app.bridge.shutdown_and_join();
+        std::fs::remove_file(copy.clone()).unwrap();
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "bad = [");
+        assert_eq!(app.current_profile_path, Some(a.clone()));
+        assert_eq!(app.recent_profiles, vec![a.clone(), copy]);
+        std::fs::remove_file(a).unwrap();
+        std::fs::remove_file(b).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }

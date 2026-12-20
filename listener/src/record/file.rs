@@ -17,8 +17,7 @@ use crate::transport::ReceivedData;
 use super::physical::{self, Keep, PhysicalFile};
 use super::{DisplayRecorder, GapMark, OverwritePolicy, RawRecorder};
 
-#[cfg(test)]
-fn lock_path(path: &Path) -> PathBuf {
+pub(crate) fn lock_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
     PathBuf::from(name)
@@ -221,6 +220,46 @@ fn wall_clock_nanos(time: SystemTime) -> u128 {
         .unwrap_or(0)
 }
 
+/// A checkpoint covers both files. Never flush buffered rows after a write failed.
+async fn flush_pair(
+    data: &mut PhysicalFile,
+    index: Option<&mut PhysicalFile>,
+) -> Result<(), RecordError> {
+    data.flush().await?;
+    if let Some(index) = index {
+        index.flush().await?;
+        index.confirm();
+    }
+    data.confirm();
+    Ok(())
+}
+
+async fn finish_pair(
+    path: &Path,
+    data: &mut PhysicalFile,
+    mut index: Option<&mut PhysicalFile>,
+) -> Result<(), RecordError> {
+    let result = if data.failed() || index.as_ref().is_some_and(|i| i.failed()) {
+        // The controller has already reported the failed write.
+        Ok(())
+    } else {
+        match flush_pair(data, index.as_deref_mut()).await {
+            Ok(()) => return Ok(()),
+            Err(error) => Err(error),
+        }
+    };
+    let raw_error = data.rollback().await.err();
+    let index_error = if let Some(index) = index {
+        index.rollback().await.err()
+    } else {
+        None
+    };
+    if raw_error.is_some() || index_error.is_some() {
+        return Err(std::io::Error::other(format!("recording tail uncertain at {} after rollback: data {raw_error:?}, index {index_error:?}, final flush {result:?}",path.display())).into());
+    }
+    result
+}
+
 /// Raw Recording to a file: byte-exact, contiguous, with an optional timestamp
 /// sidecar keyed by byte offset (§53, §57). The byte stream contains received
 /// payload bytes only — timestamps never interleave it (§53).
@@ -250,13 +289,8 @@ impl RawFileRecorder {
         policy: OverwritePolicy,
         timestamps: bool,
     ) -> Result<Self, RecordError> {
-        // Lock the main destination first (§121, ADR-014): if it is already in use, fail
-        // before touching it. Only the main destination is locked — the `.idx` sidecar
-        // is derived from it (`<path>.idx`) and shares the recording's lifetime, so two
-        // recordings collide on the main path (caught here) before their sidecars could.
-        // The one uncovered edge — a user pointing one channel's *main* destination at
-        // another's sidecar path — is left unguarded as vanishingly unlikely.
         let keep = lock_destination(&Keep::for_test(), path).await?;
+        let keep = lock_destination(&keep, &sidecar_path(path)).await?;
         Self::open(path, policy, timestamps, &keep).await
     }
 
@@ -268,6 +302,16 @@ impl RawFileRecorder {
         timestamps: bool,
         keep: &Keep,
     ) -> Result<Self, RecordError> {
+        if policy == OverwritePolicy::Overwrite {
+            let (file, sidecar) = physical::replace(path, Some(timestamps), keep).await?;
+            return Ok(Self {
+                file,
+                sidecar,
+                stream_offset: 0,
+                path: path.to_owned(),
+                open_note: None,
+            });
+        }
         // A begin that fails before its `.raw` opens leaves both files as it
         // found them (ADR-101). The index opens first, so if it cannot, the
         // `.raw` is untouched. It is changed, truncated or repaired, only once
@@ -296,34 +340,24 @@ impl RawFileRecorder {
                 return Err(error);
             }
         };
-        if let Some(sidecar) = sidecar
-            .as_mut()
-            .filter(|_| policy == OverwritePolicy::Overwrite)
-        {
-            sidecar.truncate().await?;
-        }
         if timestamps && !created && policy == OverwritePolicy::AppendIfExists {
             // Appending continues an index an interrupted run may have left
             // damaged; repair it against the `.raw` (§57), which opening for
             // append did not change. Repair removes only lines that were
-            // already wrong. The index is open for append, so its writes still
-            // land at its new end.
+            // already wrong. Reset the cursor and checkpoint to the repaired end.
             open_note = repair_index(&index, path, INDEX_REPAIR_WINDOW, keep).await?;
-        }
-        if !timestamps {
-            // An index from an earlier run with timestamps on (§57): an
-            // overwrite emptied the bytes it described, and an append keeps
-            // them, so it stays, but the bytes added now have no timestamp.
-            match policy {
-                OverwritePolicy::Overwrite => physical::remove(&index, keep).await?,
-                OverwritePolicy::AppendIfExists if physical::exists(&index, keep).await? => {
-                    open_note = Some(format!(
-                        "it stops at byte {}, so bytes recorded now have no timestamp",
-                        file.opened_len()
-                    ));
-                }
-                _ => {}
+            if let Some(index) = sidecar.as_mut() {
+                index.after_repair().await?;
             }
+        }
+        if !timestamps
+            && policy == OverwritePolicy::AppendIfExists
+            && physical::exists(&index, keep).await?
+        {
+            open_note = Some(format!(
+                "it stops at byte {}, so bytes recorded now have no timestamp",
+                file.opened_len()
+            ));
         }
         // Start counting from wherever this recording's first byte will land,
         // which under `AppendIfExists` (§55) is the end of what is already
@@ -378,18 +412,11 @@ impl RawRecorder for RawFileRecorder {
     }
 
     async fn flush(&mut self) -> Result<(), RecordError> {
-        self.file.flush().await?;
-        if let Some(sidecar) = &mut self.sidecar {
-            sidecar.flush().await?;
-        }
-        Ok(())
+        flush_pair(&mut self.file, self.sidecar.as_mut()).await
     }
 
     async fn finalize(&mut self) -> Result<(), RecordError> {
-        // Flush buffered data to disk before close (truncation point is recorded
-        // by the runtime via RecordingFaulted, §56.1). The OS closes the file
-        // when the recorder is dropped after the task ends.
-        self.flush().await
+        finish_pair(&self.path, &mut self.file, self.sidecar.as_mut()).await
     }
 
     fn written_len(&self) -> u64 {
@@ -473,12 +500,11 @@ impl DisplayRecorder for DisplayFileRecorder {
     }
 
     async fn flush(&mut self) -> Result<(), RecordError> {
-        self.file.flush().await?;
-        Ok(())
+        flush_pair(&mut self.file, None).await
     }
 
     async fn finalize(&mut self) -> Result<(), RecordError> {
-        self.flush().await
+        finish_pair(&self.path, &mut self.file, None).await
     }
 
     fn written_len(&self) -> u64 {
@@ -519,6 +545,140 @@ mod tests {
             payload: bytes.to_vec(),
             received_at: ChunkTime::now(),
         })
+    }
+
+    #[tokio::test]
+    async fn p0_torn_writes_restore_joint_append_boundary() {
+        for fail_index in [false, true] {
+            for at_stop in [false, true] {
+                let path = temp_path("torn");
+                let idx = sidecar_path(&path);
+                std::fs::write(&path, b"OLD").unwrap();
+                std::fs::write(&idx, b"0,1\ntorn").unwrap();
+                let mut raw = RawFileRecorder::open(
+                    &path,
+                    OverwritePolicy::AppendIfExists,
+                    true,
+                    &Keep::for_test(),
+                )
+                .await
+                .unwrap();
+                raw.write_chunk(&chunk(b"GOOD")).await.unwrap();
+                raw.flush().await.unwrap();
+                let confirmed = std::fs::read(&idx).unwrap();
+                assert!(confirmed.starts_with(b"0,1\n3,"));
+                raw.write_chunk(&chunk(b"UNCONFIRMED")).await.unwrap();
+                if fail_index {
+                    raw.sidecar.as_mut().unwrap().fail_after = Some(2);
+                } else {
+                    raw.file.fail_after = Some(3);
+                }
+                if at_stop {
+                    assert!(raw.finalize().await.is_err());
+                } else {
+                    assert!(raw.flush().await.is_err());
+                    raw.finalize().await.unwrap();
+                }
+                assert_eq!(std::fs::read(&path).unwrap(), b"OLDGOOD");
+                assert_eq!(std::fs::read(&idx).unwrap(), confirmed);
+                drop(raw);
+                cleanup(&path);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn p0_unrecoverable_tail_is_explicit() {
+        let path = temp_path("short");
+        std::fs::write(&path, b"OLD").unwrap();
+        let mut raw = RawFileRecorder::open(
+            &path,
+            OverwritePolicy::AppendIfExists,
+            true,
+            &Keep::for_test(),
+        )
+        .await
+        .unwrap();
+        raw.file.fail_after = Some(3);
+        assert!(raw.write_chunk(&chunk(&[1; 16384])).await.is_err());
+        std::fs::write(&path, b"").unwrap();
+        assert!(raw
+            .finalize()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("uncertain"));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        drop(raw);
+        cleanup(&path);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn p0_denied_commit_restores_old_index() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = temp_path("busy");
+        let idx = sidecar_path(&path);
+        std::fs::write(&path, b"OLD").unwrap();
+        std::fs::write(&idx, b"0,1\n").unwrap();
+        let guard = std::fs::File::options()
+            .read(true)
+            .share_mode(3)
+            .open(&path)
+            .unwrap();
+        for timestamps in [true, false] {
+            assert!(RawFileRecorder::open(
+                &path,
+                OverwritePolicy::Overwrite,
+                timestamps,
+                &Keep::for_test()
+            )
+            .await
+            .is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"OLD");
+            assert_eq!(std::fs::read(&idx).unwrap(), b"0,1\n");
+        }
+        drop(guard);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn p0_failed_overwrite_preserves_original_bytes() {
+        let path = temp_path("keep");
+        std::fs::write(&path, b"ORIGINAL").unwrap();
+        let idx = sidecar_path(&path);
+        std::fs::create_dir(&idx).unwrap();
+        for timestamps in [false, true] {
+            assert!(RawFileRecorder::open(
+                &path,
+                OverwritePolicy::Overwrite,
+                timestamps,
+                &Keep::for_test()
+            )
+            .await
+            .is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"ORIGINAL");
+            assert!(idx.is_dir());
+        }
+        std::fs::remove_dir(idx).unwrap();
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn p0_interrupted_replacement_blocks_reuse() {
+        let path = temp_path("interrupted");
+        let marker = PathBuf::from(format!("{}.wiredata-replace", path.display()));
+        std::fs::create_dir(&marker).unwrap();
+        std::fs::write(&path, b"ORIGINAL").unwrap();
+        for mode in [OverwritePolicy::AppendIfExists, OverwritePolicy::Overwrite] {
+            assert!(RawFileRecorder::open(&path, mode, true, &Keep::for_test())
+                .await
+                .is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"ORIGINAL");
+            assert!(!sidecar_path(&path).exists());
+        }
+        std::fs::remove_dir(marker).unwrap();
+        cleanup(&path);
     }
 
     #[tokio::test]

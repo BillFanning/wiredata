@@ -84,6 +84,7 @@ struct KeepInner {
     lane: Lane,
     /// The recording's destination lock, if this recording holds one.
     _lock: Option<Handle>,
+    _parent: Option<Keep>,
     /// Runs inside every blocking call before it touches a file (tests use
     /// it to hold one).
     #[cfg(test)]
@@ -110,6 +111,7 @@ impl Keep {
             run,
             lane,
             lock,
+            None,
             #[cfg(test)]
             None,
             #[cfg(test)]
@@ -121,6 +123,7 @@ impl Keep {
         run: &Run,
         lane: Lane,
         lock: Option<std::fs::File>,
+        parent: Option<Keep>,
         #[cfg(test)] hook: Hook,
         #[cfg(test)] close_hook: Hook,
     ) -> Self {
@@ -128,6 +131,7 @@ impl Keep {
             run: run.clone(),
             lane,
             _lock: None,
+            _parent: parent,
             #[cfg(test)]
             hook,
             #[cfg(test)]
@@ -145,12 +149,13 @@ impl Keep {
         Self(Arc::new(inner))
     }
 
-    /// This keep's run and lane, with `lock` held instead.
+    /// This keep's run and lane, with `lock` held as well.
     pub(crate) fn locked(&self, lock: std::fs::File) -> Self {
         Self::build(
             &self.0.run,
             self.0.lane,
             Some(lock),
+            Some(self.clone()),
             #[cfg(test)]
             self.0.hook.clone(),
             #[cfg(test)]
@@ -176,7 +181,7 @@ impl Keep {
         hook: Hook,
         close_hook: Hook,
     ) -> Self {
-        Self::build(run, lane, lock, hook, close_hook)
+        Self::build(run, lane, lock, None, hook, close_hook)
     }
 
     #[cfg(test)]
@@ -184,7 +189,7 @@ impl Keep {
         lock: Option<std::fs::File>,
         hook: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        Self::build(&test_run(), Lane::Raw, lock, Some(hook), None)
+        Self::build(&test_run(), Lane::Raw, lock, None, Some(hook), None)
     }
 }
 
@@ -258,6 +263,133 @@ where
     joined(spawn(keep, op).await.await)
 }
 
+fn staging(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".wiredata-replace");
+    name.into()
+}
+
+fn check_replacement(path: &Path) -> std::io::Result<()> {
+    let dir = staging(path);
+    match std::fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => Err(std::io::Error::other(format!(
+            "inspect interrupted replacement at {} before recording",
+            dir.display()
+        ))),
+    }
+}
+
+/// Stage writable handles beside the destination. The final data rename
+/// commits the pair. Earlier failures restore the old index (ADR-114).
+pub(crate) async fn replace(
+    path: &Path,
+    timestamps: Option<bool>,
+    keep: &Keep,
+) -> Result<(PhysicalFile, Option<PhysicalFile>), RecordError> {
+    use std::fs::{self, File};
+    fn stage(old: &Path, new: &Path, create: bool) -> std::io::Result<(bool, Option<File>)> {
+        check_leaf(old)?;
+        let previous = if old.try_exists()? {
+            let meta = fs::metadata(old)?;
+            if !meta.is_file() || meta.permissions().readonly() {
+                return Err(std::io::Error::other(format!(
+                    "cannot replace {}",
+                    old.display()
+                )));
+            }
+            File::options().write(true).open(old)?;
+            Some(meta.permissions())
+        } else {
+            None
+        };
+        let exists = previous.is_some();
+        let file = if create {
+            let file = File::create_new(new)?;
+            if let Some(permissions) = previous {
+                file.set_permissions(permissions)?;
+            }
+            Some(file)
+        } else {
+            None
+        };
+        Ok((exists, file))
+    }
+    let path = path.to_owned();
+    run(keep, move |keep| {
+        let index = super::file::sidecar_path(&path);
+        let dir = staging(&path);
+        let data = dir.join("new-data");
+        let new_index = dir.join("new-index");
+        let backup = dir.join("old-index");
+        check_replacement(&path)?;
+        fs::create_dir(&dir)?;
+        let mut saved = false;
+        let mut installed = false;
+        let result = (|| -> std::io::Result<_> {
+            let (_, raw) = stage(&path, &data, true)?;
+            let raw = raw.ok_or_else(|| std::io::Error::other("missing staged data"))?;
+            let mut idx = None;
+            if let Some(enabled) = timestamps {
+                let (exists, file) = stage(&index, &new_index, enabled)?;
+                if exists {
+                    fs::rename(&index, &backup)?;
+                    saved = true;
+                }
+                if file.is_some() {
+                    fs::rename(&new_index, &index)?;
+                    installed = true;
+                }
+                idx = file;
+            }
+            fs::rename(&data, &path)?;
+            Ok((raw, idx))
+        })();
+        if let Err(cause) = &result {
+            let restore = if saved {
+                fs::rename(&backup, &index)
+            } else if installed {
+                fs::remove_file(&index)
+            } else {
+                Ok(())
+            };
+            if let Err(error) = restore {
+                return Err(std::io::Error::other(format!(
+                    "{cause}; index restore failed: {error}; recover from {}",
+                    dir.display()
+                ))
+                .into());
+            }
+        }
+        for file in [&data, &new_index, &backup] {
+            if let Err(error) = fs::remove_file(file) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(?file,%error,"replacement cleanup failed");
+                }
+            }
+        }
+        if let Err(error) = fs::remove_dir(&dir) {
+            tracing::warn!(?dir,%error,"inspect replacement directory");
+        }
+        let (raw, idx) = result?;
+        let wrap = |file: File| PhysicalFile {
+            #[cfg(test)]
+            fail_after: None,
+            watch_names: watch_names(&file),
+            file: Arc::new(Handle::new(file, keep)),
+            buf: Vec::with_capacity(BUFFER),
+            len: 0,
+            confirmed: 0,
+            failed: false,
+            keep: keep.clone(),
+            pending: None,
+        };
+        Ok((wrap(raw), idx.map(wrap)))
+    })
+    .await
+}
+
 /// Open a recording destination, enforcing the overwrite policy (§55, §121).
 ///
 /// `Refuse` opens with `create_new`, which fails atomically with
@@ -268,17 +400,23 @@ pub(crate) async fn open(
     policy: OverwritePolicy,
     keep: &Keep,
 ) -> Result<PhysicalFile, RecordError> {
+    if policy == OverwritePolicy::Overwrite {
+        return Ok(replace(path, None, keep).await?.0);
+    }
     let path: PathBuf = path.to_path_buf();
     let (file, len, watch_names) = run(keep, move |keep| {
+        check_replacement(&path)?;
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true);
-        match policy {
-            OverwritePolicy::Refuse => opts.create_new(true),
-            OverwritePolicy::Overwrite => opts.create(true).truncate(true),
-            OverwritePolicy::AppendIfExists => opts.create(true).append(true),
-        };
-        let file = opts.open(&path)?;
-        let len = file.metadata()?.len();
+        // Windows append-only handles deny set_len during rollback. Under
+        // exclusive ownership a writable handle can seek to the same end.
+        if policy == OverwritePolicy::Refuse {
+            opts.create_new(true);
+        } else {
+            opts.create(true);
+        }
+        let mut file = opts.open(&path)?;
+        let len = file.seek(SeekFrom::End(0))?;
         let watch_names = watch_names(&file);
         Ok((Handle::new(file, keep), len, watch_names))
     })
@@ -287,41 +425,43 @@ pub(crate) async fn open(
         file: Arc::new(file),
         buf: Vec::with_capacity(BUFFER),
         len,
+        confirmed: len,
+        failed: false,
         keep: keep.clone(),
         pending: None,
+        #[cfg(test)]
+        fail_after: None,
         watch_names,
     })
 }
 
 /// Open a recording's timestamp index before its `.raw` (§57, ADR-101), and
-/// say whether this call created it. `Overwrite` does not truncate here:
-/// [`PhysicalFile::truncate`] does, once the `.raw` has opened, so a begin
-/// that fails leaves an existing index whole.
+/// say whether this call created it. Overwrite uses a staged pair.
 pub(crate) async fn open_sidecar(
     path: &Path,
     policy: OverwritePolicy,
     keep: &Keep,
 ) -> Result<(PhysicalFile, bool), RecordError> {
     let path: PathBuf = path.to_path_buf();
-    let append = policy == OverwritePolicy::AppendIfExists;
     let (file, len, created, watch_names) = run(keep, move |keep| {
+        check_replacement(&path)?;
+        if let Some(raw) = path.file_stem() {
+            check_replacement(&path.with_file_name(raw))?;
+        }
         let mut new = std::fs::OpenOptions::new();
-        new.write(true).append(append).create_new(true);
-        let (file, created) = match new.open(&path) {
+        new.write(true).create_new(true);
+        let (mut file, created) = match new.open(&path) {
             Ok(file) => (file, true),
             Err(error)
                 if error.kind() == std::io::ErrorKind::AlreadyExists
                     && policy != OverwritePolicy::Refuse =>
             {
-                let file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .append(append)
-                    .open(&path)?;
+                let file = std::fs::OpenOptions::new().write(true).open(&path)?;
                 (file, false)
             }
             Err(error) => return Err(error.into()),
         };
-        let len = file.metadata()?.len();
+        let len = file.seek(SeekFrom::End(0))?;
         let watch_names = watch_names(&file);
         Ok((Handle::new(file, keep), len, created, watch_names))
     })
@@ -331,8 +471,12 @@ pub(crate) async fn open_sidecar(
             file: Arc::new(file),
             buf: Vec::with_capacity(BUFFER),
             len,
+            confirmed: len,
+            failed: false,
             keep: keep.clone(),
             pending: None,
+            #[cfg(test)]
+            fail_after: None,
             watch_names,
         },
         created,
@@ -366,8 +510,11 @@ pub(crate) struct PhysicalFile {
     file: Arc<Handle>,
     /// Gathered bytes, never more than [`BUFFER`].
     buf: Vec<u8>,
-    /// The file's length when it was opened, before anything was written.
+    /// Absolute end of completed writes and the last joint flush.
     len: u64,
+    confirmed: u64,
+    /// Set before awaiting a physical write, cleared only on success.
+    failed: bool,
     keep: Keep,
     /// The write in flight, kept until it has returned: one whose waiter
     /// was cancelled is still settled before the next is started.
@@ -375,6 +522,8 @@ pub(crate) struct PhysicalFile {
     /// Whether each write checks that the file still has a name, so bytes
     /// written after it was deleted fail rather than vanish (ADR-110).
     watch_names: bool,
+    #[cfg(test)]
+    pub(super) fail_after: Option<usize>,
 }
 
 /// Whether to watch an opened `file` for deletion (ADR-110). A file system
@@ -393,8 +542,51 @@ fn has_name(file: &std::fs::File) -> std::io::Result<bool> {
     Ok(file.metadata()?.nlink() > 0)
 }
 
+/// Companion locks require one unambiguous leaf name.
+pub(crate) fn check_leaf(path: &Path) -> std::io::Result<()> {
+    let invalid = || std::io::Error::other(format!("unsafe recording alias {}", path.display()));
+    if let Some(name) = path.file_name() {
+        let name = name.to_string_lossy();
+        if name.to_ascii_lowercase().ends_with(".lock")
+            || (cfg!(windows) && (name.ends_with(['.', ' ']) || name.contains(':')))
+        {
+            return Err(invalid());
+        }
+    }
+    let meta = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    if meta.is_symlink() {
+        return Err(invalid());
+    }
+    if meta.is_file() {
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+            return Err(invalid());
+        }
+        #[cfg(windows)]
+        if link_info(&std::fs::File::open(path)?)?.0 != 1
+            || !path
+                .canonicalize()?
+                .file_name()
+                .zip(path.file_name())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn has_name(file: &std::fs::File) -> std::io::Result<bool> {
+    let (links, deleted) = link_info(file)?;
+    Ok(links > 0 && !deleted)
+}
+
+#[cfg(windows)]
+fn link_info(file: &std::fs::File) -> std::io::Result<(u32, bool)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FileStandardInfo, GetFileInformationByHandleEx, FILE_STANDARD_INFO,
@@ -415,7 +607,7 @@ fn has_name(file: &std::fs::File) -> std::io::Result<bool> {
     }
     // SAFETY: the call succeeded, so it filled `info`.
     let info = unsafe { info.assume_init() };
-    Ok(info.NumberOfLinks > 0 && info.DeletePending == 0)
+    Ok((info.NumberOfLinks, info.DeletePending != 0))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -427,6 +619,47 @@ impl PhysicalFile {
     /// The file's length when it was opened.
     pub(crate) fn opened_len(&self) -> u64 {
         self.len
+    }
+
+    pub(super) async fn after_repair(&mut self) -> Result<(), RecordError> {
+        let file = self.file.clone();
+        self.len = run(&self.keep, move |_| {
+            Ok(file.file().seek(SeekFrom::End(0))?)
+        })
+        .await?;
+        self.confirm();
+        Ok(())
+    }
+
+    pub(super) fn confirm(&mut self) {
+        self.confirmed = self.len;
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Terminal cleanup only. Never extend a shortened file with zeroes.
+    pub(super) async fn rollback(&mut self) -> Result<(), RecordError> {
+        self.buf.clear();
+        let _ = self.settle().await;
+        let end = self.confirmed;
+        let file = self.file.clone();
+        let watch = self.watch_names;
+        run(&self.keep, move |_| {
+            let file = file.file();
+            let len = file.metadata()?.len();
+            if len > end {
+                file.set_len(end)?;
+            }
+            if file.metadata()?.len() != end || (watch && !has_name(file)?) {
+                return Err(
+                    std::io::Error::other(format!("cannot verify confirmed length {end}")).into(),
+                );
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Gather `bytes`, as `tokio::io::BufWriter` does: what has gathered is
@@ -444,23 +677,6 @@ impl PhysicalFile {
         }
     }
 
-    /// Empty a file nothing has been written to yet: an index opened by
-    /// [`open_sidecar`] to be overwritten, once its `.raw` has opened.
-    pub(crate) async fn truncate(&mut self) -> Result<(), RecordError> {
-        debug_assert!(self.buf.is_empty() && self.pending.is_none());
-        let file = Arc::clone(&self.file);
-        run(&self.keep, move |_| {
-            let mut file = file.file();
-            file.set_len(0)?;
-            // Writes land at the cursor, which must be at the start again.
-            file.seek(SeekFrom::Start(0))?;
-            Ok(())
-        })
-        .await?;
-        self.len = 0;
-        Ok(())
-    }
-
     /// Write everything gathered.
     pub(crate) async fn flush(&mut self) -> Result<(), RecordError> {
         self.settle().await?;
@@ -475,10 +691,19 @@ impl PhysicalFile {
     async fn write(&mut self, bytes: Vec<u8>) -> Result<(), RecordError> {
         self.settle().await?;
         let file = Arc::clone(&self.file);
+        self.failed = true;
+        let count = bytes.len() as u64;
         let watch_names = self.watch_names;
+        #[cfg(test)]
+        let fail_after = self.fail_after.take();
         self.pending = Some(
             spawn(&self.keep, move |_| {
                 let mut file = file.file();
+                #[cfg(test)]
+                if let Some(limit) = fail_after {
+                    file.write_all(&bytes[..limit])?;
+                    return Err(std::io::Error::other("injected partial write").into());
+                }
                 file.write_all(&bytes)?;
                 // Checked after each write, so every byte that landed in a
                 // deleted file is in a write that failed (ADR-110). A check
@@ -493,7 +718,10 @@ impl PhysicalFile {
             })
             .await,
         );
-        self.settle().await
+        self.settle().await?;
+        self.len += count;
+        self.failed = false;
+        Ok(())
     }
 
     /// Wait for the write in flight, if any, and report how it went. A

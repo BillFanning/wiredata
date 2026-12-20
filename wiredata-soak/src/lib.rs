@@ -10,10 +10,8 @@
 //!
 //! - A segment is contiguous: its records run one sequence number after
 //!   another, with nothing missing, repeated or out of order.
-//! - Between segments, sequence numbers may jump only where listener logged a
-//!   gap: the later segment is one the event log says recording "resumed in".
-//! - The run covers what the generator sent, from its first sequence number to
-//!   its last, unless the recording began after a gap or stopped during one.
+//! - Strict mode requires exact manifest coverage. Recovery mode requires
+//!   explicit, run-bound evidence for each missing interval at a file boundary.
 //! - Across the run, no sequence number appears twice and none goes backwards.
 
 use std::fmt;
@@ -37,6 +35,11 @@ impl Record {
     /// record whose bytes were altered fail its checksum rather than pass as
     /// another.
     pub fn encode(self) -> [u8; RECORD_LEN] {
+        self.encode_run(None)
+    }
+
+    /// A generated run stamps its identity into the checked payload.
+    pub fn encode_run(self, run: Option<u128>) -> [u8; RECORD_LEN] {
         let mut bytes = [0u8; RECORD_LEN];
         bytes[0..4].copy_from_slice(&MAGIC);
         bytes[4..6].copy_from_slice(&self.stream.to_le_bytes());
@@ -45,6 +48,9 @@ impl Record {
             *byte = (self.seq as u8)
                 .wrapping_add(self.stream as u8)
                 .wrapping_add(i as u8);
+        }
+        if let Some(id) = run {
+            bytes[14..30].copy_from_slice(&id.to_le_bytes());
         }
         let sum = fnv1a(&bytes[..60]);
         bytes[60..64].copy_from_slice(&sum.to_le_bytes());
@@ -114,23 +120,18 @@ impl Segment {
     }
 }
 
-/// What the event log says about one channel's raw recording.
+/// Reviewed intervals and evidence quality for one raw recording.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoggedGaps {
-    /// Files recording resumed in after a gap.
-    pub resumed_in: Vec<String>,
-    /// The recording stopped while a gap was open.
-    pub stopped_in_gap: bool,
+    /// Explicitly reviewed inclusive bounds and the next segment, or "-" for a stop.
+    pub intervals: Vec<(u64, u64, String)>,
     /// The recorder or final summary declares missing continuity evidence.
     pub incomplete_evidence: bool,
 }
 
 impl LoggedGaps {
-    /// Read one channel's gap lines out of event-log text. The phrases are
-    /// listener's own (its recorder reports, listener §56.1).
+    /// Reject incomplete evidence. Free-text log messages cannot authorize a gap.
     pub fn read(channel: &str, log: &str) -> Self {
-        let resumed = format!("Raw recording on channel {channel} resumed in a new file → ");
-        let stopped = format!("Raw recording on channel {channel} stopped during a gap");
         let mut gaps = Self::default();
         for line in log.lines() {
             if (line.contains(&format!("recording on channel {channel}:"))
@@ -139,24 +140,9 @@ impl LoggedGaps {
             {
                 gaps.incomplete_evidence = true;
             }
-            if let Some(at) = line.find(&resumed) {
-                let path = line[at + resumed.len()..].trim();
-                // The line may carry fields after the message; the path ends
-                // at the file's extension.
-                let path = path.find(".raw").map_or(path, |end| &path[..end + 4]);
-                gaps.resumed_in.push(file_name(path).to_owned());
-            }
-            if line.contains(&stopped) {
-                gaps.stopped_in_gap = true;
-            }
         }
         gaps
     }
-}
-
-/// The last path component, whichever separator the log used.
-pub fn file_name(path: &str) -> &str {
-    path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
 /// One finding against the rules in this crate's documentation.
@@ -164,7 +150,7 @@ pub fn file_name(path: &str) -> &str {
 pub enum Finding {
     /// Missing notices prevent a continuity verdict.
     IncompleteEvidence,
-    /// Sequence numbers no segment holds and no logged gap explains.
+    /// Sequence numbers no segment holds and no approved interval explains.
     Missing { from: u64, to: u64, at: String },
     /// A sequence number recorded more than once.
     Duplicate { seq: u64, at: String },
@@ -199,7 +185,7 @@ impl fmt::Display for Finding {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Verdict {
     pub records: u64,
-    /// Sequence numbers not recorded where a logged gap explains it.
+    /// Sequence numbers not recorded covered by exact recovery evidence.
     pub excused: u64,
     pub findings: Vec<Finding>,
 }
@@ -211,7 +197,7 @@ impl Verdict {
 }
 
 /// Check one channel's segments against what the generator sent on `stream`,
-/// numbers `first..=last`, and the gaps the event log recorded. Segments may
+/// numbers `first..=last`, allowing only explicitly supplied interval evidence. Segments may
 /// come in any order; they are taken in the order of their first record.
 pub fn verify(
     stream: u16,
@@ -221,6 +207,14 @@ pub fn verify(
     gaps: &LoggedGaps,
 ) -> Verdict {
     let mut verdict = Verdict::default();
+    if first > last || last == u64::MAX {
+        verdict.findings.push(Finding::Damaged {
+            at: "manifest".into(),
+            what: "invalid sequence interval".into(),
+        });
+        return verdict;
+    }
+    let mut allowed = gaps.intervals.iter().peekable();
     if gaps.incomplete_evidence {
         verdict.findings.push(Finding::IncompleteEvidence);
     }
@@ -244,7 +238,6 @@ pub fn verify(
     let mut next = first;
     let mut missing: Vec<(u64, u64, String)> = Vec::new();
     for segment in &segments {
-        let opens_after_gap = gaps.resumed_in.contains(&segment.name);
         for (position, record) in segment.records.iter().enumerate() {
             verdict.records += 1;
             if record.stream != stream {
@@ -255,6 +248,13 @@ pub fn verify(
                 continue;
             }
             let seq = record.seq;
+            if seq < first || seq > last {
+                verdict.findings.push(Finding::Damaged {
+                    at: segment.name.clone(),
+                    what: format!("sequence {seq} outside manifest"),
+                });
+                continue;
+            }
             if seq < next {
                 // A number thought missing that arrives after a later one was
                 // out of order, not lost; any other was already recorded.
@@ -284,10 +284,14 @@ pub fn verify(
                 continue;
             }
             if seq > next {
-                // Only a segment that opened after a logged gap may start
-                // later than the one before it ended; anything else missing
-                // was lost before it was recorded.
-                if position == 0 && opens_after_gap {
+                // An interval must end exactly where the named segment starts.
+                if position == 0
+                    && allowed
+                        .next_if(|(lo, hi, file)| {
+                            *lo == next && *hi == seq - 1 && *file == segment.name
+                        })
+                        .is_some()
+                {
                     verdict.excused += seq - next;
                 } else {
                     let at = if position == 0 {
@@ -309,7 +313,10 @@ pub fn verify(
                 .map(|(from, to, at)| Finding::Missing { from, to, at }),
         );
     if next <= last {
-        if gaps.stopped_in_gap {
+        if allowed
+            .next_if(|(lo, hi, file)| *lo == next && *hi == last && file == "-")
+            .is_some()
+        {
             verdict.excused += last + 1 - next;
         } else {
             verdict.findings.push(Finding::Missing {
@@ -318,6 +325,9 @@ pub fn verify(
                 at: "after the last file".to_owned(),
             });
         }
+    }
+    if allowed.next().is_some() {
+        verdict.findings.push(Finding::IncompleteEvidence);
     }
     verdict
 }
@@ -394,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn a_jump_between_files_passes_only_where_a_gap_was_logged() {
+    fn a_jump_between_files_requires_exact_evidence() {
         let segments = || vec![segment("a.raw", 0..100), segment("a_2.raw", 150..300)];
         let unexplained = verify(3, 0, 299, segments(), &LoggedGaps::default());
         assert_eq!(
@@ -409,7 +419,11 @@ mod tests {
         let log = "2026-10-01T08:00:00 WARN Raw recording on channel GPS resumed in a new \
                    file → C:\\rec\\a_2.raw channel=GPS";
         let gaps = LoggedGaps::read("GPS", log);
-        assert_eq!(gaps.resumed_in, ["a_2.raw"]);
+        assert!(!verify(3, 0, 299, segments(), &gaps).passed());
+        let mut gaps = gaps;
+        gaps.intervals.push((100, 148, "a_2.raw".into()));
+        assert!(!verify(3, 0, 299, segments(), &gaps).passed());
+        gaps.intervals[0].1 = 149;
         let explained = verify(3, 0, 299, segments(), &gaps);
         assert!(explained.passed(), "{:?}", explained.findings);
         assert_eq!(explained.excused, 50);
@@ -418,7 +432,7 @@ mod tests {
     #[test]
     fn a_hole_inside_a_file_fails_even_with_gaps_logged() {
         let mut gaps = LoggedGaps::default();
-        gaps.resumed_in.push("a.raw".to_owned());
+        gaps.intervals.push((3, 4, "a.raw".into()));
         let verdict = verify(
             3,
             0,
@@ -428,11 +442,14 @@ mod tests {
         );
         assert_eq!(
             verdict.findings,
-            [Finding::Missing {
-                from: 3,
-                to: 4,
-                at: "inside a.raw".to_owned()
-            }]
+            [
+                Finding::Missing {
+                    from: 3,
+                    to: 4,
+                    at: "inside a.raw".to_owned()
+                },
+                Finding::IncompleteEvidence
+            ]
         );
     }
 
@@ -509,7 +526,7 @@ mod tests {
                 at: "after the last file".to_owned()
             }]
         );
-        // Recording stopped during a gap: the tail is excused.
+        // Free text cannot excuse a tail. Only explicit bounds may.
         let log = "Raw recording on channel GPS stopped during a gap: received bytes …";
         let verdict = verify(
             3,
@@ -518,7 +535,11 @@ mod tests {
             vec![segment("a.raw", 0..90)],
             &LoggedGaps::read("GPS", log),
         );
-        assert!(verdict.passed(), "{:?}", verdict.findings);
+        assert!(!verdict.passed());
+        let mut evidence = LoggedGaps::default();
+        evidence.intervals.push((90, 99, "-".into()));
+        let verdict = verify(3, 0, 99, vec![segment("a.raw", 0..90)], &evidence);
+        assert!(verdict.passed());
         assert_eq!(verdict.excused, 10);
         // Another channel's lines do not count.
         assert_eq!(LoggedGaps::read("AIS", log), LoggedGaps::default());
@@ -548,5 +569,34 @@ mod tests {
     fn nothing_recorded_fails() {
         let verdict = verify(3, 0, 9, Vec::new(), &LoggedGaps::default());
         assert_eq!(verdict.findings, [Finding::Empty]);
+    }
+
+    #[test]
+    fn p0_strict_rejects_old_gap_and_excess() {
+        let past = LoggedGaps::read(
+            "GPS",
+            "2025-01-01 Raw recording on channel GPS stopped during a gap: old run",
+        );
+        assert!(!verify(3, 0, 99, vec![segment("GPS.raw", [0])], &past).passed());
+    }
+
+    #[test]
+    fn p0_manifest_is_an_exact_interval() {
+        assert!(!verify(
+            3,
+            0,
+            0,
+            vec![segment("GPS.raw", [0, 1])],
+            &LoggedGaps::default()
+        )
+        .passed());
+        assert!(!verify(
+            3,
+            1,
+            0,
+            vec![segment("GPS.raw", [1])],
+            &LoggedGaps::default()
+        )
+        .passed());
     }
 }

@@ -24,6 +24,7 @@ struct Args {
     rate: u64,
     seconds: u64,
     manifest: PathBuf,
+    run: u128,
 }
 
 const USAGE: &str = "usage: soak-gen --to HOST:PORT --streams N --rate PER_SECOND \
@@ -48,6 +49,12 @@ fn parse() -> Result<Args, String> {
         }
     }
     Ok(Args {
+        run: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_nanos()
+            << 32
+            | u128::from(std::process::id()),
         to: to.ok_or("--to is required")?,
         streams,
         rate,
@@ -58,8 +65,13 @@ fn parse() -> Result<Args, String> {
 
 /// What has been sent so far, for `soak-verify`. Written beside the target
 /// and renamed over it, so a reader never sees half a manifest.
-fn write_manifest(args: &Args, sent: &[u64]) -> std::io::Result<()> {
+fn write_manifest(args: &Args, sent: &[u64], complete: bool) -> std::io::Result<()> {
     let mut text = String::from("# soak-gen manifest: stream, port, first and last sent\n");
+    text.push_str(&format!(
+        "run {} {}\n",
+        args.run,
+        if complete { "complete" } else { "partial" }
+    ));
     for (stream, &count) in sent.iter().enumerate() {
         if count == 0 {
             continue;
@@ -117,7 +129,7 @@ fn main() -> ExitCode {
                     stream: stream as u16,
                     seq: *count,
                 };
-                match socket.send_to(&record.encode(), to) {
+                match socket.send_to(&record.encode_run(Some(args.run)), to) {
                     Ok(_) => *count += 1,
                     Err(e) => {
                         if refused == 0 {
@@ -130,7 +142,7 @@ fn main() -> ExitCode {
             }
         }
         if now >= next_manifest {
-            if let Err(e) = write_manifest(&args, &sent) {
+            if let Err(e) = write_manifest(&args, &sent, false) {
                 eprintln!("cannot write the manifest: {e}");
             }
             next_manifest += Duration::from_secs(1);
@@ -148,7 +160,7 @@ fn main() -> ExitCode {
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    if let Err(e) = write_manifest(&args, &sent) {
+    if let Err(e) = write_manifest(&args, &sent, true) {
         eprintln!("cannot write the manifest: {e}");
         return ExitCode::from(1);
     }

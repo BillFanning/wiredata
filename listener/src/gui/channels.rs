@@ -342,8 +342,6 @@ impl ListenerApp {
             }
         };
         if let Some(path) = dialog.save_file() {
-            self.current_profile_path = Some(path.clone());
-            self.remember_recent_profile(path.clone());
             self.send(UiCommand::SaveProfile(path));
         }
     }
@@ -386,8 +384,6 @@ impl ListenerApp {
                 return;
             }
         }
-        self.current_profile_path = None;
-        self.state.clear_workspace_status();
         self.send(UiCommand::NewProfile);
     }
 
@@ -445,8 +441,6 @@ impl ListenerApp {
     /// menu): replace the workspace (§70), remember it as current, and bump it to the
     /// top of the recents list.
     pub(super) fn load_profile_path(&mut self, path: std::path::PathBuf) {
-        self.current_profile_path = Some(path.clone());
-        self.remember_recent_profile(path.clone());
         self.send(UiCommand::LoadProfile(path));
     }
 }

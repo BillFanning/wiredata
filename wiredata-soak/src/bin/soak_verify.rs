@@ -7,8 +7,7 @@
 //!
 //! Each `CHANNEL=STREAM` names a listener Channel and the generator stream it
 //! received. Its `.raw` files are those in `--recordings` named `CHANNEL.raw`
-//! or `CHANNEL_<digit>….raw`. Its gaps come from the event log files in
-//! `--logs`. Exits 0 when every Channel passes, 1 when any fails, 2 on a usage
+//! or `CHANNEL_<digit>….raw`. Only explicit run-scoped evidence can excuse gaps. Exits 0 when every Channel passes, 1 when any fails, 2 on a usage
 //! or read error.
 
 use std::collections::HashMap;
@@ -24,14 +23,16 @@ struct Args {
     manifest: PathBuf,
     recordings: PathBuf,
     logs: PathBuf,
+    recovery: Option<PathBuf>,
     channels: Vec<(String, u16)>,
 }
 
 const USAGE: &str =
-    "usage: soak-verify --manifest FILE --recordings DIR --logs DIR CHANNEL=STREAM...";
+    "usage: soak-verify --manifest FILE --recordings DIR --logs DIR [--recovery FILE] CHANNEL=STREAM...";
 
 fn parse() -> Result<Args, String> {
     let (mut manifest, mut recordings, mut logs) = (None, None, None);
+    let mut recovery = None;
     let mut channels = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -39,6 +40,7 @@ fn parse() -> Result<Args, String> {
         match arg.as_str() {
             "--manifest" => manifest = Some(PathBuf::from(value()?)),
             "--recordings" => recordings = Some(PathBuf::from(value()?)),
+            "--recovery" => recovery = Some(PathBuf::from(value()?)),
             "--logs" => logs = Some(PathBuf::from(value()?)),
             pair => {
                 let (name, stream) = pair
@@ -56,28 +58,74 @@ fn parse() -> Result<Args, String> {
         manifest: manifest.ok_or("--manifest is required")?,
         recordings: recordings.ok_or("--recordings is required")?,
         logs: logs.ok_or("--logs is required")?,
+        recovery,
         channels,
     })
 }
 
 /// The last sequence number sent on each stream, from the manifest.
-fn read_manifest(path: &Path) -> Result<HashMap<u16, (u64, u64)>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut streams = HashMap::new();
-    for line in text.lines().filter(|l| l.starts_with("stream ")) {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        let field = |name: &str| {
-            words
-                .iter()
-                .position(|w| *w == name)
-                .and_then(|i| words.get(i + 1))
-                .and_then(|v| v.parse::<u64>().ok())
-                .ok_or(format!("manifest line without {name}: {line}"))
-        };
-        let stream = u16::try_from(field("stream")?).map_err(|e| e.to_string())?;
-        streams.insert(stream, (field("first")?, field("last")?));
+#[derive(Default)]
+struct Manifest {
+    run: Option<u128>,
+    streams: HashMap<u16, (u64, u64)>,
+}
+fn read_manifest(path: &Path) -> Result<Manifest, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut manifest = Manifest::default();
+    for line in text
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+    {
+        let words: Vec<_> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["run", id, "complete"] if manifest.run.is_none() => {
+                manifest.run = Some(id.parse().map_err(|_| "invalid run id")?)
+            }
+            ["stream", s, "port", _, "first", lo, "last", hi]
+            | ["stream", s, "first", lo, "last", hi] => {
+                let stream = s.parse().map_err(|_| "invalid stream")?;
+                let first = lo.parse().map_err(|_| "invalid first")?;
+                let last = hi.parse().map_err(|_| "invalid last")?;
+                if first > last
+                    || last == u64::MAX
+                    || manifest.streams.insert(stream, (first, last)).is_some()
+                {
+                    return Err(format!("invalid or duplicated interval: {line}"));
+                }
+            }
+            _ => return Err(format!("invalid or incomplete manifest: {line}")),
+        }
     }
-    Ok(streams)
+    Ok(manifest)
+}
+
+// Independent outage records, never inferred from holes in the recording.
+fn recovery(
+    text: &str,
+    run: Option<u128>,
+    channel: &str,
+    stream: u16,
+) -> Result<LoggedGaps, String> {
+    let id = run.ok_or("recovery requires a run-tagged manifest")?;
+    let mut gaps = LoggedGaps::default();
+    for line in text.lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let [r, c, s, lo, hi, file, _reason] = fields.as_slice() else {
+            return Err("expected run channel stream first last next-file-or-dash reason".into());
+        };
+        if r.parse().ok() != Some(id) || *c != channel || s.parse().ok() != Some(stream) {
+            return Err("wrong recovery run, channel or stream".into());
+        }
+        gaps.intervals.push((
+            lo.parse().map_err(|_| "invalid start")?,
+            hi.parse().map_err(|_| "invalid end")?,
+            file.to_string(),
+        ));
+    }
+    if gaps.intervals.is_empty() {
+        return Err("empty recovery evidence".into());
+    }
+    Ok(gaps)
 }
 
 /// Whether `file` is one of `channel`'s recordings: `CHANNEL.raw`, or
@@ -96,7 +144,8 @@ fn belongs_to(file: &str, channel: &str) -> bool {
 fn read_logs(dir: &Path) -> Result<String, String> {
     let mut text = String::new();
     let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
         if entry
             .file_name()
             .to_string_lossy()
@@ -115,13 +164,16 @@ fn run(args: &Args) -> Result<bool, String> {
     let logs = read_logs(&args.logs)?;
     let files: Vec<PathBuf> = std::fs::read_dir(&args.recordings)
         .map_err(|e| format!("{}: {e}", args.recordings.display()))?
-        .flatten()
-        .map(|entry| entry.path())
-        .collect();
+        .map(|entry| entry.map(|e| e.path()).map_err(|e| e.to_string()))
+        .collect::<Result<_, _>>()?;
+    if args.recovery.is_some() && args.channels.len() != 1 {
+        return Err("recovery requires exactly one channel".into());
+    }
 
     let mut all_passed = true;
     for (channel, stream) in &args.channels {
         let &(first, last) = manifest
+            .streams
             .get(stream)
             .ok_or(format!("the manifest has no stream {stream}"))?;
         let mut segments = Vec::new();
@@ -129,18 +181,32 @@ fn run(args: &Args) -> Result<bool, String> {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             if belongs_to(&name, channel) {
                 let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                if let Some(run) = manifest.run {
+                    if bytes
+                        .as_chunks::<{ wiredata_soak::RECORD_LEN }>()
+                        .0
+                        .iter()
+                        .any(|b| b[14..30] != run.to_le_bytes())
+                    {
+                        return Err(format!("record from another run in {name}"));
+                    }
+                }
                 segments.push(Segment::read(name.into_owned(), &bytes));
             }
         }
         let files = segments.len();
-        let gaps = LoggedGaps::read(channel, &logs);
+        let mut gaps = LoggedGaps::read(channel, &logs);
+        if let Some(path) = &args.recovery {
+            let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+            gaps.intervals = recovery(&text, manifest.run, channel, *stream)?.intervals;
+        }
         let verdict = verify(*stream, first, last, segments, &gaps);
         if verdict.passed() {
             println!(
-                "{channel}: PASS: {} records in {files} files, {} excused by {} logged gaps",
+                "{channel}: PASS: {} records in {files} files, {} excused by {} explicit intervals",
                 verdict.records,
                 verdict.excused,
-                gaps.resumed_in.len() + usize::from(gaps.stopped_in_gap)
+                gaps.intervals.len()
             );
         } else {
             all_passed = false;
@@ -181,6 +247,16 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p0_recovery_requires_current_identity() {
+        let row = "42 GPS 3 10 19 GPS_2.raw unplug";
+        assert!(recovery(row, Some(42), "GPS", 3).is_ok());
+        assert!(recovery(row, Some(41), "GPS", 3).is_err());
+        assert!(recovery(row, None, "GPS", 3).is_err());
+        assert!(recovery(row, Some(42), "AIS", 3).is_err());
+        assert!(recovery(row, Some(42), "GPS", 4).is_err());
+    }
 
     #[test]
     fn a_channel_s_files_are_told_apart_from_a_longer_name_s() {

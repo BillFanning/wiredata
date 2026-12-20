@@ -261,6 +261,10 @@ pub enum UiUpdate {
     /// A profile save or load failed; carries a human-readable reason. The current
     /// workspace is unchanged.
     ProfileError(String),
+    /// A channel or import notice, not a failed profile operation.
+    WorkspaceNotice(String),
+    /// New has completed teardown and cleared the workspace.
+    ProfileNew,
     /// The loaded profile's channels that could not load, by name and why, in
     /// the order a save writes them back (§71). Empty once none are left.
     KeptChannels(Vec<(String, String)>),
@@ -340,6 +344,8 @@ impl UiUpdate {
             | Self::StartAllFinished(..)
             | Self::ProfileSaved(_)
             | Self::ProfileLoaded(_)
+            | Self::WorkspaceNotice(_)
+            | Self::ProfileNew
             | Self::ProfileError(_)
             | Self::KeptChannels(_)
             | Self::ResumeChecked(..)
@@ -981,7 +987,7 @@ impl PollRotation {
 /// A workspace change, made once no Channel has steps left (ADR-052).
 enum WorkspaceStep {
     /// Forget the selection and the stream cursors.
-    Clear,
+    Clear { new_profile: bool },
     /// Register a profile's Channels, and start them for a resume.
     Load {
         profile: Box<Profile>,
@@ -1728,7 +1734,7 @@ impl Driver {
     ) {
         self.supersede_queued_loads();
         self.queue_removal_of_all();
-        self.queue_workspace(WorkspaceStep::Clear);
+        self.queue_workspace(WorkspaceStep::Clear { new_profile: false });
         self.queue_workspace(WorkspaceStep::Load {
             profile: Box::new(profile),
             warnings,
@@ -1763,7 +1769,7 @@ impl Driver {
 
     fn run_workspace(&mut self, change: WorkspaceStep) {
         match change {
-            WorkspaceStep::Clear => {
+            WorkspaceStep::Clear { new_profile } => {
                 self.saved = SavedForm::default();
                 if !self.kept.is_empty() {
                     self.kept.clear();
@@ -1772,6 +1778,9 @@ impl Driver {
                 self.selected = None;
                 self.popouts.clear();
                 self.stream_cursors.clear();
+                if new_profile {
+                    self.push(UiUpdate::ProfileNew);
+                }
             }
             WorkspaceStep::Load {
                 profile,
@@ -1806,7 +1815,7 @@ impl Driver {
                 cancelled.push((name.clone(), owner.clone()));
                 false
             }
-            WorkspaceStep::Clear | WorkspaceStep::Save(_) => true,
+            WorkspaceStep::Clear { .. } | WorkspaceStep::Save(_) => true,
         });
         // Told to the resume that was replaced, as its last result.
         for (name, owner) in cancelled {
@@ -1943,7 +1952,7 @@ impl Driver {
                     Ok(checked) => checked,
                     Err(errors) => {
                         let why = describe_channel_errors(&errors);
-                        self.push(UiUpdate::ProfileError(format!(
+                        self.push(UiUpdate::WorkspaceNotice(format!(
                             "the channel was not added: {why}"
                         )));
                         return true;
@@ -2209,7 +2218,7 @@ impl Driver {
     fn new_profile(&mut self) {
         self.supersede_queued_loads();
         self.queue_removal_of_all();
-        self.queue_workspace(WorkspaceStep::Clear);
+        self.queue_workspace(WorkspaceStep::Clear { new_profile: true });
     }
 
     /// Say so when a line command was not taken in time. Any other refusal
@@ -2261,14 +2270,14 @@ impl Driver {
             self.push(UiUpdate::KeptChannels(self.kept_list()));
         }
         if !warnings.is_empty() {
-            self.push(UiUpdate::ProfileError(format!(
+            self.push(UiUpdate::WorkspaceNotice(format!(
                 "Loaded “{}” with changes to its old settings:\n{}",
                 profile_name,
                 warnings.join("\n")
             )));
         }
         if !skipped.is_empty() {
-            self.push(UiUpdate::ProfileError(format!(
+            self.push(UiUpdate::WorkspaceNotice(format!(
                 "Loaded “{}” with {} channel(s) skipped (invalid):\n{}",
                 profile_name,
                 skipped.len(),

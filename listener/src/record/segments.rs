@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use super::controller::{OpenError, OpenKind, OpenRequest, SegmentSource};
-use super::file::{lock_file, sidecar_path, DisplayFileRecorder, RawFileRecorder};
+use super::file::{lock_file, lock_path, sidecar_path, DisplayFileRecorder, RawFileRecorder};
 use super::file_rotation::{ensure_rotation_dir, period_key, rotation_filename};
 use super::physical::{self, Keep};
 use super::{FileRotationPolicy, OverwritePolicy, RecorderWriter};
@@ -69,7 +69,7 @@ impl SegmentPlan {
         recording_folder(&self.destination, self.rotation)
     }
 
-    /// The one lock the recording holds for its whole life (§121).
+    /// The allocation lock the recording holds for its whole life (§121).
     fn lock_path(&self) -> PathBuf {
         match self.rotation {
             FileRotationPolicy::None => {
@@ -367,6 +367,20 @@ impl Planner {
             },
             _ => next(highest),
         };
+        // A fixed destination can name another plan's selected segment or index.
+        let mut keep = keep;
+        let index = sidecar_path(&path);
+        for leaf in std::iter::once(&path).chain((self.plan.ext == ".raw").then_some(&index)) {
+            let key = lock_path(leaf);
+            if key != self.plan.lock_path() {
+                let lock = lock_file(&key).map_err(|error| match error {
+                    RecordError::DestinationInUse if first => OpenError::Terminal(error),
+                    other => retry(GapReason::OpenFailed, hinted(other)),
+                })?;
+                keep = keep.locked(lock);
+            }
+            physical::check_leaf(leaf).map_err(|e| OpenError::Terminal(e.into()))?;
+        }
         Ok((path, mode, keep))
     }
 
@@ -624,6 +638,60 @@ mod tests {
         names
     }
 
+    #[test]
+    fn p0_hard_link_cannot_bypass_selected_lock() {
+        let dir = temp_dir("links");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("one.raw");
+        std::fs::write(&path, b"OLD").unwrap();
+        let alias = dir.join("two.raw");
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(physical::check_leaf(&alias).is_err());
+        assert!(physical::check_leaf(&path).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn p0_selected_segment_and_index_have_one_owner() {
+        let dir = temp_dir("owners");
+        let file = dir.join("GPS_2099-06-03_08.raw");
+        let rotating = plan(&dir, FileRotationPolicy::Hourly);
+        let hourly = OpenRequest {
+            kind: OpenKind::First,
+            period: Some("2099-06-03_08".into()),
+        };
+        let fixed = OpenRequest {
+            kind: OpenKind::First,
+            period: None,
+        };
+        for alias in [file.clone(), sidecar_path(&file)] {
+            for reverse in [false, true] {
+                let mut single = plan(&alias, FileRotationPolicy::None);
+                single.overwrite = OverwritePolicy::Overwrite;
+                let mut a = RawSegments::new(rotating.clone(), true, &physical::test_run());
+                let mut b = RawSegments::new(single, false, &physical::test_run());
+                let (owner, other, x, y) = if reverse {
+                    (&mut b, &mut a, &fixed, &hourly)
+                } else {
+                    (&mut a, &mut b, &hourly, &fixed)
+                };
+                let first = owner.open(x.clone()).await.unwrap();
+                let conflict = other.open(y.clone()).await;
+                assert!(
+                    matches!(
+                        conflict,
+                        Err(OpenError::Terminal(RecordError::DestinationInUse))
+                    ),
+                    "shared {alias:?} reverse={reverse}"
+                );
+                drop(first);
+                owner.release().await;
+                other.release().await;
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn a_source_whose_planner_was_lost_still_opens_the_next_file() {
         // A blocking task that fails to join takes the planner with it. The
@@ -780,7 +848,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hourly_rotation_writes_one_file_per_period_with_a_marker_and_one_lock() {
+    async fn hourly_rotation_writes_one_file_per_period_with_a_marker_and_segment_locks() {
         let dir = temp_dir("hourly");
         let mut recording = start_recording(
             RawSegments::new(
@@ -814,12 +882,10 @@ mod tests {
         let names = names(&dir);
         assert!(names.contains(&DESTINATION_MARKER.to_owned()), "{names:?}");
         assert!(names.contains(&"GPS.raw.lock".to_owned()), "{names:?}");
-        assert!(
-            !names
-                .iter()
-                .any(|n| n.ends_with(".raw.lock") && n != "GPS.raw.lock"),
-            "one lock per recording, not per file: {names:?}"
-        );
+        assert!(names.iter().any(|n| n.ends_with(".raw.idx.lock")));
+        assert!(names
+            .iter()
+            .any(|n| n.ends_with(".raw.lock") && n != "GPS.raw.lock"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

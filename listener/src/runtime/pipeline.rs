@@ -1151,8 +1151,7 @@ impl ChannelPipeline {
             RecorderReport::GapClosed { reason, start, end } => (
                 Some(match start {
                     Some(start) => Diagnostic::warning(format!(
-                        "{what} gap on channel {channel} closed: {} received bytes were not \
-                         recorded, stream offsets {}–{}, {} to {} ({})",
+                        "{what} gap on channel {channel} closed: {} received bytes lack confirmation, stream offsets {}–{}, {} to {} ({})",
                         end.offset.saturating_sub(start.offset),
                         start.offset,
                         end.offset,
@@ -1173,7 +1172,7 @@ impl ChannelPipeline {
                 Some(match start {
                     Some(start) => Diagnostic::warning(format!(
                         "{what} on channel {channel} stopped during a gap: received bytes from \
-                         stream offset {} ({}) on were not recorded ({})",
+                         stream offset {} ({}) on lack confirmation ({})",
                         start.offset,
                         local_time(start.at),
                         reason.describe()

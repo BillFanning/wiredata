@@ -667,7 +667,8 @@ impl AppState {
             UiUpdate::LocalAddresses(Err(why)) => {
                 self.local_addresses = LocalAddresses::Failed(why);
             }
-            UiUpdate::ProfileError(message) => {
+            UiUpdate::ProfileNew => self.clear_workspace_status(),
+            UiUpdate::WorkspaceNotice(message) | UiUpdate::ProfileError(message) => {
                 self.workspace_status = Some(message);
             }
             UiUpdate::KeptChannels(kept) => self.kept = kept,

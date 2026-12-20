@@ -4182,6 +4182,48 @@ case). A path whose folder is a file still fails, and retries.
 **Consequences:** The two kinds of recording begin the same way, and a new
 destination works without making its folder by hand.
 
+## ADR-114 — Recording ownership and recovery boundaries
+
+**Decision.** Hold the allocation lock across rotations. Before opening a
+segment, reserve its actual name and, for Raw, the index name even when
+timestamps are off. Retain the locks through blocking work and close. Reject
+ambiguous leaf aliases such as hard links. A conflict faults the recording
+while reception continues. This extends ADR-014.
+
+Overwrite prepares new handles in a sibling `<file>.wiredata-replace`
+directory. Save the previous index there as `old-index` and install the new
+index if requested. Rename `new-data` over the original last. If that fails,
+restore the index. This supersedes the destructive failure case of ADR-101.
+A leftover directory blocks reuse. With Listener stopped, preserve a copy
+of the directory and both destination files before inspection. If
+`new-data` remains, the final rename did not commit. If it is absent,
+check the data and index together before deciding which generation to
+keep. Clear the directory only after recovery. Two renames cannot guarantee
+an atomic pair through a power loss. Replacement creates a new file, so
+directory permissions and inherited access controls matter.
+
+After a live write fault, settle pending writes, discard buffers and
+truncate to absolute lengths from the last successful joint flush. Append
+starts at the repaired ends. A shorter or unverifiable file is uncertain.
+Do not extend it or claim all affected bytes are absent. A flush confirms
+writes to the OS and makes no promise of durability after power loss.
+
+## ADR-115 — Profile identity follows driver completion
+
+Allow one pending identity change in the GUI. Successful load, resume and
+save establish the path and recent entry. New clears the path on completion.
+Failures and rejected requests preserve the previous target. Keep workspace
+notices separate from terminal failure replies so they cannot release a
+pending request early.
+
+## ADR-116 — Strict soak evidence
+
+For ADR-051, require exact stream coverage by default. Bind new manifests
+and payloads to a run identifier. Recovery requires explicit, exact outage
+bounds for that run, channel, stream and segment boundary. Historical
+diagnostic text cannot waive missing records. Partial manifests and
+incomplete continuity evidence prevent a pass.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_
