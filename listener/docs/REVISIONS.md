@@ -12,6 +12,13 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-18) — console output that goes away:
+
+- **§3.1 Output that goes away.** When writing to standard output or standard
+  error fails, as on a pipe whose reader has ended, a CLI run keeps running
+  and the event log says so once. No console write can end the run
+  (ADR-106).
+
 Revision note (2026-12-17) — the stop reason in the event log:
 
 - **§3.1 Stop signals.** The event log records which request stopped a CLI

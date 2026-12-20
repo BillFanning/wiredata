@@ -146,17 +146,41 @@ fn run_exit_status(outcome: &ShutdownOutcome, degraded: bool) -> u8 {
     exit_status(!outcome.is_complete(), degraded)
 }
 
-/// The summary's note on a Channel's recording faults and gaps, Raw then
-/// Display; empty when there were none.
-fn recording_note(faults: [u64; 2]) -> String {
+/// The summary's note on a Channel's recording faults and gaps, and on a
+/// recording that was not recording at the stop, Raw then Display; empty
+/// when there were none.
+fn recording_note(faults: [u64; 2], down: [bool; 2]) -> String {
     let mut note = String::new();
-    for (tap, count) in [("Raw", faults[0]), ("Display", faults[1])] {
-        if count > 0 {
-            let s = if count == 1 { "" } else { "s" };
-            note.push_str(&format!(
-                "; {tap} recording: {count} fault{s} or gap{s} (see the event log)"
-            ));
-        }
+    for ((tap, count), down) in [("Raw", faults[0]), ("Display", faults[1])]
+        .into_iter()
+        .zip(down)
+    {
+        let s = if count == 1 { "" } else { "s" };
+        let said = match (count, down) {
+            (0, false) => continue,
+            (0, true) => "it was not recording at the stop".to_owned(),
+            (_, false) => format!("{count} fault{s} or gap{s}"),
+            (_, true) => {
+                format!("{count} fault{s} or gap{s}, and it was not recording at the stop")
+            }
+        };
+        note.push_str(&format!("; {tap} recording: {said} (see the event log)"));
+    }
+    note
+}
+
+/// The summary's note on how often each of a Channel's Match Rules fired,
+/// in the order they are listed (ADR-108); empty when it has none.
+fn firing_note(firings: &[(String, u64)]) -> String {
+    let mut note = String::new();
+    for (name, count) in firings {
+        let rule = if name.is_empty() {
+            "a match rule with no name".to_owned()
+        } else {
+            format!("match rule '{name}'")
+        };
+        let times = if *count == 1 { "time" } else { "times" };
+        note.push_str(&format!("; {rule} fired {} {times}", thousands(*count)));
     }
     note
 }
@@ -430,16 +454,22 @@ async fn run_cli(
     }
     closing.push(Closing::Out("stopped".to_owned()));
     closing.push(Closing::Out("summary:".to_owned()));
+    // A recording that was not recording at the stop makes the run degraded,
+    // as a Channel that was down does (ADR-107).
+    let mut recording_down = false;
     for (id, line) in health.summary(Instant::now()) {
         // From the runtime's own tally: counting RecordingFaulted events here
         // lost those the shared queue dropped (LC-2).
-        let note = recording_note(listener.recording_faults(id));
+        let down = listener.recording_down_at_stop(id);
+        recording_down |= down.contains(&true);
+        let note = recording_note(listener.recording_faults(id), down);
+        let fired = firing_note(&listener.match_firings(id));
         let evidence = if listener.incomplete_recording_evidence(id) {
             "; incomplete_recording_evidence=true"
         } else {
             ""
         };
-        closing.push(Closing::Out(format!("  {line}{note}{evidence}")));
+        closing.push(Closing::Out(format!("  {line}{note}{fired}{evidence}")));
     }
     let lost = event_log.lost_entries();
     if lost > 0 {
@@ -448,7 +478,10 @@ async fn run_cli(
         )));
     }
     Ok(RunEnd {
-        code: ExitCode::from(run_exit_status(&outcome, health.degraded())),
+        code: ExitCode::from(run_exit_status(
+            &outcome,
+            health.degraded() || recording_down,
+        )),
         closing,
     })
 }
@@ -800,9 +833,10 @@ fn format_event(event: &RuntimeEvent, names: &HashMap<ChannelId, String>) -> Opt
             compact_duration(*dur),
         ),
         RuntimeEvent::ControlLinesChanged(id) => format!("[{}] control lines changed", label(id)),
-        RuntimeEvent::MatchTriggered(id, rule) => {
-            format!("[{}] match rule {rule} fired", label(id))
-        }
+        // A rule can fire many times a second. A Notify rule says it in the
+        // log, at most once per five minutes, and the summary gives every
+        // rule's total (ADR-108).
+        RuntimeEvent::MatchTriggered(..) => return None,
     })
 }
 
@@ -1132,11 +1166,29 @@ mod tests {
 
     #[test]
     fn the_summary_notes_recording_faults_and_gaps() {
-        assert_eq!(recording_note([0, 0]), "");
+        assert_eq!(recording_note([0, 0], [false, false]), "");
         assert_eq!(
-            recording_note([2, 1]),
+            recording_note([2, 1], [false, false]),
             "; Raw recording: 2 faults or gaps (see the event log); Display recording: \
              1 fault or gap (see the event log)"
+        );
+    }
+
+    #[test]
+    fn the_summary_says_which_recording_was_not_recording_at_the_stop() {
+        assert_eq!(
+            recording_note([2, 0], [true, false]),
+            "; Raw recording: 2 faults or gaps, and it was not recording at the stop \
+             (see the event log)"
+        );
+        assert_eq!(
+            recording_note([0, 1], [false, true]),
+            "; Display recording: 1 fault or gap, and it was not recording at the stop \
+             (see the event log)"
+        );
+        assert_eq!(
+            recording_note([0, 0], [true, false]),
+            "; Raw recording: it was not recording at the stop (see the event log)"
         );
     }
 
@@ -1284,6 +1336,28 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_firing_gives_no_line_and_the_summary_gives_each_rules_total() {
+        // ADR-108: a rule can fire many times a second.
+        let id = crate::core::ChannelId::new();
+        let names = std::collections::HashMap::new();
+        let rule = crate::core::MatchRuleId::new();
+        assert_eq!(
+            format_event(&RuntimeEvent::MatchTriggered(id, rule), &names),
+            None
+        );
+        assert_eq!(firing_note(&[]), "");
+        assert_eq!(
+            firing_note(&[
+                ("GGA time".to_owned(), 72_000),
+                (String::new(), 1),
+                ("never".to_owned(), 0),
+            ]),
+            "; match rule 'GGA time' fired 72,000 times; a match rule with no name fired \
+             1 time; match rule 'never' fired 0 times"
+        );
+    }
+
+    #[test]
     fn no_source_is_an_error() {
         assert!(build_channel_configs(&base_cli(), &Console::discard()).is_err());
     }
@@ -1375,6 +1449,66 @@ mod tests {
         .unwrap();
         assert_eq!(end.code, ExitCode::from(EXIT_CANNOT_START));
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// ADR-107: a recording that is not recording at the stop makes the run
+    /// degraded, as a Channel that was down does. A recording "inside" a
+    /// plain file, which can never open, stands in for a drive that has gone.
+    #[tokio::test]
+    async fn a_recording_that_is_not_recording_at_the_stop_makes_the_run_degraded() {
+        let blocker =
+            std::env::temp_dir().join(format!("listener-cli-{}.file", uuid::Uuid::new_v4()));
+        std::fs::write(&blocker, b"not a folder").unwrap();
+        let mut path = std::env::temp_dir();
+        path.push(format!("listener-cli-{}.toml", uuid::Uuid::new_v4()));
+        let mut profile = Profile::new("recording down");
+        let mut channel = templates::udp_template();
+        channel.name = crate::core::ChannelName::new("Rec");
+        channel.raw_recording.enabled = true;
+        channel.raw_recording.destination = Some(blocker.join("rec.raw"));
+        profile.channels = vec![channel];
+        profile.save(&path).unwrap();
+
+        let (stop, mut stops) = no_stops();
+        // After the start, so the recording has tried to begin.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = stop.send("test stop".to_owned());
+        });
+        let cli = Cli {
+            profile: Some(path.clone()),
+            ..base_cli()
+        };
+        let end = run_cli(
+            cli,
+            EventLogStatus::absent(),
+            &Console::discard(),
+            &mut stops,
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&blocker);
+
+        let summary: Vec<String> = end
+            .closing
+            .iter()
+            .filter_map(|line| match line {
+                Closing::Out(line) => Some(line.clone()),
+                Closing::Err(_) => None,
+            })
+            .collect();
+        assert!(
+            summary.iter().any(|l| l.contains("[Rec] ran throughout")
+                && l.contains("Raw recording:")
+                && l.contains("it was not recording at the stop")),
+            "{summary:?}"
+        );
+        assert_eq!(
+            end.code,
+            ExitCode::from(exit_status(false, true)),
+            "degraded"
+        );
     }
 
     /// A `tracing` writer into a shared buffer, standing in for the event log.

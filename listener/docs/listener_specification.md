@@ -1,16 +1,21 @@
-# Listener Specification v2.7.14
+# Listener Specification v2.7.15
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-12-18) — console output that goes away:
+Revision note (2026-12-19) — a recording down at the stop, and rule firings, in a CLI run:
 
-- **§3.1 Output that goes away.** When writing to standard output or standard
-  error fails, as on a pipe whose reader has ended, a CLI run keeps running
-  and the event log says so once. No console write can end the run
-  (ADR-106).
+- **§3.1 Exit codes.** A recording that was not recording when the run
+  stopped (in a gap, faulted while stopping, or never begun) makes the run
+  degraded (exit 3), as a Channel that was down does, and its summary line
+  says so. Gaps that closed before the stop still leave the code unchanged
+  (ADR-107).
+- **§3.1, §50.2 Rule firings.** The CLI prints no line for each rule firing,
+  and its summary gives each rule's total. A Notify rule that keeps firing
+  writes its first firing at once, then at most one line every 5 minutes with
+  the count, and the rest at the stop (ADR-108).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -88,7 +93,12 @@ ADR-046:
 - **Warn loudly.** A WARNING banner on stderr, not hidden by `--quiet`, names each
   Channel that did not start and why. A reminder repeats every 5 minutes while a
   Channel is down, a line reports each recovery, and a final summary names every
-  Channel's outcome and every recording gap (§56.1).
+  Channel's outcome, every recording gap (§56.1) and how many times each Match
+  Rule fired.
+- **No line for each rule firing** (ADR-108). A rule can fire many times a
+  second, so the CLI prints nothing when one fires. A Notify rule's line
+  reaches the console and the event log at most once every 5 minutes (§50.2),
+  and the summary gives every rule's total.
 - **At start,** a warning names each recording Channel that has reconnect off.
 - **A profile Channel that fails its check counts** (ADR-088). It gets a
   WARNING, a "never started" summary line and makes the run degraded (exit 3);
@@ -114,14 +124,19 @@ ADR-046:
   acted on even while a port is still opening: the open is left behind, and the
   other Channels stop gracefully (ADR-052). The event log (§118) records which
   request stopped the run.
+- **A recording down at the stop counts** (ADR-107). A recording that was not
+  recording when the run stopped, because it was in a gap, faulted while
+  stopping or never began, makes the run degraded (exit 3), and its summary
+  line says it was not recording at the stop. A gap that closed before the
+  stop is listed in the summary and does not change the exit code.
 - **Exit codes:**
 
   | Code | Meaning |
   |---|---|
-  | 0 | Healthy, or every outage recovered (recording gaps alone do not change this) |
+  | 0 | Healthy, or every outage recovered (recording gaps that closed before the stop do not change this) |
   | 1 | Internal error |
   | 2 | Invalid profile, nothing could start, or `--require-all` failed |
-  | 3 | Degraded: a Channel never started, or it was down at shutdown |
+  | 3 | Degraded: a Channel never started, a Channel was down at shutdown, or a recording was not recording at shutdown |
   | 4 | Finalization incomplete at shutdown (§113) |
 
 The CLI does not install itself as a service. `deploy/` at the workspace root
@@ -1072,7 +1087,7 @@ struct TimestampConfig { include_date: bool, include_millis: bool, include_timez
 - **Mark** correlates the match into the display and the Display Recording (`.disp`), plus a tagged event (§137). It is **never** written into the raw `.raw` byte stream, which stays byte-exact (§49, §53). A bare `Mark` (`timestamp = None`) writes a marker line, `‹MARK rule='<name>' offset=<n>›` on a line of its own, into the view and the view's `.disp`, placed just before its match, so it goes into whatever recording span the match's bytes go into (ADR-064). A rule with no name leaves out `rule='…'`, and an `Idle` firing, which has no match, leaves out `offset=…` (ADR-086). A match whose first byte was already released has its line placed at the start of the read where it completed (see Placement below). A bare `Mark` from an `Idle` rule is written to the `.disp` between reads, and the view shows it after the last byte it holds; a paused view does not show it. When `timestamp` is `Some`, `Plain` splices the matched chunk's local arrival time, formatted per `TimestampConfig` (time-of-day always shown; date, milliseconds, and local UTC offset independently toggleable). `NmeaZda` instead splices `$<talker>ZDA,<hhmmss[.sss]>,<dd>,<mm>,<yyyy>,<zone-hours>,<zone-minutes>*XX`: time/date are UTC, and the zone fields are NMEA 0183's local zone: the hours and minutes added to local time to get UTC, which is the opposite sign to an ISO 8601 offset, so a zone east of Greenwich is negative and the minutes take the hours' sign (UTC−5 is `+05,00`; UTC+5:30 is `-05,-30`). An offset outside minute precision or the supported ±13:59 range leaves both zone fields empty. Standard two-character talker IDs and custom 1–32-character printable ASCII IDs are accepted; whitespace/control characters and NMEA framing characters `$ ! , *` are invalid. IDs longer than two produce explicitly custom ZDA-shaped output.
 - `Before` attaches immediately before the match's first byte; `After` attaches immediately after its final byte. A Mark anchored on any byte of a multi-byte character (UTF-8, or UTF-16 including a surrogate pair) is placed against the whole character: Before goes before it and After goes after it. Hex view places it at the byte. `separator` is appended after either style and may contain CR/LF. Rendering honors those controls and resets Raw wrap state, Rendered tab columns, and Hex continuation before subsequent data. The style-generated ZDA has no trailing CR/LF of its own. All styles are text insertions in every view mode, not on-screen byte-range styling (contrast removed `Highlight`, ADR-015).
 - **Placement** (ADR-102). The view and the Display recording take the stream's bytes only once they are released, and both place each Mark on that one stream, so they agree however the transport split it into reads. At the end of a read, the shortest tail that could still begin a match of a rule placing something before its match (a Before timestamp or a marker line) is held back: at most that pattern's length minus one byte, and usually nothing. The next read releases it, with any Mark before the match's first byte. Held bytes are released sooner by a quiet-time firing, a Pause, a Record action on the Display recording in the read, the Display recording beginning or stopping, and the end of the run, and at the latest 200 ms after they arrived. A match whose first byte was already released has its Before timestamp or marker line placed at the start of the read where it completed. Released bytes keep their arrival time, so a rotating recording files them in the period they arrived in, and the view shows them only if it was not paused when they arrived. This holds for bytes an earlier read held that are released with a read driving the Display recording. A Begin trigger whose match started in bytes released before its read reaches back for them, but their arrival time is not kept: they take that of the oldest byte released with the read, so the recording's times stay in order. The Marks on one byte are placed in the order one whole read would fire them. A Mark belongs to a recorded span only if its byte does: one on the byte just after a Stop trigger is not written to the stopped file. The `.raw` is never held back.
-- **Notify** raises a diagnostic event/warning (§92–94) that names its rule, as `match rule '<name>' fired on channel <channel>`, so two Notify rules on one Channel can be told apart; a rule with no name reads `match rule fired …`. **PauseDisplay** freezes the display view (§50); reception and recording continue.
+- **Notify** raises a diagnostic event/warning (§92–94) that names its rule, as `match rule '<name>' fired on channel <channel>`, so two Notify rules on one Channel can be told apart; a rule with no name reads `match rule fired …`. A rule that keeps firing writes its first firing at once, then at most one line every 5 minutes, which adds `(still firing: N more times since the last line about it)`, and at the stop a last line with the firings not yet written (ADR-108). The recent-matches log (§165) still lists each recent firing. **PauseDisplay** freezes the display view (§50); reception and recording continue.
 
 **Editing** (ADR-083). The GUI edits a Channel's rules under **Configure triggers and actions**, inside Configure display below Scroll buffer, whose header counts the rules. Each rule, a trigger and the actions it initiates, shows its on/off checkbox, its name, its trigger (Pattern, typed as text with `<XX>` for a control byte; Any byte of, typed as hex bytes and ranges such as `00-08 0B 0C 0E-1F 7F`, with presets for the control bytes except tab, CR and LF, all control bytes, and the bytes above 7F; or Quiet for, in seconds from 0.1 to 86,400) and its actions (Timestamp, Marker line, Record, Notify, Pause display), each with its own settings. Every condition and action above can be made there, so every rule a profile holds is shown and editable. A Timestamp on a Quiet for rule is flagged, since it has no pattern to sit beside. Changes take effect with Apply & Restart, unlike the display settings around them, and the section opens with a line saying so.
 

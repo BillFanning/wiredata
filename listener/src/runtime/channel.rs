@@ -49,6 +49,8 @@ pub(crate) struct MatchSetup {
     pub(crate) rules: Vec<MatchRule>,
     /// The Channel's recording-fault tally, which outlives this run.
     pub(crate) recording_faults: RecordingFaultTally,
+    /// The Channel's rule-firing tally, which outlives this run.
+    pub(crate) match_firings: MatchFiringTally,
     pub(crate) recording_settings: Option<RawRecordingSettings>,
     /// Display sibling of `recording_settings` (§50.2/§54): what a match-triggered
     /// `Record { target: Display | Both }` needs to lazily create the `.disp`.
@@ -73,8 +75,24 @@ pub(crate) struct MatchSetup {
 /// is full, so a summary that counted events under-reported exactly the
 /// runs that were busiest. The Channel's record holds it and each run's
 /// pipeline adds to it, so it spans reconnects.
+///
+/// It also keeps whether each recording was failing when its latest run
+/// stopped, which makes a CLI run degraded (ADR-107).
 #[derive(Clone, Debug, Default)]
-pub struct RecordingFaultTally(Arc<[AtomicU64; 2]>);
+pub struct RecordingFaultTally(Arc<Tally>);
+
+#[derive(Debug, Default)]
+struct Tally {
+    faults: [AtomicU64; 2],
+    down_at_stop: [AtomicBool; 2],
+}
+
+fn slot(tap: RecordingTap) -> usize {
+    match tap {
+        RecordingTap::Raw => 0,
+        RecordingTap::Display => 1,
+    }
+}
 
 impl RecordingFaultTally {
     pub(crate) fn note(&self, tap: RecordingTap) {
@@ -82,19 +100,55 @@ impl RecordingFaultTally {
     }
 
     pub(crate) fn add(&self, tap: RecordingTap, count: u64) {
-        let slot = match tap {
-            RecordingTap::Raw => 0,
-            RecordingTap::Display => 1,
-        };
-        self.0[slot].fetch_add(count, Ordering::Relaxed);
+        self.0.faults[slot(tap)].fetch_add(count, Ordering::Relaxed);
     }
 
     /// Faults and gaps so far, Raw then Display.
     pub fn counts(&self) -> [u64; 2] {
         [
-            self.0[0].load(Ordering::Relaxed),
-            self.0[1].load(Ordering::Relaxed),
+            self.0.faults[0].load(Ordering::Relaxed),
+            self.0.faults[1].load(Ordering::Relaxed),
         ]
+    }
+
+    /// Note how a recording's run ended: `true` when it was not recording
+    /// at the stop. Each stop replaces the last, so a recording that failed
+    /// in one run and worked in the next reads as working.
+    pub(crate) fn note_stop(&self, tap: RecordingTap, down: bool) {
+        self.0.down_at_stop[slot(tap)].store(down, Ordering::Relaxed);
+    }
+
+    /// Whether each recording, Raw then Display, was not recording when its
+    /// latest run stopped: in a gap, faulted while stopping, or never begun.
+    pub fn down_at_stop(&self) -> [bool; 2] {
+        [
+            self.0.down_at_stop[0].load(Ordering::Relaxed),
+            self.0.down_at_stop[1].load(Ordering::Relaxed),
+        ]
+    }
+}
+
+/// How many times each of a Channel's Match Rules has fired, by its place
+/// in the Channel's rule list, over every run of the Channel. Counted where
+/// the rules fire, so none is lost with an event the queue dropped (LC-2);
+/// the CLI's summary gives the totals (ADR-108). A rule list changed between
+/// runs keeps counting by place.
+#[derive(Clone, Debug, Default)]
+pub struct MatchFiringTally(Arc<std::sync::Mutex<Vec<u64>>>);
+
+impl MatchFiringTally {
+    pub(crate) fn note(&self, rank: usize) {
+        let mut counts = crate::core::sync::lock_recover(&self.0);
+        if counts.len() <= rank {
+            counts.resize(rank + 1, 0);
+        }
+        counts[rank] += 1;
+    }
+
+    /// Firings so far, by the rule's place in the list; a rule that has not
+    /// fired may be missing from the end.
+    pub fn counts(&self) -> Vec<u64> {
+        crate::core::sync::lock_recover(&self.0).clone()
     }
 }
 
@@ -105,6 +159,7 @@ impl MatchSetup {
         Self {
             rules: Vec::new(),
             recording_faults: RecordingFaultTally::default(),
+            match_firings: MatchFiringTally::default(),
             recording_settings: None,
             display_recording_settings: None,
             auto_begin_recording: false,
@@ -244,7 +299,8 @@ pub(crate) fn spawn_channel_tasks<R: DataTransportRunner>(
 
     let mut pipeline = ChannelPipeline::new(channel_id, caps, run)
         .with_event_sender(events)
-        .with_recording_fault_tally(match_setup.recording_faults.clone());
+        .with_recording_fault_tally(match_setup.recording_faults.clone())
+        .with_match_firing_tally(match_setup.match_firings.clone());
     if let Some(name) = match_setup.channel_name {
         pipeline = pipeline.with_channel_name(name);
     }

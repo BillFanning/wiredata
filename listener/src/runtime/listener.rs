@@ -34,8 +34,8 @@ use crate::transport::{
 use super::activity::ChannelActivity;
 use super::build::{build_display_view, build_serial, build_udp, BuildError};
 use super::channel::{
-    hand_off, spawn_monitored_channel, HandOffError, MatchSetup, MonitoredChannel,
-    RecordingFaultTally, TRANSPORT_NOTICES,
+    hand_off, spawn_monitored_channel, HandOffError, MatchFiringTally, MatchSetup,
+    MonitoredChannel, RecordingFaultTally, TRANSPORT_NOTICES,
 };
 use super::lifecycle::{
     new_instance, new_operation, ClaimWatch, Deadline, Holder, Lane, PendingClaim, Refusal,
@@ -695,6 +695,8 @@ struct ManagedChannel {
     faulted: Arc<AtomicBool>,
     /// Recording faults and gaps over every run of this Channel (LC-2).
     recording_faults: RecordingFaultTally,
+    /// Match Rule firings over every run of this Channel (ADR-108).
+    match_firings: MatchFiringTally,
     /// The last status the running pipeline answered, served (restamped) when a
     /// later request times out, so a briefly slow pipeline does not make the
     /// counters jump back to the retained figures. Cleared when a new run
@@ -1074,6 +1076,7 @@ impl Listener {
                 display_pause: None,
                 faulted: Arc::new(AtomicBool::new(false)),
                 recording_faults: RecordingFaultTally::default(),
+                match_firings: MatchFiringTally::default(),
                 last_good: Mutex::new(LastGood::default()),
                 serial_control: None,
                 reconnect_state: None,
@@ -1210,6 +1213,33 @@ impl Listener {
             .get(&id)
             .map(|channel| channel.recording_faults.counts())
             .unwrap_or_default()
+    }
+
+    /// Whether each of Channel `id`'s recordings, Raw then Display, was not
+    /// recording when its latest run stopped: in a gap, faulted while
+    /// stopping, or never begun (ADR-107).
+    pub fn recording_down_at_stop(&self, id: ChannelId) -> [bool; 2] {
+        self.channels
+            .get(&id)
+            .map(|channel| channel.recording_faults.down_at_stop())
+            .unwrap_or_default()
+    }
+
+    /// How many times each of Channel `id`'s Match Rules has fired over all
+    /// its runs, with the rule's name, in the order the rules are listed
+    /// (ADR-108). Empty for an unknown id.
+    pub fn match_firings(&self, id: ChannelId) -> Vec<(String, u64)> {
+        let Some(channel) = self.channels.get(&id) else {
+            return Vec::new();
+        };
+        let counts = channel.match_firings.counts();
+        channel
+            .config
+            .match_rules
+            .iter()
+            .enumerate()
+            .map(|(rank, rule)| (rule.name.clone(), counts.get(rank).copied().unwrap_or(0)))
+            .collect()
     }
 
     /// Request an on-demand snapshot of a Channel's *small* observable state (§137,
@@ -2788,6 +2818,11 @@ impl Listener {
                     .channels
                     .get(&id)
                     .map(|channel| channel.recording_faults.clone())
+                    .unwrap_or_default(),
+                match_firings: self
+                    .channels
+                    .get(&id)
+                    .map(|channel| channel.match_firings.clone())
                     .unwrap_or_default(),
                 recording_settings: self.recording_settings(config),
                 // ... and the Display settings a `Record { Display | Both }` needs
@@ -4968,6 +5003,61 @@ mod tests {
         };
         assert_eq!(status, SharedPortStatus::Applied);
         listener.stop(id).await.unwrap();
+    }
+
+    /// ADR-108: every rule firing is counted, by rule, across the Channel's
+    /// runs, for the CLI's summary; a rule that never fired reads 0.
+    #[tokio::test]
+    async fn rule_firings_are_counted_by_rule_across_runs() {
+        use crate::config::{MatchAction, MatchCondition, MatchRule};
+        let port = crate::test_ports::reserve_udp_port();
+        let mut listener = Listener::with_default_capacities();
+        let mut config = udp_channel();
+        if let InterfaceConfig::Udp(udp) = &mut config.interface {
+            udp.bind_address = "127.0.0.1".to_string();
+            udp.port = port;
+        }
+        let rule = |name: &str, pattern: &[u8]| MatchRule {
+            name: name.to_owned(),
+            condition: MatchCondition::BytePattern {
+                pattern: pattern.to_vec(),
+            },
+            actions: vec![MatchAction::Notify {
+                severity: crate::diagnostics::DiagnosticSeverity::Event,
+            }],
+            enabled: true,
+        };
+        config.match_rules = vec![rule("gga", b"GGA"), rule("never", b"ZZZ")];
+        let id = listener.add_channel(checked(config));
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let payload = b"$GPGGA,firings*00\r\n";
+
+        for (sent, total) in [(5u64, 5u64), (2, 7)] {
+            listener.start(id).await.unwrap();
+            for _ in 0..sent {
+                sender.send_to(payload, ("127.0.0.1", port)).unwrap();
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let arrived = listener
+                    .channel_stats(id)
+                    .await
+                    .is_some_and(|stats| stats.activity.total_bytes == sent * payload.len() as u64);
+                if arrived {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "datagrams did not arrive"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            listener.stop(id).await.unwrap();
+            assert_eq!(
+                listener.match_firings(id),
+                [("gga".to_owned(), total), ("never".to_owned(), 0)]
+            );
+        }
     }
 
     /// The at-rest cross-check that surfaced the retained-totals gap: after

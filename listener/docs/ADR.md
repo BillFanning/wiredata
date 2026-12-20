@@ -1594,6 +1594,7 @@ the screen ten seconds to stop it.
 ## ADR-046 — The listener CLI starts what it can and adopts the shared unattended contract
 
 **Status:** Accepted 2026-09-30. Amends §113; adds CLI behaviour under §3.
+Amended by ADR-107: a recording down at the stop makes the run degraded.
 
 **Context:** `listener` gives up when no Channel starts, ends on Ctrl-C only, and
 reports start faults by UUID. Under systemd or Task Scheduler that means a
@@ -3985,6 +3986,82 @@ as in talker ADR-093.
 
 **Consequences:** The event log says when and why the console stopped showing
 the run.
+
+## ADR-107 — A recording down at the stop makes a CLI run degraded
+
+**Status:** Accepted 2026-12-19. Amends ADR-046, which let no recording
+gap change the exit code.
+
+**Context:** On a Raspberry Pi, a USB drive dropped off the bus partway
+through a recorded run and never came back. Every Channel kept receiving,
+so each counted as up, and the run exited 0, though its recordings had been
+failing for minutes. The summary said "faults or gaps", but a supervisor
+reading only the exit code learned nothing. Exit code 3 already means "a
+Channel was down at the stop"; a recording that is down at the stop is the
+same kind of failure for a run whose job is to record.
+
+**Decision:**
+
+- A recording that was not recording when its run stopped makes the run
+  degraded (exit 3). Not recording means in a gap, faulted while stopping,
+  or never begun.
+- The pipeline notes this as it closes its recordings at the stop, in the
+  Channel's recording-fault tally, which spans reconnects. Each stop replaces
+  the last, so a recording that failed in one run and worked in the next
+  reads as working.
+- The summary line says which recording was not recording at the stop.
+
+**Boundary:** A gap that closed before the stop still leaves the exit code
+unchanged: the summary counts it and the event log has its offsets. The
+exit-code rule in `wiredata-cli` is unchanged; Listener passes it one more
+reason for degraded. Talker has no recordings.
+
+**Alternatives considered:** A new exit code for lost data. It would say
+nothing a supervisor cannot already act on from 3, and every unit file and
+script would need to learn it.
+
+**Consequences:** A drive that disappears, fills or refuses writes until the
+stop now shows in the exit code. A recording whose gap opened a moment before
+the stop, such as a queue overflow, also counts, since its last bytes were
+not recorded.
+
+## ADR-108 — A rule that keeps firing is said once, then counted
+
+**Status:** Accepted 2026-12-19. Follows ADR-072's rule for a repeating start
+fault, with a 5-minute interval.
+
+**Context:** On a Raspberry Pi, a Mark rule matching every GGA sentence made
+the CLI print `[channel] match rule <uuid> fired` ten times a second: 72,000
+lines in a two-hour run, all of them in the systemd journal, naming the rule by
+an id no one can look up. A Notify rule matching as often wrote a line to the
+console and to the event log, which is never pruned (talker ADR-069), on every
+firing.
+
+**Decision:**
+
+- **No line per firing in the CLI.** The CLI prints nothing when a rule fires.
+- **Notify says it once, then counts.** A Notify rule's first firing in a run
+  is written at once. Later firings are counted, and the first one after 5
+  minutes writes a line with how many were not written, as `(still firing: N
+  more times since the last line about it)`. At the stop, a last line gives
+  the firings not yet written, so the lines add up to every firing.
+- **The summary gives the totals.** Each Channel's summary line says how many
+  times each of its rules fired, by name, over every run of the Channel,
+  including rules that never fired. The count is kept where the rules fire,
+  not from the event queue, which drops events when full (LC-2).
+
+**Boundary:** The `MatchTriggered` event, the recent-matches log and the
+Display's marks are unchanged: they are per firing by design and bounded. The
+interval is fixed, not configurable. A run's throttle starts again at each
+run, so a reconnect writes its first firing again.
+
+**Alternatives considered:** Naming the rule in the per-firing line instead
+of its id: still ten lines a second. A line per minute: 5 minutes matches the
+CLI's reminder for a Channel that is down (ADR-046).
+
+**Consequences:** A rule that matches every sentence costs a line every 5
+minutes, not one per sentence. An operator who wants each firing reads the
+recent-matches log in the GUI, or uses a Mark rule and reads the `.disp`.
 
 ## Open questions
 

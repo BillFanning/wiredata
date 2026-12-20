@@ -10,7 +10,7 @@
 //! permitted to stall the reader is the Transport→Pipeline channel (§97.1),
 //! the bounded `tokio::sync::mpsc` that feeds [`run_channel`].
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -42,7 +42,7 @@ use crate::config::{
 };
 
 use crate::core::{zda_sentence, ChannelId, ChunkTime, RecordingState, RecordingTap, RuntimeEvent};
-use crate::diagnostics::{Diagnostic, DiagnosticLog};
+use crate::diagnostics::{Diagnostic, DiagnosticLog, DiagnosticSeverity};
 use crate::display::{
     AnnotationPlacement, DisplayView, RenderAnnotation, RenderedOutput, StreamRenderer,
 };
@@ -83,6 +83,30 @@ fn render_annotations_for_chunk(
             })
         })
         .collect()
+}
+
+/// How often a Notify rule that keeps firing writes a line again (ADR-108):
+/// the first firing at once, then at most one line per interval, with how
+/// many firings it did not write. A rule that matches every sentence fires
+/// many times a second, and the event log is never pruned (talker ADR-069).
+const NOTIFY_LOG_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// A Notify rule's last line, for [`NOTIFY_LOG_EVERY`].
+struct NotifyLog {
+    /// The rule as its lines name it.
+    label: String,
+    severity: DiagnosticSeverity,
+    /// When a line about it was last written.
+    logged_at: Instant,
+    /// Firings since that line that were not written.
+    unlogged: u64,
+}
+
+/// "1 more time", "2 more times": a count of firings a Notify line did not
+/// write.
+fn more_times(count: u64) -> String {
+    let times = if count == 1 { "time" } else { "times" };
+    format!("{} more {times}", thousands(count))
 }
 
 /// How a diagnostic names a match rule: by its configured name, in quotes, so
@@ -332,6 +356,12 @@ pub struct ChannelPipeline {
     /// Every recording fault and gap this run raises, counted whether or not
     /// its event reaches the queue (LC-2).
     recording_faults: super::channel::RecordingFaultTally,
+    /// Every rule firing this run, counted by the rule's place in the list,
+    /// for the CLI's summary (ADR-108).
+    match_firings: super::channel::MatchFiringTally,
+    /// The Notify lines this run has written, by the rule's place in the
+    /// list, for [`NOTIFY_LOG_EVERY`] (ADR-108).
+    notify_log: HashMap<usize, NotifyLog>,
     /// Compiled find/trigger rules (§50.2, §165); empty when none are configured.
     match_rules: MatchRuleSet,
     /// Whether this run has already noted a boundary split (§50.2). Only the
@@ -577,6 +607,8 @@ impl ChannelPipeline {
             serial_stall_state: None,
             events: None,
             recording_faults: super::channel::RecordingFaultTally::default(),
+            match_firings: super::channel::MatchFiringTally::default(),
+            notify_log: HashMap::new(),
             match_rules: MatchRuleSet::compile(&[]),
             boundary_split_noted: false,
             recent_matches: DropOldestQueue::with_capacity(RECENT_MATCHES_CAP),
@@ -701,6 +733,79 @@ impl ChannelPipeline {
     ) -> Self {
         self.recording_faults = tally;
         self
+    }
+
+    /// Count this run's rule firings in the Channel's tally.
+    pub(crate) fn with_match_firing_tally(
+        mut self,
+        tally: super::channel::MatchFiringTally,
+    ) -> Self {
+        self.match_firings = tally;
+        self
+    }
+
+    /// Whether a Notify line is due for the rule at `rank` firing at `now`,
+    /// and how many firings since the last line it did not write: the first
+    /// firing at once, then at most one line per [`NOTIFY_LOG_EVERY`]
+    /// (ADR-108). `None` when the firing is only counted.
+    fn notify_due(
+        &mut self,
+        rank: usize,
+        label: String,
+        severity: DiagnosticSeverity,
+        now: Instant,
+    ) -> Option<u64> {
+        match self.notify_log.get_mut(&rank) {
+            Some(log) => {
+                if now.saturating_duration_since(log.logged_at) < NOTIFY_LOG_EVERY {
+                    log.unlogged += 1;
+                    return None;
+                }
+                let unlogged = log.unlogged;
+                log.logged_at = now;
+                log.unlogged = 0;
+                Some(unlogged)
+            }
+            None => {
+                self.notify_log.insert(
+                    rank,
+                    NotifyLog {
+                        label,
+                        severity,
+                        logged_at: now,
+                        unlogged: 0,
+                    },
+                );
+                Some(0)
+            }
+        }
+    }
+
+    /// At the stop, one line for each rule with firings not yet written
+    /// (ADR-108), so the log's counts add up to every firing.
+    fn flush_notify_log(&mut self) {
+        let mut pending: Vec<(usize, Diagnostic)> = self
+            .notify_log
+            .iter_mut()
+            .filter(|(_, log)| log.unlogged > 0)
+            .map(|(rank, log)| {
+                let line = Diagnostic::new(
+                    log.severity,
+                    format!(
+                        "{} fired {} on channel {} since the last line about it",
+                        log.label,
+                        more_times(log.unlogged),
+                        self.channel_name
+                    ),
+                );
+                log.unlogged = 0;
+                (*rank, line)
+            })
+            .collect();
+        pending.sort_by_key(|(rank, _)| *rank);
+        for (_, line) in pending {
+            self.diagnostics.record(line);
+        }
     }
 
     /// Attach the Serial reader's per-run authoritative stall state.
@@ -1081,9 +1186,23 @@ impl ChannelPipeline {
                 _ => None,
             };
             let mut marks = Vec::new();
+            // A fired rule is always in the set; `rank` is usize::MAX only
+            // for one that is not, which has no place to count.
+            if rank != usize::MAX {
+                self.match_firings.note(rank);
+            }
             if let Some(events) = &self.events {
                 let _ = events.try_send(RuntimeEvent::MatchTriggered(self.channel_id, rule.id));
             }
+            // One Notify line for the first firing, then at most one per
+            // NOTIFY_LOG_EVERY with the count (ADR-108).
+            let notify = rule.actions.iter().find_map(|action| match action {
+                MatchAction::Notify { severity } => Some(*severity),
+                _ => None,
+            });
+            let notify_due = notify.and_then(|severity| {
+                self.notify_due(rank, rule_label(&rule.name), severity, Instant::now())
+            });
             // Measurement (§50.2): the first cross-chunk boundary split of a run
             // records *where* (the stream offset) and *why* (the split) so an
             // operator can see that read-chunk boundaries are splitting patterns;
@@ -1107,13 +1226,24 @@ impl ChannelPipeline {
             for action in rule.actions.iter() {
                 match action {
                     MatchAction::Notify { severity } => {
+                        let Some(unlogged) = notify_due else {
+                            continue;
+                        };
                         let where_ = byte_offset
                             .map(|n| format!(" (stream offset {n})"))
                             .unwrap_or_default();
+                        let still = if unlogged > 0 {
+                            format!(
+                                " (still firing: {} since the last line about it)",
+                                more_times(unlogged)
+                            )
+                        } else {
+                            String::new()
+                        };
                         self.diagnostics.record(Diagnostic::new(
                             *severity,
                             format!(
-                                "{} fired on channel {}{where_}",
+                                "{} fired on channel {}{where_}{still}",
                                 rule_label(&rule.name),
                                 self.channel_name
                             ),
@@ -2190,6 +2320,7 @@ impl ChannelPipeline {
             self.diagnostics
                 .record(finalization_incomplete(&self.channel_name, grace));
         }
+        self.flush_notify_log();
         self.record_event("Channel stopped");
     }
 
@@ -2205,16 +2336,23 @@ impl ChannelPipeline {
         // Land any detached stops first: a channel stop reports every
         // recording outcome before the final snapshot is taken (§56.1).
         self.drain_retiring().await;
+        let mut raw_down = not_recording(self.raw_recording_state());
         if let Some(recorder) = self.take_raw_recorder() {
             let finalized = recorder.finalize().await;
+            raw_down |= finalized.fault.is_some();
             self.note_recording_stop(RecordingTap::Raw, finalized, true);
         }
         let end = self.stream_pos_now();
         self.display.disk = DiskWatch::default();
+        let mut display_down = not_recording(self.display_recording_state());
         if let Some(rec) = self.display_recorder.take() {
             let finalized = finalize_view_recorder(self.channel_id, rec, end).await;
+            display_down |= finalized.fault.is_some();
             self.note_recording_stop(RecordingTap::Display, finalized, false);
         }
+        self.recording_faults.note_stop(RecordingTap::Raw, raw_down);
+        self.recording_faults
+            .note_stop(RecordingTap::Display, display_down);
     }
 
     // --- Inspection (used by the runtime and tests) ---
@@ -2575,6 +2713,15 @@ impl ChannelPipeline {
     fn stream_tail(&self) -> Vec<u8> {
         self.stream_buf.iter().copied().collect()
     }
+}
+
+/// Whether a recording that is on was not recording: in a gap, or faulted
+/// because it never began. A recording that is off is not down.
+fn not_recording(state: Option<RecordingState>) -> bool {
+    matches!(
+        state,
+        Some(RecordingState::Gap(_) | RecordingState::Faulted)
+    )
 }
 
 /// Finalize one Display recording: flush the streaming renderer's tail (a
@@ -3683,7 +3830,7 @@ mod tests {
         }
 
         let cid = ChannelId::new();
-        let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
         // Room for two one-byte chunks.
         let budget = 2 * (1 + crate::record::controller::PER_ITEM_OVERHEAD);
         let recording = start_raw_recording(StallingRecorder(hold_rx), budget);
@@ -3716,6 +3863,38 @@ mod tests {
             }
         }
         assert!(saw_fault);
+
+        // Stopped in the gap: the recording was not recording at the stop
+        // (ADR-107). The writer is let go so the stop can finish.
+        drop(hold_tx);
+        p.finish().await;
+        assert_eq!(p.recording_faults.down_at_stop(), [true, false]);
+    }
+
+    #[tokio::test]
+    async fn a_recording_is_down_at_the_stop_only_when_it_was_not_recording() {
+        // ADR-107: a recording that never began is down at the stop; one that
+        // was writing is not, and a later run that records clears an earlier
+        // run's down.
+        let cid = ChannelId::new();
+        let mut p = pipeline(cid, PipelineCapacities::default());
+        p.set_recording(true, None).await;
+        assert_eq!(p.raw_recording_state(), Some(RecordingState::Faulted));
+        p.finish().await;
+        assert_eq!(p.recording_faults.down_at_stop(), [true, false]);
+
+        let tally = p.recording_faults.clone();
+        let path = temp_path("down-at-stop");
+        let mut p = pipeline(cid, PipelineCapacities::default()).with_recording_fault_tally(tally);
+        p.set_recording(true, Some(raw_settings(&path))).await;
+        p.ingest(bytes_chunk(cid, b"abc"));
+        settle(&mut p, "the write", |p| {
+            raw_status(p).is_some_and(|s| s.bytes_written == 3)
+        })
+        .await;
+        p.finish().await;
+        assert_eq!(p.recording_faults.down_at_stop(), [false, false]);
+        let _ = tokio::fs::remove_file(&path).await;
     }
 
     #[tokio::test]
@@ -4410,6 +4589,56 @@ mod tests {
                 "match rule fired on channel GPS (stream offset 5)",
             ]
         );
+    }
+
+    /// ADR-108: a Notify rule that keeps firing writes its first firing at
+    /// once, then at most one line per NOTIFY_LOG_EVERY with the firings it did
+    /// not write, and the rest at the stop. Every firing is counted. Five
+    /// minutes passing is stood in for by moving the last line's time back.
+    #[tokio::test]
+    async fn a_notify_rule_that_keeps_firing_writes_one_line_then_a_count() {
+        let cid = ChannelId::new();
+        let mut p = pipeline(cid, PipelineCapacities::default())
+            .with_channel_name("GPS")
+            .with_match_rules(&[byte_rule(
+                "fix",
+                b"GGA",
+                vec![MatchAction::Notify {
+                    severity: crate::diagnostics::DiagnosticSeverity::Warning,
+                }],
+            )]);
+        let lines = |p: &ChannelPipeline| -> Vec<String> {
+            p.diagnostics()
+                .warnings()
+                .map(|w| w.message.clone())
+                .collect()
+        };
+
+        for _ in 0..3 {
+            p.ingest(bytes_chunk(cid, b"GGA"));
+        }
+        assert_eq!(
+            lines(&p),
+            ["match rule 'fix' fired on channel GPS (stream offset 0)"]
+        );
+
+        let log = p.notify_log.get_mut(&0).expect("the rule has a line");
+        log.logged_at = log.logged_at.checked_sub(NOTIFY_LOG_EVERY).unwrap();
+        p.ingest(bytes_chunk(cid, b"GGA"));
+        p.ingest(bytes_chunk(cid, b"GGA"));
+        assert_eq!(
+            lines(&p)[1],
+            "match rule 'fix' fired on channel GPS (stream offset 9) (still firing: 2 more \
+             times since the last line about it)"
+        );
+        assert_eq!(lines(&p).len(), 2, "the fifth firing is only counted");
+
+        p.finish().await;
+        assert_eq!(
+            lines(&p)[2],
+            "match rule 'fix' fired 1 more time on channel GPS since the last line about it"
+        );
+        assert_eq!(p.match_firings.counts(), [5]);
     }
 
     /// ADR-077: where a UDP channel's arrival times come from differs by
