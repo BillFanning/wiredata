@@ -23,6 +23,43 @@ again. Remove an item when it is done: the commit says what changed.
   `WM_ENDSESSION`, so the stop most likely came from the console's close; the
   event log did not yet record which request it was, and now does. Still to
   do: a port that is slow to open, and a run with no console window.
+- [ ] **Check Daily rotation across midnight on the Pi, by hand (§59).** The
+  2026-12-19 overnight run checked Hourly rotation across midnight; Daily was
+  not run. The Pi is kept set up for it, with the script from that night.
+  Expected: one file per Channel for each day, and the bytes of both add up
+  to what was sent.
+
+## Stop requests
+
+- [ ] **Stop gracefully on SIGHUP (ADR-049).** A dropped SSH session sends
+  SIGHUP, and a terminal Listener then ends as if killed: no summary, no
+  finalized recordings. `wiredata_stop`'s stream (`stream.rs`) forwards only
+  `SignalKind::interrupt()` and `SignalKind::terminate()`. Talker already
+  stops on SIGHUP. Add a `StopRequest` for it, so the log names it.
+
+## Recording
+
+- [ ] **Trim a torn tail after a failed write.** A live write failure (found
+  on the Pi on 2026-12-20 with a file-size limit standing in for a full disk)
+  leaves part of the last chunk in the `.raw`, and `.raw.idx` rows past the
+  end of the `.raw`. The event log says those bytes "were not recorded", yet
+  some are in the file. On the failure path (`failed` and `settle_failure` in
+  `record/controller.rs`), cut both files back to the confirmed length with
+  `set_len` before the next segment, as `repair_index` in `record/file.rs`
+  already does on reopen. If a cut can fail too, the line should say the
+  bytes "may be partly in the file".
+- [ ] **Rule-driven recording into a single file (§55, a decision to make).**
+  Found on 2026-12-19. Each Record rule `Begin` is a new enable, so:
+  - *Overwrite* empties the file at every trigger: 20 triggers keep only the
+    last span. Choose whether Overwrite applies once per run or at every
+    Begin.
+  - *Refuse* refuses every Begin after the first, with four console lines
+    each, one of which says "faulted while stopping" though it faulted at the
+    Begin. At 5 triggers a second that is 20 lines a second, the flood ADR-108
+    stopped for Notify.
+  - The summary counts each refused Begin twice: once at the Begin and again
+    when the rule's Stop finalizes the faulted recording
+    (`note_recording_stop_for` in `runtime/pipeline.rs`).
 
 ## UDP modes
 

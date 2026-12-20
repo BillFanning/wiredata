@@ -13,6 +13,11 @@ found again. Remove an item when it is done: the commit says what changed.
 
 ## Features
 
+- [ ] **Name the stop request in the CLI's stop line.** Talker logs
+  "stopping (Ctrl-C)…" for SIGTERM and SIGHUP too: `ctrlc::set_handler` in
+  `cli/mod.rs` sends `StopRequest::Interrupt` for all three, because `ctrlc`
+  does not say which signal came. Listener names the request. Found on the Pi
+  on 2026-12-19.
 
 ## GUI
 
