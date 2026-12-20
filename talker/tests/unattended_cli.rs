@@ -3,6 +3,7 @@
 //!
 //! Unix only: the run is stopped with SIGTERM, as `systemctl stop` does.
 #![cfg(unix)]
+#![allow(clippy::disallowed_methods)] // a test starts and joins threads freely
 
 use std::io::{BufRead, BufReader, Read};
 use std::net::UdpSocket;
