@@ -4,11 +4,12 @@
 //! Unix only: the run is stopped with SIGTERM, as `systemctl stop` does.
 #![cfg(unix)]
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 fn profile(channels: &str) -> PathBuf {
@@ -66,17 +67,30 @@ data = "41"
     )
 }
 
-/// Run the profile for two seconds, stop it with SIGTERM, and return the exit
-/// code and what it wrote to stderr.
+/// Run the profile for two seconds once its channels start, stop it with
+/// SIGTERM, and return the exit code and what it wrote to stderr.
 fn run_then_stop(profile: &Path) -> (Option<i32>, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_talker"))
         .arg("--profile-path")
         .arg(profile)
-        .arg("--quiet")
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("talker starts");
+    // Talker logs this line once its stop handler is in place; a signal
+    // before then ends it at once, with no summary.
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let (started_tx, started_rx) = mpsc::channel();
+    let drain = std::thread::spawn(move || {
+        for line in stdout.lines().map_while(Result::ok) {
+            if line.contains("channel(s) starting") {
+                let _ = started_tx.send(());
+            }
+        }
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("talker starts its channels");
     std::thread::sleep(Duration::from_secs(2));
     let killed = Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
@@ -98,6 +112,7 @@ fn run_then_stop(profile: &Path) -> (Option<i32>, String) {
         .unwrap()
         .read_to_string(&mut stderr)
         .unwrap();
+    drain.join().unwrap();
     let _ = std::fs::remove_file(profile);
     (status.code(), stderr)
 }
