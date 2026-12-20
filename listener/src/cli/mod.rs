@@ -57,7 +57,7 @@ pub struct Cli {
     serial: Option<String>,
 
     /// Serial baud rate for --serial [default: 9600].
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     baud: Option<u32>,
 
     /// Stop and exit with code 2 unless every channel starts. Without it, a
@@ -385,15 +385,14 @@ async fn run_cli(
     // refuses to start without it.
     let mut health = health_watch();
     for gone in &skipped {
-        let reason = describe_channel_errors(&gone.errors);
         console.err(format_args!(
-            "WARNING: [{}] not loaded: {reason}",
-            gone.name
+            "WARNING: [{}] not loaded: {}",
+            gone.name, gone.reason
         ));
         let id = ChannelId::new();
         health.add(id, &gone.name, false);
         // The WARNING above says it in this case's words.
-        let _ = health.down(id, &reason, RETRYING, Instant::now());
+        let _ = health.down(id, &gone.reason, RETRYING, Instant::now());
     }
     if configs.is_empty() {
         console.err("ERROR: the profile has no valid channels");
@@ -778,27 +777,76 @@ async fn latest_error(listener: &Listener, id: ChannelId, name: &str) -> String 
     }
 }
 
+/// A profile Channel the run does not load, and why, in words.
+#[derive(Debug)]
+struct NotLoaded {
+    name: String,
+    reason: String,
+}
+
+impl From<SkippedChannel> for NotLoaded {
+    fn from(skipped: SkippedChannel) -> Self {
+        Self {
+            reason: describe_channel_errors(&skipped.errors),
+            name: skipped.name,
+        }
+    }
+}
+
+/// Why a Channel that passed its check can still never start, or `None`
+/// (ADR-112). The GUI keeps such a Channel for editing and will not start it;
+/// a CLI run cannot be edited, so it does not load it. Mark and Space parity
+/// and 1.5 stop bits are the transport build's to refuse, so they are asked
+/// of it.
+fn never_starts(config: &ChannelConfig) -> Option<String> {
+    match &config.interface {
+        InterfaceConfig::Udp(udp) if udp.port == 0 => {
+            Some("its UDP port is 0, which means no port has been chosen".to_owned())
+        }
+        InterfaceConfig::Udp(_) => None,
+        InterfaceConfig::Serial(serial) if serial.port.trim().is_empty() => {
+            Some("no serial port is chosen".to_owned())
+        }
+        InterfaceConfig::Serial(serial) if serial.baud_rate == 0 => {
+            Some("its baud rate is 0".to_owned())
+        }
+        InterfaceConfig::Serial(serial) => {
+            crate::runtime::build::build_serial(ChannelId::new(), serial)
+                .err()
+                .map(|error| error.to_string())
+        }
+    }
+}
+
 /// Build the channels to run from the profile or the quick-start flags, and
-/// the profile's channels that failed their check. Per §71 those are skipped,
-/// not fatal; the run counts them (LC-1).
+/// the profile's channels the run does not load: those that failed their
+/// check, and those that can never start (ADR-112). Per §71 those are
+/// skipped, not fatal; the run counts them (LC-1).
 fn build_channel_configs(
     cli: &Cli,
     console: &Console,
-) -> Result<(Vec<CheckedChannel>, Vec<SkippedChannel>)> {
+) -> Result<(Vec<CheckedChannel>, Vec<NotLoaded>)> {
     if let Some(path) = &cli.profile {
         let (profile, warnings) = Profile::load_with_warnings(path)
             .with_context(|| format!("loading profile {}", path.display()))?;
         for warning in warnings {
             console.err(format_args!("warning: {warning}"));
         }
-        let (valid, skipped): (Vec<_>, Vec<_>) = profile
-            .check_channels()
-            .into_iter()
-            .partition(Result::is_ok);
-        return Ok((
-            valid.into_iter().filter_map(Result::ok).collect(),
-            skipped.into_iter().filter_map(Result::err).collect(),
-        ));
+        let mut valid = Vec::new();
+        let mut skipped = Vec::new();
+        for checked in profile.check_channels() {
+            match checked {
+                Ok(checked) => match never_starts(checked.get()) {
+                    None => valid.push(checked),
+                    Some(reason) => skipped.push(NotLoaded {
+                        name: checked.get().name.as_str().to_owned(),
+                        reason,
+                    }),
+                },
+                Err(skipped_channel) => skipped.push(skipped_channel.into()),
+            }
+        }
+        return Ok((valid, skipped));
     }
 
     let config = if let Some(port) = cli.udp {
@@ -819,7 +867,10 @@ fn build_channel_configs(
     };
 
     match check_channel(config, &DefaultConfig::default()) {
-        Ok(checked) => Ok((vec![checked], Vec::new())),
+        Ok(checked) => match never_starts(checked.get()) {
+            None => Ok((vec![checked], Vec::new())),
+            Some(reason) => bail!("the channel from these flags can never start: {reason}"),
+        },
         Err(errors) => bail!(
             "the channel from these flags is not valid: {}",
             describe_channel_errors(&errors)
@@ -909,6 +960,88 @@ mod tests {
         );
         let serial = Cli::try_parse_from(["listener", "--serial", "COM3", "--baud", "4800"]);
         assert!(serial.and_then(Cli::refuse_ignored).is_ok());
+    }
+
+    #[test]
+    fn a_quick_start_baud_of_zero_is_refused() {
+        assert!(Cli::try_parse_from(["listener", "--serial", "COM3", "--baud", "0"]).is_err());
+    }
+
+    /// ADR-112: a channel that passed its check but can never start is not
+    /// loaded. Each case says why in its own words; a channel that can start
+    /// gives none.
+    #[test]
+    fn a_channel_that_can_never_start_says_why() {
+        use crate::config::{Parity, StopBits};
+        let udp = |port| {
+            let mut config = templates::udp_template();
+            if let InterfaceConfig::Udp(udp) = &mut config.interface {
+                udp.port = port;
+            }
+            config
+        };
+        let serial = |change: fn(&mut crate::config::SerialConfig)| {
+            let mut config = templates::serial_template();
+            if let InterfaceConfig::Serial(serial) = &mut config.interface {
+                serial.port = "COM3".to_owned();
+                change(serial);
+            }
+            config
+        };
+        assert_eq!(never_starts(&udp(10110)), None);
+        assert_eq!(never_starts(&serial(|_| {})), None);
+        let cases = [
+            (udp(0), "its UDP port is 0"),
+            (
+                serial(|s| s.port = " ".to_owned()),
+                "no serial port is chosen",
+            ),
+            (serial(|s| s.baud_rate = 0), "its baud rate is 0"),
+            (serial(|s| s.parity = Parity::Mark), "Mark or Space parity"),
+            (serial(|s| s.parity = Parity::Space), "Mark or Space parity"),
+            (
+                serial(|s| s.stop_bits = StopBits::OnePointFive),
+                "1.5 stop bits",
+            ),
+        ];
+        for (config, words) in cases {
+            let why = never_starts(&config).expect("it can never start");
+            assert!(why.contains(words), "{why}");
+        }
+    }
+
+    /// ADR-112: such a channel in a profile is counted like one that failed
+    /// its check, and the channels that can start still load.
+    #[test]
+    fn a_profile_channel_that_can_never_start_is_not_loaded() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("listener-cli-{}.toml", uuid::Uuid::new_v4()));
+        let mut profile = Profile::new("one port unchosen");
+        let mut good = templates::udp_template();
+        good.name = crate::core::ChannelName::new("Good");
+        if let InterfaceConfig::Udp(udp) = &mut good.interface {
+            udp.port = 10110;
+        }
+        let mut unchosen = templates::udp_template();
+        unchosen.name = crate::core::ChannelName::new("Unchosen");
+        profile.channels = vec![good, unchosen];
+        profile.save(&path).unwrap();
+
+        let cli = Cli {
+            profile: Some(path.clone()),
+            ..base_cli()
+        };
+        let (configs, skipped) = build_channel_configs(&cli, &Console::discard()).unwrap();
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].get().name.as_str(), "Good");
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].name, "Unchosen");
+        assert!(
+            skipped[0].reason.contains("UDP port is 0"),
+            "{}",
+            skipped[0].reason
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     /// LC-10: a quick-start port of 0 would bind a port the OS picks, which
@@ -1421,10 +1554,8 @@ mod tests {
         path.push(format!("listener-cli-{}.toml", uuid::Uuid::new_v4()));
 
         let mut profile = Profile::new("test workspace");
-        let mut good = templates::udp_template();
-        good.name = crate::core::ChannelName::new("Good");
-        let mut bad = templates::udp_template();
-        bad.name = crate::core::ChannelName::new("Bad"); // unique names (§6) — isolate the
+        let good = free_udp_channel("Good");
+        let mut bad = free_udp_channel("Bad"); // unique names (§6) — isolate the
         bad.retention = crate::config::RetentionConfig::default(); // all-None → invalid (§80)
         profile.channels = vec![good, bad];
         profile.save(&path).unwrap();
@@ -1450,10 +1581,8 @@ mod tests {
         let mut path = std::env::temp_dir();
         path.push(format!("listener-cli-{}.toml", uuid::Uuid::new_v4()));
         let mut profile = Profile::new("one bad channel");
-        let mut good = templates::udp_template();
-        good.name = crate::core::ChannelName::new("Good");
-        let mut bad = templates::udp_template();
-        bad.name = crate::core::ChannelName::new("Bad");
+        let good = free_udp_channel("Good");
+        let mut bad = free_udp_channel("Bad");
         bad.retention = crate::config::RetentionConfig::default();
         profile.channels = vec![good, bad];
         profile.save(&path).unwrap();
@@ -1515,8 +1644,7 @@ mod tests {
         let mut path = std::env::temp_dir();
         path.push(format!("listener-cli-{}.toml", uuid::Uuid::new_v4()));
         let mut profile = Profile::new("recording down");
-        let mut channel = templates::udp_template();
-        channel.name = crate::core::ChannelName::new("Rec");
+        let mut channel = free_udp_channel("Rec");
         channel.raw_recording.enabled = true;
         channel.raw_recording.destination = Some(blocker.join("rec.raw"));
         profile.channels = vec![channel];
@@ -1596,8 +1724,7 @@ mod tests {
         let mut path = std::env::temp_dir();
         path.push(format!("listener-cli-{}.toml", uuid::Uuid::new_v4()));
         let mut profile = Profile::new("stop reason");
-        let mut channel = templates::udp_template();
-        channel.name = crate::core::ChannelName::new("Quiet");
+        let channel = free_udp_channel("Quiet");
         profile.channels = vec![channel];
         profile.save(&path).unwrap();
 
@@ -1630,11 +1757,9 @@ mod tests {
         path.push(format!("listener-cli-{}.toml", uuid::Uuid::new_v4()));
 
         let mut profile = Profile::new("defaults");
-        let mut inherits = templates::udp_template();
-        inherits.name = crate::core::ChannelName::new("Inherits");
+        let mut inherits = free_udp_channel("Inherits");
         inherits.retention = crate::config::RetentionConfig::default();
-        let mut own = templates::udp_template();
-        own.name = crate::core::ChannelName::new("Own");
+        let mut own = free_udp_channel("Own");
         own.retention = crate::config::RetentionConfig::with_byte_limit(1_000);
         profile.channels = vec![inherits, own];
         profile.defaults.retention = Some(crate::config::RetentionConfig::with_byte_limit(4_096));

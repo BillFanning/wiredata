@@ -4137,6 +4137,51 @@ least".
 **Consequences:** A burst that overruns the buffer costs one line, not one
 per datagram, and a weeks-long run's summary says what it lost.
 
+## ADR-112 — A CLI run does not load a Channel that can never start
+
+**Status:** Accepted 2026-12-20. Amends §3.1.
+
+**Context:** Some settings pass the profile check and still can never start.
+A UDP port of 0 is valid configuration, meaning no port has been chosen
+(§71). A CLI run started it anyway: the system picked a port nobody knew, and
+the summary said the Channel ran throughout. Mark or Space parity and 1.5
+stop bits fail when the port is built (§14.1), and a CLI run retried that
+for the whole run. `--baud 0` and a profile baud rate of 0 were accepted.
+
+**Decision:** Before a CLI run starts its Channels, it asks of each one
+whether it can ever start: a UDP port of 0, no serial port and a baud rate of
+0 are refused by the CLI; parity and stop bits are asked of the transport
+build, which owns them. A Channel that cannot is not loaded, and is counted
+as one that fails its check is (ADR-088): a warning naming why, a "never
+started" summary line, and a degraded run, or no run with `--require-all`.
+`--baud 0` is refused when the arguments are read, as `--udp 0` is.
+
+**Boundary:** The profile check (§71) is unchanged, so the GUI still loads
+such a Channel, keeps it for editing and will not start it. The CLI check
+covers settings that can never work on any machine; a port that is missing
+or busy is still the reconnect policy's to retry.
+
+**Consequences:** A profile mistake that a GUI user sees in the editor is said
+at the start of a CLI run, instead of a run that listens on nothing useful.
+
+## ADR-113 — A single-file recording's first start creates its folder
+
+**Status:** Accepted 2026-12-20. Amends §59.
+
+**Context:** A rotating recording's first start created its folder, but a
+single file's did not: it went into a gap and waited for the folder to
+appear. The spec said neither. A serial check on 2026-12-19 found the
+difference.
+
+**Decision:** The first start of either kind creates the missing folder.
+
+**Boundary:** Recovery is unchanged: it never creates a folder, and resumes
+only where the `.wiredata-destination` marker is (ADR-043's mount-point
+case). A path whose folder is a file still fails, and retries.
+
+**Consequences:** The two kinds of recording begin the same way, and a new
+destination works without making its folder by hand.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_

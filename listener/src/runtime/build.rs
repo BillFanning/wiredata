@@ -23,9 +23,9 @@ use crate::transport::udp::UdpTransport;
 /// A configuration could not be realized as a runtime object.
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
-    #[error("serial parity Mark/Space is not supported by the serial backend")]
+    #[error("Listener can't open a serial port with Mark or Space parity")]
     UnsupportedParity,
-    #[error("1.5 stop bits is not supported by the serial backend")]
+    #[error("Listener can't open a serial port with 1.5 stop bits")]
     UnsupportedStopBits,
     #[error("invalid socket address {address:?}:{port}")]
     InvalidSocketAddr { address: String, port: u16 },

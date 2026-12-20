@@ -12,6 +12,18 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-20) — data lost without a word:
+
+- **§56.1 A deleted recording file.** A recording whose file is deleted while
+  it is open fails its next write, on Linux and Windows alike, and so goes
+  into a gap and retries in a new file. Before this, writes went on into a
+  file no one could reach, and the run said nothing (ADR-110).
+- **§3.1, §101 Datagrams the operating system dropped.** On Linux the event
+  log says so when the count first rises, then at most once every 5 minutes
+  with the count, and the rest at the stop. The CLI summary gives each
+  Channel's total, or says the system cannot count them. The exit code is
+  unchanged (ADR-111).
+
 Revision note (2026-12-19) — a recording down at the stop, and rule firings, in a CLI run:
 
 - **§3.1 Exit codes.** A recording that was not recording when the run

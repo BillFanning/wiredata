@@ -1884,9 +1884,10 @@ impl ChannelPipeline {
             // No destination set — a Begin can't record. Surface it instead of a
             // silent no-op (the live toggle would otherwise appear to do nothing).
             self.raw.begin_faulted = true;
+            // In words for both the GUI and a CLI run; the GUI's tooltip on
+            // the faulted recording says what to do.
             self.diagnostics.record(Diagnostic::error(
-                "can't begin Raw recording: no destination is set — set one in the Raw \
-                 recording setup, then press Record again",
+                "can't begin Raw recording: no destination is set",
             ));
             self.raise_recording_fault(RecordingTap::Raw);
             return;
@@ -2093,8 +2094,7 @@ impl ChannelPipeline {
         let Some(settings) = self.display.settings.clone() else {
             self.display.begin_faulted = true;
             self.diagnostics.record(Diagnostic::error(
-                "can't begin Display recording: no destination is set — set one in the \
-                 Record Display setup, then press Record again",
+                "can't begin Display recording: no destination is set",
             ));
             self.raise_recording_fault(RecordingTap::Display);
             return;
@@ -6067,7 +6067,7 @@ mod tests {
             .expect("missing destination should report an error");
         assert_eq!(
             error.message,
-            "can't begin Display recording: no destination is set — set one in the Record Display setup, then press Record again"
+            "can't begin Display recording: no destination is set"
         );
     }
 

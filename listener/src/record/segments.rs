@@ -312,11 +312,12 @@ impl Planner {
                 error
             }
         };
+        // A first open makes a missing folder for either kind of recording
+        // (ADR-113); only recovery refuses to.
         if first {
             if self.plan.rotation == FileRotationPolicy::None {
-                if !folder.is_dir() {
-                    return Err(missing());
-                }
+                std::fs::create_dir_all(&folder)
+                    .map_err(|error| retry(GapReason::DestinationMissing, hinted(error.into())))?;
             } else {
                 ensure_rotation_dir(&folder).map_err(|error| match error {
                     RecordError::RotationDestinationIsFile(_) => OpenError::Terminal(error),
@@ -1031,6 +1032,45 @@ mod tests {
         );
         drop(planner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_single_file_first_open_makes_its_folder_and_recovery_does_not() {
+        // ADR-113: a first open makes the folder a single file goes in, as it
+        // does a rotating recording's. Recovery still never makes one.
+        let dir = temp_dir("single-parent");
+        let file = dir.join("nested").join("run.raw");
+        let first = OpenRequest {
+            kind: OpenKind::First,
+            period: None,
+        };
+        let recovery = OpenRequest {
+            kind: OpenKind::Recovery,
+            period: None,
+        };
+
+        let mut planner = Planner {
+            plan: plan(&file, FileRotationPolicy::None),
+            lock: None,
+        };
+        let (path, _, _) = planner.prepare(&first, &Keep::for_test()).unwrap();
+        assert_eq!(path, file);
+        assert!(file.parent().unwrap().join(DESTINATION_MARKER).is_file());
+        drop(planner);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let mut planner = Planner {
+            plan: plan(&file, FileRotationPolicy::None),
+            lock: None,
+        };
+        assert!(matches!(
+            planner.prepare(&recovery, &Keep::for_test()),
+            Err(OpenError::Retry {
+                reason: GapReason::DestinationMissing,
+                ..
+            })
+        ));
+        assert!(!dir.exists(), "recovery must not create the folder");
     }
 
     // ---- gap marks in a Display recording (§56.1) ----

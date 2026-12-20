@@ -1,21 +1,20 @@
-# Listener Specification v2.7.16
+# Listener Specification v2.7.17
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-12-20) — data lost without a word:
+Revision note (2026-12-20) — channels that can never start, and a single file's folder:
 
-- **§56.1 A deleted recording file.** A recording whose file is deleted while
-  it is open fails its next write, on Linux and Windows alike, and so goes
-  into a gap and retries in a new file. Before this, writes went on into a
-  file no one could reach, and the run said nothing (ADR-110).
-- **§3.1, §101 Datagrams the operating system dropped.** On Linux the event
-  log says so when the count first rises, then at most once every 5 minutes
-  with the count, and the rest at the stop. The CLI summary gives each
-  Channel's total, or says the system cannot count them. The exit code is
-  unchanged (ADR-111).
+- **§3.1 Flags and profile Channels.** `--baud 0` is refused. A profile
+  Channel that passes its check but can never start is not loaded, like one
+  that fails its check: a UDP port of 0, no serial port, a baud rate of 0,
+  Mark or Space parity, or 1.5 stop bits. Before this, such a Channel listened
+  on a port nobody knew, or retried for the whole run (ADR-112).
+- **§59 A single file's folder.** The first start of a single-file recording
+  creates its missing folder, as a rotating recording's does. Recovery still
+  never creates one (ADR-113).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -103,9 +102,14 @@ ADR-046:
 - **A profile Channel that fails its check counts** (ADR-088). It gets a
   WARNING, a "never started" summary line and makes the run degraded (exit 3);
   with `--require-all` the run does not start (exit 2).
+- **A profile Channel that can never start is not loaded** (ADR-112), and
+  counts as one that fails its check does. That is a UDP port of 0, which
+  means no port has been chosen; no serial port; a baud rate of 0; and Mark
+  or Space parity or 1.5 stop bits, which no port opens with (§14.1). The
+  GUI keeps such a Channel for editing and does not start it.
 - **Flags that would be ignored are refused** (exit 2): a second source
   (`--profile`, `--udp`, `--serial`), a source with `--gui`, `--baud` without
-  `--serial`, and `--udp 0`.
+  `--serial`, `--udp 0` and `--baud 0`.
 - **Channels are named by name,** never by UUID.
 - **Console output never holds up reception** (ADR-055). Every line printed
   while Channels run, log lines included, goes through a bounded queue. When
@@ -1520,10 +1524,12 @@ every recovery from a gap (§56.1).
 - On a restart within a period, `AppendIfExists` appends to the highest-numbered
   segment only if it is under the cap.
 
-**Destination identity.** The first successful start writes a
-`.wiredata-destination` marker file in the recording folder. Recovery never
-creates that folder, and resumes only when the folder exists and holds the
-marker. (On Linux an unplugged drive can leave its empty mount-point directory
+**Destination identity.** The first start of a recording creates its folder
+when it is missing: the destination's folder for a single file, the
+destination itself when it rotates (ADR-113). The first successful start
+writes a `.wiredata-destination` marker file in the recording folder. Recovery
+never creates that folder, and resumes only when the folder exists and holds
+the marker. (On Linux an unplugged drive can leave its empty mount-point directory
 on the system disk; without the marker, recording does not resume there.)
 
 **Channel-name constraints.** Because the channel name appears in filenames,
@@ -1723,7 +1729,8 @@ Address settings are read by one parser, which the transport uses too: IPv4, or
 IPv6 with or without brackets (`::`, `[::]`). A multicast group must be a
 multicast address, and a multicast interface an IPv4 address. A recording
 destination is kept without surrounding whitespace. A UDP port of 0 is valid
-configuration: it is a Channel whose port has not been chosen.
+configuration: it is a Channel whose port has not been chosen. Neither the GUI
+nor a CLI run starts it (§3.1).
 
 Validation shall reject Record triggers that would record different bytes
 depending on how the data arrived (ADR-064): a Stop pattern whose match can end
