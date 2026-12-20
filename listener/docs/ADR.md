@@ -4063,6 +4063,19 @@ CLI's reminder for a Channel that is down (ADR-046).
 minutes, not one per sentence. An operator who wants each firing reads the
 recent-matches log in the GUI, or uses a Mark rule and reads the `.disp`.
 
+## ADR-109 — A library warning that says nothing is wrong is not logged
+
+**Status:** Accepted 2026-12-19. Talker ADR-094 is the same decision, with its
+context and alternatives.
+
+**Decision:** Listener's logging drops eframe's OpenGL fallback warning, which
+a Raspberry Pi's graphics cause at every GUI start though the second try
+works, before the console or the event log sees it. Other warnings, from that
+module or any other, are kept.
+
+**Boundary:** As in talker ADR-094: the list holds only warnings known to say
+nothing is wrong, each with its reason.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_

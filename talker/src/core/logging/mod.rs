@@ -1,5 +1,6 @@
 mod folder;
 mod gui_layer;
+mod harmless;
 
 use std::path::PathBuf;
 
@@ -412,6 +413,7 @@ pub fn init(
     tracing_subscriber::registry()
         .with(layers)
         .with(to_level_filter(config.level))
+        .with(harmless::DropHarmless)
         .try_init()
         .context("installing global tracing subscriber (already initialized?)")?;
 

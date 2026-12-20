@@ -7,6 +7,7 @@
 //! and diagnostic logging ([`init_logging`], §114).
 
 mod console;
+mod harmless;
 
 pub use console::{print, Console, ConsoleGuard, Stream, CONSOLE_QUEUE_LINES};
 
@@ -516,6 +517,7 @@ pub fn init_logging() -> (EventLog, ConsoleGuard) {
     if tracing_subscriber::registry()
         .with(stdout)
         .with(file)
+        .with(harmless::DropHarmless)
         .try_init()
         .is_err()
     {

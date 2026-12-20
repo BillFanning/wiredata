@@ -3754,6 +3754,40 @@ at all (no handles) is not a loss: Rust treats those writes as succeeding.
 in its log file. Without a log file, the warning reaches only the stream that
 still works, if either does.
 
+## ADR-094 — A library warning that says nothing is wrong is not logged
+
+**Status:** Accepted 2026-12-19. Listener ADR-109 is the same decision for
+Listener.
+
+**Context:** On a Raspberry Pi, both GUIs logged at every start "Failed to
+create context using default context attributes … [3009] arguments are
+inconsistent", and Talker showed it in its warning banner. eframe first asks
+for a desktop OpenGL context, which glutin makes an OpenGL 3.3 core request.
+The Pi's graphics (V3D 4.2) offer desktop OpenGL up to 3.1, so the request is
+refused, eframe warns, and its second try, OpenGL ES, works. eframe has no
+setting to skip the first try. A warning on every start that needs no action
+teaches an operator to ignore the banner.
+
+**Decision:** Each application's logging drops a short list of library
+warnings known to say nothing is wrong, before any sink sees them: console,
+log file and GUI banner alike. An entry names the target that writes the
+warning and how its text begins. The list holds only eframe's OpenGL fallback
+warning. Only warnings are examined, so other events cost one comparison.
+
+**Boundary:** Other warnings from the same eframe module, such as a failed
+swap interval, are kept. If the fallback also fails, eframe returns an error
+and the GUI reports that it cannot start, so nothing is lost. The filter lives
+in each application: `wiredata-log` owns the log-file mechanism, and what is
+logged stays in the applications.
+
+**Alternatives considered:** Raising that eframe module to error level, which
+would also hide the warnings that matter. Switching renderer to wgpu, a large
+change for one line. Asking egui to warn only when the fallback fails too,
+which is the right long-term fix and would let the entry go.
+
+**Consequences:** A new harmless warning is added to the list only with its
+reason, and an entry is removed once the library stops writing it.
+
 ## Open questions
 
 The following decisions are deferred until the relevant module is written. They are recorded here so they are not forgotten and so the eventual decision (in a future ADR or commit) can reference the context.
