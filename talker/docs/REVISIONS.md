@@ -13,6 +13,13 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-18) — console output that goes away:
+
+- **Unattended Operation** — when writing to standard output or standard
+  error fails, as on a pipe whose reader has ended, a CLI run keeps sending
+  and says so once in its log. No console write can end the run (ADR-093).
+- **§5.8** — `--echo` ends after a failed write; that warning covers it.
+
 Revision note (2026-12-18) — missed-send wording:
 
 - **§4.4 Missed-send routing** — the larger share of the misses comes first.

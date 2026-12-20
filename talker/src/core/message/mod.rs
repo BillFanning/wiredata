@@ -174,6 +174,12 @@ impl MessageConfig {
     pub fn compile(&self) -> anyhow::Result<CompiledMessage> {
         let payload = self.payload.compile_payload()?;
         let timestamp_len = self.timestamp.map_or(0, |timestamp| timestamp.wire_len());
+        // A send of no bytes is a 0-byte datagram, or nothing on serial, yet
+        // counts as a message sent (ADR-095).
+        anyhow::ensure!(
+            payload.wire_len_hint() > 0 || self.timestamp.is_some() || self.checksum.is_some(),
+            "the message is empty, so each send would carry no bytes"
+        );
         let replacement_wire_offsets = match &self.payload {
             PayloadConfig::Ascii { text, code_page } => code_page_replacements(text, *code_page)
                 .map(|summary| {
@@ -396,6 +402,7 @@ impl PayloadConfig {
                 live_time,
                 live_time_millis,
             } => {
+                check_nmea_fields(fields)?;
                 if *live_time {
                     let (talker_id, parsed_type) = parse_nmea_identity(talker, sentence_type)?;
                     anyhow::ensure!(
@@ -657,8 +664,35 @@ fn parse_nmea_identity(
     }
     // Unknown strings become `Custom`, so neither conversion can fail.
     let talker_id = TalkerId::from(talker);
+    // §6.1: an ID outside the standard list is two characters. The standard
+    // list has the one-character proprietary marker `P` (ADR-095).
+    if let TalkerId::Custom(id) = &talker_id {
+        anyhow::ensure!(
+            id.chars().count() == 2,
+            "NMEA talker ID {talker:?} is not a standard one, and a custom talker ID must be \
+             two characters"
+        );
+    }
     let st = SentenceType::from(sentence_type);
     Ok((talker_id, st))
+}
+
+/// Refuse a field holding a character with structural meaning in a sentence
+/// (ADR-095). A comma would split it in two, and the others start, end or
+/// checksum a sentence. Fields are numbered from 1, as a person counts them.
+fn check_nmea_fields(fields: &[String]) -> anyhow::Result<()> {
+    for (index, field) in fields.iter().enumerate() {
+        if let Some(c) = field
+            .chars()
+            .find(|c| matches!(c, '$' | '!' | ',' | '*' | '\r' | '\n'))
+        {
+            anyhow::bail!(
+                "NMEA field {} {field:?} contains {c:?}, which would corrupt sentence framing",
+                index + 1
+            );
+        }
+    }
+    Ok(())
 }
 
 fn compile_parsed_nmea(
@@ -1044,6 +1078,74 @@ mod tests {
                 format!("{err:#}").contains("sentence framing"),
                 "({talker:?},{sentence:?}) gave: {err:#}"
             );
+        }
+    }
+
+    #[test]
+    fn compile_nmea_rejects_framing_characters_in_a_field() {
+        for (field, c) in [
+            ("1*2", "'*'"),
+            ("a,b", "','"),
+            ("$x", "'$'"),
+            ("!x", "'!'"),
+            ("x\r", "'\\r'"),
+            ("x\n", "'\\n'"),
+        ] {
+            let fields = vec!["ok".to_owned(), field.to_owned()];
+            for payload in [
+                PayloadConfig::nmea("GP", "GGA", fields.clone()),
+                PayloadConfig::nmea_live("GP", "ZDA", fields, false),
+            ] {
+                let err = format!("{:#}", render_payload(payload).unwrap_err());
+                assert!(
+                    err.contains("NMEA field 2") && err.contains(c) && err.contains("framing"),
+                    "{field:?} gave: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_custom_talker_id_must_be_two_characters() {
+        for talker in ["G", "XQZ"] {
+            let err = format!(
+                "{:#}",
+                render_payload(PayloadConfig::nmea(talker, "GGA", vec![])).unwrap_err()
+            );
+            assert!(err.contains("two characters"), "{talker:?} gave: {err}");
+        }
+        // The standard list has the one-character proprietary marker.
+        let wire =
+            String::from_utf8(render_payload(PayloadConfig::nmea("P", "GRME", vec![])).unwrap())
+                .unwrap();
+        assert!(wire.starts_with("$PGRME"), "{wire}");
+    }
+
+    #[test]
+    fn an_empty_message_is_refused_unless_a_timestamp_or_checksum_fills_it() {
+        for payload in [
+            PayloadConfig::raw_hex(""),
+            PayloadConfig::Utf8 {
+                text: String::new(),
+            },
+            PayloadConfig::Ascii {
+                text: String::new(),
+                code_page: CodePage::default(),
+            },
+        ] {
+            let err = MessageConfig::new(payload.clone(), 100)
+                .validate()
+                .unwrap_err();
+            assert!(err.to_string().contains("empty"), "{payload:?} gave: {err}");
+            let mut timed = MessageConfig::new(payload.clone(), 100);
+            timed.timestamp = Some(TimestampConfig::default());
+            assert!(timed.validate().is_ok(), "{payload:?} with a timestamp");
+            let mut summed = MessageConfig::new(payload, 100);
+            summed.checksum = Some(ChecksumConfig {
+                algorithm: ChecksumAlgorithm::default(),
+                intentionally_wrong: false,
+            });
+            assert!(summed.validate().is_ok(), "with a checksum");
         }
     }
 

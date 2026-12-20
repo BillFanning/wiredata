@@ -1,14 +1,16 @@
 # Talker — Program Specification
-**Version:** 2.6.20
+**Version:** 2.6.21
 **Language:** Rust
 **Target Platforms:** Windows, macOS, Linux
 
-Revision note (2026-12-18) — console output that goes away:
+Revision note (2026-12-20) — messages that would be malformed or empty:
 
-- **Unattended Operation** — when writing to standard output or standard
-  error fails, as on a pipe whose reader has ended, a CLI run keeps sending
-  and says so once in its log. No console write can end the run (ADR-093).
-- **§5.8** — `--echo` ends after a failed write; that warning covers it.
+- **§6.1 Talker IDs and fields.** A custom talker ID must be two characters,
+  as this section already said; the code had accepted any length. A field
+  holding a character that frames a sentence is refused, as a talker ID or
+  sentence type holding one already was (ADR-095).
+- **§5.1 An empty message.** A message that would send no bytes is refused.
+  Before this, it sent 0-byte datagrams and counted them (ADR-095).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -728,6 +730,8 @@ Each channel has one or more messages. Messages within a channel share the same 
 
 All format selections are saved as part of a profile.
 
+A message that would send no bytes is refused: an empty payload with no timestamp and no checksum (ADR-095).
+
 ### 5.2 ASCII Code Pages
 
 When the message format is ASCII, the user selects a code page. This determines how characters with values 128–255 are encoded in the outgoing byte stream. The supported code pages are:
@@ -950,7 +954,9 @@ All standard NMEA 0183 talker identifiers are supported as selectable options. T
 | ZQ | Timekeeper — Quartz |
 | ZV | Timekeeper — Radio Update (WWV/WWVH) |
 
-In addition to these, the user may enter any arbitrary two-character talker ID to accommodate non-standard or future devices.
+In addition to these, the user may enter any arbitrary two-character talker ID to accommodate non-standard or future devices. An ID of any other length is refused, except the proprietary marker `P` (§6.3), which is standard (ADR-095).
+
+A talker ID, a sentence type or a field that contains `$`, `!`, `,`, `*`, a carriage return or a line feed is refused, since it would corrupt the sentence's framing: a comma splits a field in two, and the others start, end or checksum a sentence (ADR-095).
 
 ---
 

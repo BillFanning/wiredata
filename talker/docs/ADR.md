@@ -3788,6 +3788,35 @@ which is the right long-term fix and would let the entry go.
 **Consequences:** A new harmless warning is added to the list only with its
 reason, and an entry is removed once the library stops writing it.
 
+## ADR-095 — A message that would be malformed or empty is refused
+
+**Status:** Accepted 2026-12-20. Amends §5.1 and §6.1.
+
+**Context:** Checks on 2026-12-19 found three messages Talker sent without a
+word. A field holding `*` or `,` went out as typed, so the checksum and field
+count a receiver saw were not the ones configured; the talker ID and sentence
+type were already checked for these characters, but fields were not. A
+one-character or three-character custom talker ID was accepted, though §6.1
+says two characters. An empty payload with no timestamp and no checksum sent
+0-byte datagrams, and nothing on serial, and counted each as a message.
+
+**Decision:** Compiling a message refuses all three, so the GUI's outline and
+Start, the CLI's profile check and Save refuse them alike. A field is checked
+for the same characters as the talker ID and sentence type: `$`, `!`, `,`,
+`*`, carriage return and line feed. A talker ID outside the standard list must
+be two characters; the standard list's one-character proprietary marker `P`
+stays valid. A message must carry at least one byte, from its payload, its
+timestamp or its checksum.
+
+**Boundary:** Deliberately malformed output is still available where it is
+asked for: an NMEA checksum set to be wrong, or a Hex or text payload typed
+byte for byte. Sending 0-byte datagrams on purpose is not possible; if a
+receiver test needs it, that is a setting of its own.
+
+**Consequences:** A profile with such a message fails its check, as one with
+a malformed Hex payload does. A newly added message in the GUI starts empty,
+so it now shows as incomplete, and blocks Start, until a payload is typed.
+
 ## Open questions
 
 The following decisions are deferred until the relevant module is written. They are recorded here so they are not forgotten and so the eventual decision (in a future ADR or commit) can reference the context.
