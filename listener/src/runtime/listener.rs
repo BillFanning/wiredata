@@ -34,8 +34,8 @@ use crate::transport::{
 use super::activity::ChannelActivity;
 use super::build::{build_display_view, build_serial, build_udp, BuildError};
 use super::channel::{
-    hand_off, spawn_monitored_channel, HandOffError, MatchFiringTally, MatchSetup,
-    MonitoredChannel, RecordingFaultTally, TRANSPORT_NOTICES,
+    hand_off, spawn_monitored_channel, HandOffError, KernelDropTally, KernelDrops,
+    MatchFiringTally, MatchSetup, MonitoredChannel, RecordingFaultTally, TRANSPORT_NOTICES,
 };
 use super::lifecycle::{
     new_instance, new_operation, ClaimWatch, Deadline, Holder, Lane, PendingClaim, Refusal,
@@ -697,6 +697,9 @@ struct ManagedChannel {
     recording_faults: RecordingFaultTally,
     /// Match Rule firings over every run of this Channel (ADR-108).
     match_firings: MatchFiringTally,
+    /// Datagrams the operating system dropped over every run of this
+    /// Channel (ADR-111).
+    kernel_drops: KernelDropTally,
     /// The last status the running pipeline answered, served (restamped) when a
     /// later request times out, so a briefly slow pipeline does not make the
     /// counters jump back to the retained figures. Cleared when a new run
@@ -1077,6 +1080,7 @@ impl Listener {
                 faulted: Arc::new(AtomicBool::new(false)),
                 recording_faults: RecordingFaultTally::default(),
                 match_firings: MatchFiringTally::default(),
+                kernel_drops: KernelDropTally::default(),
                 last_good: Mutex::new(LastGood::default()),
                 serial_control: None,
                 reconnect_state: None,
@@ -1240,6 +1244,16 @@ impl Listener {
             .enumerate()
             .map(|(rank, rule)| (rule.name.clone(), counts.get(rank).copied().unwrap_or(0)))
             .collect()
+    }
+
+    /// Datagrams the operating system dropped on Channel `id` over all its
+    /// runs, and whether a run could not count them (ADR-111). Nothing for
+    /// an unknown id.
+    pub fn kernel_drops(&self, id: ChannelId) -> KernelDrops {
+        self.channels
+            .get(&id)
+            .map(|channel| channel.kernel_drops.get())
+            .unwrap_or_default()
     }
 
     /// Request an on-demand snapshot of a Channel's *small* observable state (§137,
@@ -2823,6 +2837,11 @@ impl Listener {
                     .channels
                     .get(&id)
                     .map(|channel| channel.match_firings.clone())
+                    .unwrap_or_default(),
+                kernel_drops: self
+                    .channels
+                    .get(&id)
+                    .map(|channel| channel.kernel_drops.clone())
                     .unwrap_or_default(),
                 recording_settings: self.recording_settings(config),
                 // ... and the Display settings a `Record { Display | Both }` needs

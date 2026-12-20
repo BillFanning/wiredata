@@ -12,6 +12,18 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-19) — a recording down at the stop, and rule firings, in a CLI run:
+
+- **§3.1 Exit codes.** A recording that was not recording when the run
+  stopped (in a gap, faulted while stopping, or never begun) makes the run
+  degraded (exit 3), as a Channel that was down does, and its summary line
+  says so. Gaps that closed before the stop still leave the code unchanged
+  (ADR-107).
+- **§3.1, §50.2 Rule firings.** The CLI prints no line for each rule firing,
+  and its summary gives each rule's total. A Notify rule that keeps firing
+  writes its first firing at once, then at most one line every 5 minutes with
+  the count, and the rest at the stop (ADR-108).
+
 Revision note (2026-12-18) — console output that goes away:
 
 - **§3.1 Output that goes away.** When writing to standard output or standard

@@ -51,6 +51,9 @@ pub(crate) struct MatchSetup {
     pub(crate) recording_faults: RecordingFaultTally,
     /// The Channel's rule-firing tally, which outlives this run.
     pub(crate) match_firings: MatchFiringTally,
+    /// The Channel's tally of datagrams the operating system dropped, which
+    /// outlives this run.
+    pub(crate) kernel_drops: KernelDropTally,
     pub(crate) recording_settings: Option<RawRecordingSettings>,
     /// Display sibling of `recording_settings` (§50.2/§54): what a match-triggered
     /// `Record { target: Display | Both }` needs to lazily create the `.disp`.
@@ -152,6 +155,38 @@ impl MatchFiringTally {
     }
 }
 
+/// Datagrams the operating system dropped on a Channel's UDP sockets over
+/// every run of the Channel, and whether a run could not count them. Counted
+/// in the pipeline as Linux reports them, so the CLI's summary can give the
+/// total (ADR-111).
+#[derive(Clone, Debug, Default)]
+pub struct KernelDropTally(Arc<std::sync::Mutex<KernelDrops>>);
+
+/// What a [`KernelDropTally`] holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KernelDrops {
+    /// Datagrams dropped, at least: Linux reports drops when the next
+    /// datagram arrives, so the last ones of a run may go uncounted.
+    pub dropped: u64,
+    /// A run of the Channel was on a system that cannot count them.
+    pub uncountable: bool,
+}
+
+impl KernelDropTally {
+    pub(crate) fn add(&self, dropped: u64) {
+        let mut drops = crate::core::sync::lock_recover(&self.0);
+        drops.dropped = drops.dropped.saturating_add(dropped);
+    }
+
+    pub(crate) fn note_uncountable(&self) {
+        crate::core::sync::lock_recover(&self.0).uncountable = true;
+    }
+
+    pub fn get(&self) -> KernelDrops {
+        *crate::core::sync::lock_recover(&self.0)
+    }
+}
+
 impl MatchSetup {
     /// No Match Rules (test-only standalone channels).
     #[cfg(test)]
@@ -160,6 +195,7 @@ impl MatchSetup {
             rules: Vec::new(),
             recording_faults: RecordingFaultTally::default(),
             match_firings: MatchFiringTally::default(),
+            kernel_drops: KernelDropTally::default(),
             recording_settings: None,
             display_recording_settings: None,
             auto_begin_recording: false,
@@ -300,7 +336,8 @@ pub(crate) fn spawn_channel_tasks<R: DataTransportRunner>(
     let mut pipeline = ChannelPipeline::new(channel_id, caps, run)
         .with_event_sender(events)
         .with_recording_fault_tally(match_setup.recording_faults.clone())
-        .with_match_firing_tally(match_setup.match_firings.clone());
+        .with_match_firing_tally(match_setup.match_firings.clone())
+        .with_kernel_drop_tally(match_setup.kernel_drops.clone());
     if let Some(name) = match_setup.channel_name {
         pipeline = pipeline.with_channel_name(name);
     }

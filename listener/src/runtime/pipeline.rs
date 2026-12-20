@@ -104,6 +104,28 @@ struct NotifyLog {
 
 /// "1 more time", "2 more times": a count of firings a Notify line did not
 /// write.
+/// Where this run's lines about datagrams the operating system dropped have
+/// got to (ADR-111): the first rise at once, then at most one line per
+/// [`NOTIFY_LOG_EVERY`] with the count since the last line.
+#[derive(Default)]
+struct KernelDropLog {
+    /// This run's socket count as last reported.
+    seen: u64,
+    /// The count the last line brought the log up to.
+    logged: u64,
+    /// When that line was written; `None` before the first.
+    logged_at: Option<Instant>,
+    /// Whether this run has said that it cannot count them.
+    uncountable_said: bool,
+}
+
+/// `count` datagrams, with `more` between them when given, and the noun
+/// agreeing.
+fn datagrams(count: u64, more: &str) -> String {
+    let noun = if count == 1 { "datagram" } else { "datagrams" };
+    format!("{} {more}{noun}", thousands(count))
+}
+
 fn more_times(count: u64) -> String {
     let times = if count == 1 { "time" } else { "times" };
     format!("{} more {times}", thousands(count))
@@ -362,6 +384,11 @@ pub struct ChannelPipeline {
     /// The Notify lines this run has written, by the rule's place in the
     /// list, for [`NOTIFY_LOG_EVERY`] (ADR-108).
     notify_log: HashMap<usize, NotifyLog>,
+    /// Datagrams the operating system dropped, over every run of the
+    /// Channel, for the CLI's summary (ADR-111).
+    kernel_drops: super::channel::KernelDropTally,
+    /// This run's lines about those drops (ADR-111).
+    kernel_drop_log: KernelDropLog,
     /// Compiled find/trigger rules (§50.2, §165); empty when none are configured.
     match_rules: MatchRuleSet,
     /// Whether this run has already noted a boundary split (§50.2). Only the
@@ -609,6 +636,8 @@ impl ChannelPipeline {
             recording_faults: super::channel::RecordingFaultTally::default(),
             match_firings: super::channel::MatchFiringTally::default(),
             notify_log: HashMap::new(),
+            kernel_drops: super::channel::KernelDropTally::default(),
+            kernel_drop_log: KernelDropLog::default(),
             match_rules: MatchRuleSet::compile(&[]),
             boundary_split_noted: false,
             recent_matches: DropOldestQueue::with_capacity(RECENT_MATCHES_CAP),
@@ -742,6 +771,76 @@ impl ChannelPipeline {
     ) -> Self {
         self.match_firings = tally;
         self
+    }
+
+    /// Count this run's dropped datagrams in the Channel's tally.
+    pub(crate) fn with_kernel_drop_tally(mut self, tally: super::channel::KernelDropTally) -> Self {
+        self.kernel_drops = tally;
+        self
+    }
+
+    /// Note this run's socket drop count, `total`, as Linux reported it at
+    /// `now` (ADR-111): add what is new to the tally, and say so at once the
+    /// first time, then at most once per [`NOTIFY_LOG_EVERY`].
+    fn note_kernel_drops(&mut self, total: u64, now: Instant) {
+        let log = &mut self.kernel_drop_log;
+        let new = total.saturating_sub(log.seen);
+        if new == 0 {
+            return;
+        }
+        log.seen = total;
+        self.kernel_drops.add(new);
+        let line = match log.logged_at {
+            None => format!(
+                "the operating system dropped at least {} on channel {} because its receive \
+                 buffer was full; Listener never received them",
+                datagrams(total, ""),
+                self.channel_name
+            ),
+            Some(at) if now.saturating_duration_since(at) >= NOTIFY_LOG_EVERY => {
+                self.kernel_drop_line(total)
+            }
+            Some(_) => return,
+        };
+        let log = &mut self.kernel_drop_log;
+        log.logged = total;
+        log.logged_at = Some(now);
+        self.diagnostics.record(Diagnostic::warning(line));
+    }
+
+    /// The line for the drops between the last line and `total` (ADR-111).
+    fn kernel_drop_line(&self, total: u64) -> String {
+        format!(
+            "the operating system dropped at least {} on channel {} since the last line \
+             about it, because its receive buffer was full",
+            datagrams(total - self.kernel_drop_log.logged, "more "),
+            self.channel_name
+        )
+    }
+
+    /// At the stop, one line for drops not yet written (ADR-111), so the
+    /// log's counts add up to the run's total.
+    fn flush_kernel_drop_log(&mut self) {
+        let log = &self.kernel_drop_log;
+        if log.seen > log.logged {
+            let line = self.kernel_drop_line(log.seen);
+            self.kernel_drop_log.logged = self.kernel_drop_log.seen;
+            self.diagnostics.record(Diagnostic::warning(line));
+        }
+    }
+
+    /// Say once a run that this system cannot count the datagrams the
+    /// operating system drops, and mark the tally (ADR-111).
+    fn note_kernel_drops_uncountable(&mut self) {
+        if std::mem::replace(&mut self.kernel_drop_log.uncountable_said, true) {
+            return;
+        }
+        self.kernel_drops.note_uncountable();
+        self.diagnostics.record(Diagnostic::event(format!(
+            "Listener cannot count the datagrams the operating system drops on channel {} \
+             on this system",
+            self.channel_name
+        )));
     }
 
     /// Whether a Notify line is due for the rule at `rank` firing at `now`,
@@ -2077,6 +2176,10 @@ impl ChannelPipeline {
                     CounterAvailability::Unsupported,
                     CounterAvailability::Available,
                 );
+                match dropped {
+                    Some(total) => self.note_kernel_drops(total, Instant::now()),
+                    None => self.note_kernel_drops_uncountable(),
+                }
             }
             TransportNotice::UdpArrivalTimestamps {
                 channel_id: _,
@@ -2321,6 +2424,7 @@ impl ChannelPipeline {
                 .record(finalization_incomplete(&self.channel_name, grace));
         }
         self.flush_notify_log();
+        self.flush_kernel_drop_log();
         self.record_event("Channel stopped");
     }
 
@@ -4639,6 +4743,108 @@ mod tests {
             "match rule 'fix' fired 1 more time on channel GPS since the last line about it"
         );
         assert_eq!(p.match_firings.counts(), [5]);
+    }
+
+    /// ADR-111: datagrams the operating system dropped are said at once the
+    /// first time, then at most once per NOTIFY_LOG_EVERY with the count since
+    /// the last line, and the rest at the stop; the Channel's tally adds each
+    /// run's drops. Five minutes passing is stood in for by moving the last
+    /// line's time back.
+    #[tokio::test]
+    async fn dropped_datagrams_are_said_once_then_counted() {
+        let cid = ChannelId::new();
+        let tally = super::super::channel::KernelDropTally::default();
+        tally.add(10);
+        let mut p = pipeline(cid, PipelineCapacities::default())
+            .with_channel_name("GPS")
+            .with_kernel_drop_tally(tally.clone());
+        let lines = |p: &ChannelPipeline| -> Vec<String> {
+            p.diagnostics()
+                .warnings()
+                .map(|w| w.message.clone())
+                .collect()
+        };
+        let drops = |p: &mut ChannelPipeline, total| {
+            p.record_notice(TransportNotice::UdpKernelDrops {
+                channel_id: cid,
+                dropped: Some(total),
+            });
+        };
+
+        drops(&mut p, 0);
+        assert!(lines(&p).is_empty(), "a counter at zero says nothing");
+        drops(&mut p, 1204);
+        drops(&mut p, 1300);
+        assert_eq!(
+            lines(&p),
+            [
+                "the operating system dropped at least 1,204 datagrams on channel GPS because its \
+              receive buffer was full; Listener never received them"
+            ]
+        );
+
+        let log = &mut p.kernel_drop_log;
+        log.logged_at = log
+            .logged_at
+            .and_then(|at| at.checked_sub(NOTIFY_LOG_EVERY));
+        drops(&mut p, 1400);
+        drops(&mut p, 1401);
+        assert_eq!(
+            lines(&p)[1],
+            "the operating system dropped at least 196 more datagrams on channel GPS since the \
+             last line about it, because its receive buffer was full"
+        );
+        assert_eq!(lines(&p).len(), 2, "the next rise is only counted");
+
+        p.finish().await;
+        assert_eq!(
+            lines(&p)[2],
+            "the operating system dropped at least 1 more datagram on channel GPS since the \
+             last line about it, because its receive buffer was full"
+        );
+        assert_eq!(
+            tally.get(),
+            super::super::channel::KernelDrops {
+                dropped: 10 + 1401,
+                uncountable: false
+            }
+        );
+    }
+
+    /// ADR-111: a system that cannot count dropped datagrams says so once a
+    /// run, as an event, and marks the Channel's tally.
+    #[test]
+    fn a_system_that_cannot_count_drops_says_so_once() {
+        let cid = ChannelId::new();
+        let tally = super::super::channel::KernelDropTally::default();
+        let mut p = pipeline(cid, PipelineCapacities::default())
+            .with_channel_name("GPS")
+            .with_kernel_drop_tally(tally.clone());
+        for _ in 0..2 {
+            p.record_notice(TransportNotice::UdpKernelDrops {
+                channel_id: cid,
+                dropped: None,
+            });
+        }
+        let log = p.diagnostics();
+        let said: Vec<_> = log
+            .events()
+            .chain(log.warnings())
+            .chain(log.errors())
+            .filter(|d| d.message.contains("cannot count"))
+            .map(|d| (d.severity, d.message.clone()))
+            .collect();
+        assert_eq!(
+            said,
+            [(
+                crate::diagnostics::DiagnosticSeverity::Event,
+                "Listener cannot count the datagrams the operating system drops on channel GPS \
+                 on this system"
+                    .to_owned()
+            )]
+        );
+        assert!(tally.get().uncountable);
+        assert_eq!(tally.get().dropped, 0);
     }
 
     /// ADR-077: where a UDP channel's arrival times come from differs by

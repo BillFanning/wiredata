@@ -185,6 +185,27 @@ fn firing_note(firings: &[(String, u64)]) -> String {
     note
 }
 
+/// The summary's note on datagrams the operating system dropped before
+/// Listener could read them (ADR-111): how many, or that this system cannot
+/// count them; empty when none were counted.
+fn drop_note(drops: crate::runtime::channel::KernelDrops) -> String {
+    if drops.dropped > 0 {
+        let noun = if drops.dropped == 1 {
+            "datagram"
+        } else {
+            "datagrams"
+        };
+        format!(
+            "; the operating system dropped at least {} {noun}",
+            thousands(drops.dropped)
+        )
+    } else if drops.uncountable {
+        "; datagrams the operating system dropped can't be counted on this system".to_owned()
+    } else {
+        String::new()
+    }
+}
+
 /// Headless CLI entry point: build a Tokio runtime and run the event loop over the
 /// already-parsed arguments (§3). The GUI path is dispatched in [`crate::run`].
 pub fn run(cli: Cli) -> Result<ExitCode> {
@@ -464,12 +485,15 @@ async fn run_cli(
         recording_down |= down.contains(&true);
         let note = recording_note(listener.recording_faults(id), down);
         let fired = firing_note(&listener.match_firings(id));
+        let dropped = drop_note(listener.kernel_drops(id));
         let evidence = if listener.incomplete_recording_evidence(id) {
             "; incomplete_recording_evidence=true"
         } else {
             ""
         };
-        closing.push(Closing::Out(format!("  {line}{note}{fired}{evidence}")));
+        closing.push(Closing::Out(format!(
+            "  {line}{note}{dropped}{fired}{evidence}"
+        )));
     }
     let lost = event_log.lost_entries();
     if lost > 0 {
@@ -1189,6 +1213,35 @@ mod tests {
         assert_eq!(
             recording_note([0, 0], [true, false]),
             "; Raw recording: it was not recording at the stop (see the event log)"
+        );
+    }
+
+    /// ADR-111: the summary gives the datagrams the operating system
+    /// dropped, or says this system cannot count them.
+    #[test]
+    fn the_summary_says_what_the_operating_system_dropped() {
+        use crate::runtime::channel::KernelDrops;
+        assert_eq!(drop_note(KernelDrops::default()), "");
+        assert_eq!(
+            drop_note(KernelDrops {
+                dropped: 98_939,
+                uncountable: false
+            }),
+            "; the operating system dropped at least 98,939 datagrams"
+        );
+        assert_eq!(
+            drop_note(KernelDrops {
+                dropped: 1,
+                uncountable: false
+            }),
+            "; the operating system dropped at least 1 datagram"
+        );
+        assert_eq!(
+            drop_note(KernelDrops {
+                dropped: 0,
+                uncountable: true
+            }),
+            "; datagrams the operating system dropped can't be counted on this system"
         );
     }
 

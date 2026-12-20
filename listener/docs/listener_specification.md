@@ -1,21 +1,21 @@
-# Listener Specification v2.7.15
+# Listener Specification v2.7.16
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-12-19) — a recording down at the stop, and rule firings, in a CLI run:
+Revision note (2026-12-20) — data lost without a word:
 
-- **§3.1 Exit codes.** A recording that was not recording when the run
-  stopped (in a gap, faulted while stopping, or never begun) makes the run
-  degraded (exit 3), as a Channel that was down does, and its summary line
-  says so. Gaps that closed before the stop still leave the code unchanged
-  (ADR-107).
-- **§3.1, §50.2 Rule firings.** The CLI prints no line for each rule firing,
-  and its summary gives each rule's total. A Notify rule that keeps firing
-  writes its first firing at once, then at most one line every 5 minutes with
-  the count, and the rest at the stop (ADR-108).
+- **§56.1 A deleted recording file.** A recording whose file is deleted while
+  it is open fails its next write, on Linux and Windows alike, and so goes
+  into a gap and retries in a new file. Before this, writes went on into a
+  file no one could reach, and the run said nothing (ADR-110).
+- **§3.1, §101 Datagrams the operating system dropped.** On Linux the event
+  log says so when the count first rises, then at most once every 5 minutes
+  with the count, and the rest at the stop. The CLI summary gives each
+  Channel's total, or says the system cannot count them. The exit code is
+  unchanged (ADR-111).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -93,8 +93,8 @@ ADR-046:
 - **Warn loudly.** A WARNING banner on stderr, not hidden by `--quiet`, names each
   Channel that did not start and why. A reminder repeats every 5 minutes while a
   Channel is down, a line reports each recovery, and a final summary names every
-  Channel's outcome, every recording gap (§56.1) and how many times each Match
-  Rule fired.
+  Channel's outcome, every recording gap (§56.1), the datagrams the operating
+  system dropped (§101), and how many times each Match Rule fired.
 - **No line for each rule firing** (ADR-108). A rule can fire many times a
   second, so the CLI prints nothing when one fires. A Notify rule's line
   reaches the console and the event log at most once every 5 minutes (§50.2),
@@ -1333,6 +1333,12 @@ only offers items through a bounded, non-blocking handoff.
   entries and annotations are excluded. A partial write or a successful raw
   write followed by an index failure makes the attempted item uncertain. A
   failed annotation before payload dispatch leaves that payload discarded.
+- **A deleted file is a failed write** (ADR-110). Each write checks that the
+  file still has a name. A write that lands in a file deleted while it was open
+  fails, so every byte written after the deletion is uncertain and the
+  recording goes into a gap. What the file held before is gone with it. A
+  file system that cannot say, or says a file just opened has no name, is not
+  checked.
 - **A gap is an episode of unresolved continuity.** Overflow, write/open failure,
   missing destination or low disk space starts one episode. Further failures
   add detail with their own cause and can move its start to an earlier stream
@@ -2487,6 +2493,14 @@ Listener shall report detectable data loss. Linux UDP uses the socket's cumulati
 `SO_RXQ_OVFL` ancillary counter when available. Other platforms expose the counter as
 unsupported, not zero; Listener does not infer a per-socket count from host-wide
 statistics.
+
+The count reaches the event log as well as the diagnostics panel (ADR-111). The first
+rise is a warning at once; later rises are counted, and a warning at most once every
+5 minutes gives the count since the last one; the stop writes what is left. The count is
+a lower bound: Linux reports drops with the next datagram, so the last of a run may go
+uncounted. A Channel on a system that cannot count them says so once a run. The CLI
+summary gives each Channel's total over all its runs, or says the system cannot count
+them. Neither changes the exit code: like a recording gap that closed, the loss is past.
 
 Serial cannot know the byte count lost by an adapter or driver overrun. Each
 successfully opened Serial run therefore owns one reader-maintained authoritative

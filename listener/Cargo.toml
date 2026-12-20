@@ -107,11 +107,13 @@ dirs = { workspace = true }                           # event log folder (§118)
 # app so the headless CLI works when run from a terminal, and the GUI path detaches
 # the console (FreeConsole) so a double-click doesn't leave an empty console window.
 # WinSock: SO_EXCLUSIVEADDRUSE on a UDP port that is not shared (ADR-079).
+# FileSystem: whether an open recording file was deleted (ADR-110).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinSock",
+    "Win32_Storage_FileSystem",
     "Win32_System_Console",
 ] }
 

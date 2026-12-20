@@ -4076,6 +4076,67 @@ module or any other, are kept.
 **Boundary:** As in talker ADR-094: the list holds only warnings known to say
 nothing is wrong, each with its reason.
 
+## ADR-110 — A recording file deleted while open fails its next write
+
+**Status:** Accepted 2026-12-20. Amends §56.1.
+
+**Context:** Deleting a recording's folder or file while Listener writes to it
+removes only the name, on Linux and, with the sharing Rust's standard library
+asks for, on Windows too. The open handle keeps taking writes, into a file no
+one can reach, until the next rotation. A test on the Pi lost everything after
+the deletion; the summary said "ran throughout" and the exit code was 0. The
+free-space check noticed only a deleted folder, as a warning that it could
+not check.
+
+**Decision:** Each write to a recording file (`.raw`, `.raw.idx`, `.disp`)
+then asks whether the file still has a name: on Unix its link count, on
+Windows its link count and whether a delete is pending. A file with none fails
+the write, and the existing write-failure path does the rest: a gap, bytes
+uncertain, a retry in a new file, and exit 3 if it is still down at the stop
+(ADR-107). The check follows the write, so every byte that landed in the
+deleted file is in a write that failed.
+
+**Boundary:** A file system that cannot say, or says a file just opened has
+no name, is not checked, so it cannot make every write fail. A check that
+errors later is no reason to fail the write. A file moved or renamed keeps a
+name and is not a fault: what is written still reaches it. What the file held
+before the deletion is gone with it, and Listener does not try to say how
+much.
+
+**Alternatives:** The free-space check could compare the path with the open
+file. It runs every few seconds, so writes between would be confirmed and
+lost. It would also need a way to fault a recording from outside its worker,
+and ADR-093 gives the worker alone the writer.
+
+**Consequences:** One metadata call per buffered write, at most one per 8 KiB.
+
+## ADR-111 — Datagrams the operating system dropped are logged and summed
+
+**Status:** Accepted 2026-12-20. Amends §101 and the CLI summary in §3.1.
+
+**Context:** Linux counts the datagrams it drops when a socket's receive
+buffer is full, and Listener read the count, but only the diagnostics panel
+showed it. A CLI run on the Pi lost 98,939 of 386,235 datagrams to a small
+receive buffer and said nothing, against §101's "shall report detectable data
+loss". Windows and macOS cannot count them, and a CLI run there did not say
+so either.
+
+**Decision:** On Linux the pipeline adds each rise to a tally that outlives
+the run, like the rule-firing tally (ADR-108). The first rise is a warning at
+once. Later rises are counted, and a warning at most once every 5 minutes
+gives the count since the last line; the stop writes what is left. On a
+system that cannot count them the event log says so once a run. The CLI
+summary gives each Channel's total, or says the system cannot count them.
+
+**Boundary:** The exit code is unchanged. Like a recording gap that closed
+before the stop (ADR-107), the loss is past and the run recovered from it.
+The count is a lower bound: Linux reports drops with the next datagram that
+arrives, so the last of a run may go uncounted, and the summary says "at
+least".
+
+**Consequences:** A burst that overruns the buffer costs one line, not one
+per datagram, and a weeks-long run's summary says what it lost.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_

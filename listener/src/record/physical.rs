@@ -269,7 +269,7 @@ pub(crate) async fn open(
     keep: &Keep,
 ) -> Result<PhysicalFile, RecordError> {
     let path: PathBuf = path.to_path_buf();
-    let (file, len) = run(keep, move |keep| {
+    let (file, len, watch_names) = run(keep, move |keep| {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true);
         match policy {
@@ -279,7 +279,8 @@ pub(crate) async fn open(
         };
         let file = opts.open(&path)?;
         let len = file.metadata()?.len();
-        Ok((Handle::new(file, keep), len))
+        let watch_names = watch_names(&file);
+        Ok((Handle::new(file, keep), len, watch_names))
     })
     .await?;
     Ok(PhysicalFile {
@@ -288,6 +289,7 @@ pub(crate) async fn open(
         len,
         keep: keep.clone(),
         pending: None,
+        watch_names,
     })
 }
 
@@ -302,7 +304,7 @@ pub(crate) async fn open_sidecar(
 ) -> Result<(PhysicalFile, bool), RecordError> {
     let path: PathBuf = path.to_path_buf();
     let append = policy == OverwritePolicy::AppendIfExists;
-    let (file, len, created) = run(keep, move |keep| {
+    let (file, len, created, watch_names) = run(keep, move |keep| {
         let mut new = std::fs::OpenOptions::new();
         new.write(true).append(append).create_new(true);
         let (file, created) = match new.open(&path) {
@@ -320,7 +322,8 @@ pub(crate) async fn open_sidecar(
             Err(error) => return Err(error.into()),
         };
         let len = file.metadata()?.len();
-        Ok((Handle::new(file, keep), len, created))
+        let watch_names = watch_names(&file);
+        Ok((Handle::new(file, keep), len, created, watch_names))
     })
     .await?;
     Ok((
@@ -330,6 +333,7 @@ pub(crate) async fn open_sidecar(
             len,
             keep: keep.clone(),
             pending: None,
+            watch_names,
         },
         created,
     ))
@@ -368,6 +372,55 @@ pub(crate) struct PhysicalFile {
     /// The write in flight, kept until it has returned: one whose waiter
     /// was cancelled is still settled before the next is started.
     pending: Option<tokio::task::JoinHandle<Result<(), RecordError>>>,
+    /// Whether each write checks that the file still has a name, so bytes
+    /// written after it was deleted fail rather than vanish (ADR-110).
+    watch_names: bool,
+}
+
+/// Whether to watch an opened `file` for deletion (ADR-110). A file system
+/// that cannot say, or says a file just opened has no name, is not watched,
+/// so it cannot make every write fail.
+fn watch_names(file: &std::fs::File) -> bool {
+    has_name(file).unwrap_or(false)
+}
+
+/// Whether the open `file` still has a name, so what is written to it can be
+/// read back (ADR-110). Unix counts its links; Windows also reports a
+/// delete in progress.
+#[cfg(unix)]
+fn has_name(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink() > 0)
+}
+
+#[cfg(windows)]
+fn has_name(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileStandardInfo, GetFileInformationByHandleEx, FILE_STANDARD_INFO,
+    };
+    let mut info = std::mem::MaybeUninit::<FILE_STANDARD_INFO>::zeroed();
+    // SAFETY: `file` owns a valid handle for the call, and `info` is
+    // writable for exactly the size passed.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so it filled `info`.
+    let info = unsafe { info.assume_init() };
+    Ok(info.NumberOfLinks > 0 && info.DeletePending == 0)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn has_name(_: &std::fs::File) -> std::io::Result<bool> {
+    Err(std::io::Error::other("no way to ask on this system"))
 }
 
 impl PhysicalFile {
@@ -422,9 +475,20 @@ impl PhysicalFile {
     async fn write(&mut self, bytes: Vec<u8>) -> Result<(), RecordError> {
         self.settle().await?;
         let file = Arc::clone(&self.file);
+        let watch_names = self.watch_names;
         self.pending = Some(
             spawn(&self.keep, move |_| {
-                file.file().write_all(&bytes)?;
+                let mut file = file.file();
+                file.write_all(&bytes)?;
+                // Checked after each write, so every byte that landed in a
+                // deleted file is in a write that failed (ADR-110). A check
+                // that cannot answer is no reason to fail the write.
+                if watch_names && has_name(file).ok() == Some(false) {
+                    return Err(std::io::Error::other(
+                        "the file was deleted while it was being recorded",
+                    )
+                    .into());
+                }
                 Ok(())
             })
             .await,
@@ -909,6 +973,28 @@ mod tests {
             "gathering never passes the buffer"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A recording file deleted while it is open still takes writes, on
+    /// Linux and on Windows alike, into a file no one can reach: the first
+    /// write after the deletion fails instead (ADR-110).
+    #[tokio::test]
+    async fn a_write_after_the_file_was_deleted_fails() {
+        let path = temp("deleted");
+        let keep = Keep::for_test();
+        let mut file = open(&path, OverwritePolicy::Overwrite, &keep)
+            .await
+            .unwrap();
+        assert!(file.watch_names, "a file just opened has a name");
+        file.write_all(b"kept").await.unwrap();
+        file.flush().await.unwrap();
+        std::fs::remove_file(&path).expect("an open recording can be deleted");
+        file.write_all(b"lost").await.unwrap();
+        let flushed = file.flush().await;
+        assert!(
+            matches!(&flushed, Err(RecordError::Io(e)) if e.to_string().contains("deleted")),
+            "the write after the deletion fails: {flushed:?}"
+        );
     }
 
     #[tokio::test]
