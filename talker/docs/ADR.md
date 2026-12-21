@@ -3863,6 +3863,20 @@ A successful save can persist the earlier snapshot without clearing newer
 edits. Shutdown does not join an unresponsive filesystem worker. The native
 file chooser remains modal.
 
+## ADR-099 — Standard output echo belongs to the headless CLI
+
+**Status:** Accepted 2026-12-21. Clarifies §§3.1, 5.7 and 5.8.
+
+**Decision.** The GUI samples payloads to bound display work. Headless echo
+requests a sample for every successful send and accounts for output loss.
+The launcher rejects explicit echo options with GUI mode during parsing.
+The implicit default format leaves a normal GUI launch valid.
+
+**Reason.** Silently accepting a request for stdout echo can leave an
+operator with an empty capture despite successful sends. Keeping the
+conflict at the launcher preserves headless formatting and logging behavior
+and leaves GUI sampling independent of stdout.
+
 ## Open questions
 
 The following decisions are deferred until the relevant module is written. They are recorded here so they are not forgotten and so the eventual decision (in a future ADR or commit) can reference the context.

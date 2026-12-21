@@ -35,13 +35,15 @@ struct TopArgs {
     #[arg(
         short = 'g',
         long,
+        conflicts_with_all = ["echo", "echo_format", "no_tag"],
         help = "Launch the graphical interface instead of the headless CLI runner.",
         long_help = "Launch the graphical interface instead of the headless CLI \
-                     runner. With `--gui` and no profile flag, the GUI opens to the \
-                     last loaded profile (if any) or an empty editor. `--profile` / \
+                     runner. Without a profile the GUI opens an empty editor. \
+                     `--profile` / \
                      `--profile-path` are honoured, with `--profile-dir`, and the \
-                     named profile is loaded on startup. All other CLI flags (echo, \
-                     log-file, quiet) only affect the headless mode."
+                     named profile is loaded on startup. Remove --gui to use \
+                     --echo, --echo-format or --no-tag. The --log-file and \
+                     --quiet options only affect the headless mode."
     )]
     gui: bool,
 
@@ -98,6 +100,75 @@ fn main() {
         Err(e) => {
             console::print(Stream::Err, format_args!("\nerror: {e:#}"));
             std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn gui_rejects_explicit_echo_options_before_startup() {
+        for (args, flag) in [
+            (&["--gui", "--echo"][..], "--echo"),
+            (&["-e", "-g"], "--echo"),
+            (&["--gui", "--echo-format", "hex"], "--echo-format"),
+            (&["--echo-format=rendered", "--gui"], "--echo-format"),
+            (&["--gui", "--no-tag"], "--no-tag"),
+        ] {
+            let err = TopArgs::try_parse_from(
+                ["talker", "--profile-path", "absent.toml"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("accepted {args:?}"));
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+            let message = err.to_string();
+            assert!(
+                message.contains("--gui") && message.contains(flag),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn implicit_format_allows_gui_and_echo_stays_available_headless() {
+        for args in [&["--gui"][..], &["-g", "--profile", "gps"]] {
+            let parsed =
+                TopArgs::try_parse_from(["talker"].into_iter().chain(args.iter().copied()))
+                    .unwrap();
+            assert!(parsed.gui && !parsed.cli.echo);
+        }
+        for format in ["rendered", "raw", "hex"] {
+            let parsed = TopArgs::try_parse_from([
+                "talker",
+                "--profile",
+                "gps",
+                "--quiet",
+                "-e",
+                "--no-tag",
+                "--echo-format",
+                format,
+            ])
+            .unwrap();
+            assert!(!parsed.gui && parsed.cli.echo && parsed.cli.quiet && parsed.cli.no_tag);
+        }
+    }
+
+    #[test]
+    fn both_help_views_identify_the_three_cli_only_echo_options() {
+        let command = TopArgs::command();
+        for option in ["echo", "echo-format", "no-tag"] {
+            let arg = command
+                .get_arguments()
+                .find(|a| a.get_long() == Some(option))
+                .unwrap();
+            for help in [arg.get_help(), arg.get_long_help()] {
+                assert!(help.unwrap().to_string().contains("CLI only"), "--{option}");
+            }
         }
     }
 }

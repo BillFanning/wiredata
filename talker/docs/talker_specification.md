@@ -184,11 +184,14 @@ The CLI uses structured argument parsing (`clap`). All features available in the
 - Selecting channel type and parameters
 - Selecting message format, encoding, and data
 - Loading profiles (single or multi-channel)
-- Enabling stdout echo
+- Enabling stdout echo in headless mode only (§5.8)
 - Selecting log destinations (stdout, file, or both)
 - Real-time parameter adjustment is not applicable in CLI mode; parameters are set at launch
 
-A `--gui` flag launches the GUI from the CLI.
+The `--gui` flag (short form `-g`) launches the graphical editor. Combining
+it with `--echo` (`-e`), an explicit `--echo-format` or `--no-tag` is an
+argument error. Talker names the conflicting options and exits with code 2
+before loading a profile, opening a window or starting any channel.
 
 #### Multi-Channel in CLI Mode
 
@@ -248,7 +251,7 @@ nobody watches the terminal:
   |---|---|
   | 0 | Healthy, or every outage recovered (the summary lists them) |
   | 1 | Internal error |
-  | 2 | Invalid profile, nothing could start, or `--require-all` failed |
+  | 2 | Invalid arguments, invalid profile, nothing could start, or `--require-all` failed |
   | 3 | Degraded: a channel never started, or it was down at shutdown |
   | 4 | Shutdown did not finish within its time limit |
 
@@ -837,7 +840,7 @@ open with the new interval (§3.2). A change that takes effect at once:
 
 ### 5.7 Data Display Pane
 
-Each channel includes a real-time display pane showing outgoing data as it is sent. The view is configurable between:
+Each GUI channel includes a display pane showing samples of outgoing data. Sampling limits display traffic without changing the send schedule. The view is configurable between:
 
 - **Hex** — each byte shown as two uppercase hex digits (e.g., `0D 0A`)
 - **ASCII** — printable characters shown as-is; control characters rendered as replacement symbols
@@ -898,7 +901,12 @@ Display panes are available in the GUI only. In CLI mode, stdout echo (Section 5
 
 ### 5.8 Standard Output Echo
 
-Output data is optionally echoed to stdout. This is toggled by the user and is available in both CLI and GUI modes.
+In headless mode, `--echo` writes outgoing payloads to stdout even when
+`--quiet` suppresses log output. Choose `rendered` (the default), `raw` or
+`hex` with `--echo-format`. Use `--no-tag` to omit the channel prefix.
+Without `--echo`, these formatting options have no effect in headless mode.
+The GUI uses the sampled display pane (§5.7). It rejects all three echo
+options, including an explicitly supplied default format (ADR-099).
 
 Echo asks for every send, which is a sample interval of zero: every successful
 send is sampled. The rule that skips repeats of one message so that others get

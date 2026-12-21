@@ -110,8 +110,8 @@ pub struct Args {
     #[arg(
         short = 'e',
         long,
-        help = "Echo each sent message to stdout, tagged with its channel index.",
-        long_help = "Echo each sent message to stdout, tagged with its channel \
+        help = "CLI only. Echo each sent message to stdout, tagged with its channel index.",
+        long_help = "CLI only. Echo each sent message to stdout, tagged with its channel \
                      index. Format defaults to `rendered` (UTF-8 with Latin-1 \
                      fallback — most readable for NMEA / ASCII); override with \
                      `--echo-format raw` or `--echo-format hex`. Each line is \
@@ -124,8 +124,8 @@ pub struct Args {
         long,
         value_name = "FORMAT",
         default_value = "rendered",
-        help = "How `--echo` renders each message (rendered|raw|hex).",
-        long_help = "How `--echo` renders each message (rendered|raw|hex). \
+        help = "CLI only. How `--echo` renders each message (rendered|raw|hex).",
+        long_help = "CLI only. How `--echo` renders each message (rendered|raw|hex). \
                      `rendered` decodes bytes as UTF-8 with Latin-1 fallback so \
                      every byte has a glyph (matches the GUI's Rendered display \
                      mode). `raw` shows printable ASCII as-is and non-printable \
@@ -138,8 +138,8 @@ pub struct Args {
 
     #[arg(
         long,
-        help = "Drop the `chN: ` channel-index prefix from --echo output.",
-        long_help = "Drop the `chN: ` channel-index prefix from --echo output. \
+        help = "CLI only. Drop the `chN: ` channel-index prefix from --echo output.",
+        long_help = "CLI only. Drop the `chN: ` channel-index prefix from --echo output. \
                      Default is to include the prefix so a multi-channel stream \
                      can be filtered with `grep ch3:`. With a single channel, or \
                      when piping into a tool that expects raw payload lines, \
