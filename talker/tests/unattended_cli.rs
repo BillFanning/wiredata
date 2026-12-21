@@ -141,3 +141,49 @@ fn a_run_where_every_channel_sends_exits_0() {
     assert!(stderr.contains("[Sends] ran throughout; sent"), "{stderr}");
     assert_eq!(code, Some(0), "{stderr}");
 }
+
+#[test]
+fn each_unix_signal_names_the_reason_while_sending() {
+    for (signal, expected) in [("-INT", "Ctrl-C"), ("-TERM", "SIGTERM"), ("-HUP", "SIGHUP")] {
+        let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sink.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let path = profile(&sending_to(&sink));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_talker"))
+            .arg("--profile-path")
+            .arg(&path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut byte = [0];
+        let received = sink.recv_from(&mut byte);
+        let signalled = received.is_ok()
+            && Command::new("kill")
+                .args([signal, &child.id().to_string()])
+                .status()
+                .is_ok_and(|s| s.success());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while signalled && child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if child.try_wait().unwrap().is_none() {
+            let _ = child.kill();
+        }
+        let output = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_file(path);
+        assert_eq!(received.unwrap().0, 1);
+        assert_eq!(byte, [0x41]);
+        let log = String::from_utf8_lossy(&output.stdout);
+        let summary = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            signalled && output.status.success(),
+            "{signal}: {log} {summary}"
+        );
+        assert!(log.contains(&format!("stopping ({expected})")), "{log}");
+        assert!(
+            summary.contains("[Sends] ran throughout; sent"),
+            "{summary}"
+        );
+    }
+}

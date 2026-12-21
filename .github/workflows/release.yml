@@ -70,7 +70,10 @@ jobs:
           for bin in talker talker-gui listener listener-gui linemon; do
             cp "target/release/${bin}${{ matrix.ext }}" "$name/"
           done
-          cp README.md LICENSE-* "$name/"
+          cp LICENSE-* "$name/"
+          cp .github/package-README.md "$name/README.md"
+          mkdir "$name/profiles"
+          cp talker/profiles/profile.example.toml "$name/profiles/"
           if [ "$RUNNER_OS" = "Windows" ]; then
             7z a "$name.zip" "$name" > /dev/null
             echo "file=$name.zip" >> "$GITHUB_OUTPUT"
@@ -78,6 +81,19 @@ jobs:
             tar -czf "$name.tar.gz" "$name"
             echo "file=$name.tar.gz" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Check extracted release and example profile
+        shell: bash
+        run: |
+          cargo test --locked -p talker --lib sample_profile_toml_loads
+          mkdir extracted
+          archive="${{ steps.pack.outputs.file }}"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z x "$archive" -oextracted > /dev/null
+          else
+            tar -xzf "$archive" -C extracted
+          fi
+          node .github/verify-package.mjs "extracted/wiredata-${GITHUB_REF_NAME}-${{ matrix.target }}"
 
       - uses: actions/upload-artifact@v7
         with:

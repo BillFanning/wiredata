@@ -3848,6 +3848,21 @@ Exit 4 indicates an incomplete stop. A blocked output may lose diagnostics.
 Confirmation means the driver accepted a write. Physical levels require a
 separate measurement.
 
+## ADR-97 — Echo delivery and profile operations
+
+**Status:** Accepted 2026-12-21.
+
+With echo enabled each successful send requests a sample. Ordered counters
+and received samples identify missing payloads per channel. A separate
+writer accounts for completed lines, queue refusals and unconfirmed lines.
+A shutdown deadline cannot establish that outstanding lines were written.
+
+A single worker performs profile I/O. Only the latest replacement load waits
+and busy saves are refused visibly. Editing invalidates an older completion.
+A successful save can persist the earlier snapshot without clearing newer
+edits. Shutdown does not join an unresponsive filesystem worker. The native
+file chooser remains modal.
+
 ## Open questions
 
 The following decisions are deferred until the relevant module is written. They are recorded here so they are not forgotten and so the eventual decision (in a future ADR or commit) can reference the context.

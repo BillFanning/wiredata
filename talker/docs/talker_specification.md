@@ -534,6 +534,11 @@ replacement.
 
 GUI state and profile data are stored separately and serve different purposes:
 
+- **Profile operations.** File operations run in the background, with one
+  active operation and at most one replacement load. A newer edit prevents
+  stale results from replacing the workspace or marking it saved. Retry
+  refused operations after the current one finishes. Wait for a successful
+  save before exiting. The native file chooser is modal.
 - **Profiles** (channel config, message config, checksum settings) are TOML files shared between CLI and GUI. They live in the profile folder (§8.2) and are the primary unit of saved work. The Load and Save As dialogs open beside the open profile, or in the profile folder when none is open, making the folder on first save; they accept a profile in any folder.
 - **GUI state** explicitly stores theme and the current/recent profile paths;
   egui's own presentation memory restores zoom. It uses `eframe`'s persistence
@@ -898,6 +903,10 @@ Output data is optionally echoed to stdout. This is toggled by the user and is a
 Echo asks for every send, which is a sample interval of zero: every successful
 send is sampled. The rule that skips repeats of one message so that others get
 a turn applies only when a sample interval is set.
+
+In CLI mode, the summary distinguishes missing payload samples per channel
+from lines written to stdout, refused by its queue or left unconfirmed when
+the writer stops or times out. Dropped statistics do not count as lost echo.
 
 In CLI mode, a failed write to stdout ends the echo for the rest of the run.
 The warning for lost output (Unattended Operation) says so; sending goes on.

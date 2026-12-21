@@ -659,8 +659,16 @@ impl AppState {
                     };
                 }
             }
-            UiUpdate::ResumeChecked(_, Err(why)) => self.resume = ResumeState::Refused(why),
-            UiUpdate::Resumed(name, at) => self.resume = ResumeState::Resumed(name, at),
+            UiUpdate::ResumeChecked(_, Err(why)) => {
+                if matches!(self.resume, ResumeState::Checking | ResumeState::Resuming) {
+                    self.refuse_resume(why);
+                }
+            }
+            UiUpdate::Resumed(name, at) => {
+                if self.resume == ResumeState::Resuming {
+                    self.resume = ResumeState::Resumed(name, at);
+                }
+            }
             UiUpdate::LocalAddresses(Ok(listed)) => {
                 self.local_addresses = LocalAddresses::Listed(listed);
             }
@@ -668,6 +676,10 @@ impl AppState {
                 self.local_addresses = LocalAddresses::Failed(why);
             }
             UiUpdate::ProfileNew => self.clear_workspace_status(),
+            UiUpdate::ProfileError(message) if self.resume == ResumeState::Resuming => {
+                self.refuse_resume(message.clone());
+                self.workspace_status = Some(message);
+            }
             UiUpdate::WorkspaceNotice(message) | UiUpdate::ProfileError(message) => {
                 self.workspace_status = Some(message);
             }
@@ -688,6 +700,10 @@ impl AppState {
     /// Start checking the registered profile at launch.
     pub fn start_resume_check(&mut self) {
         self.resume = ResumeState::Checking;
+    }
+
+    pub(super) fn refuse_resume(&mut self, why: String) {
+        self.resume = ResumeState::Refused(why);
     }
 
     /// Cancel a resume before it happens, or dismiss its outcome.
@@ -1358,6 +1374,21 @@ mod tests {
         assert_eq!(state.resume(), &ResumeState::Idle);
     }
 
+    #[test]
+    fn s6_a_replaced_resume_settles_and_ignores_late_success() {
+        let mut state = AppState::default();
+        state.start_resume_check();
+        state.apply(UiUpdate::ResumeChecked("profile".into(), Ok("test".into())));
+        state
+            .resume_due(std::time::Instant::now() + RESUME_COUNTDOWN)
+            .unwrap();
+        state.apply(UiUpdate::ProfileError("replaced".into()));
+        state.apply(UiUpdate::Resumed(
+            "old".into(),
+            std::time::SystemTime::now(),
+        ));
+        assert_eq!(state.resume(), &ResumeState::Refused("replaced".into()));
+    }
     #[test]
     fn a_refused_resume_says_why() {
         let mut state = AppState::default();

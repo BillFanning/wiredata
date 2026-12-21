@@ -61,7 +61,12 @@ operator would (Ctrl-C on Windows, SIGTERM on Linux), then checks. Its output
 folder holds:
 
 - `summary.txt`: the verdicts.
-- `verify.txt`: per Channel, records, files and gaps, or the first findings.
+- `verify.txt`: per Channel, records, files and gaps, or the first 20 findings
+  and the total. Raw verification reads a 64 KiB buffer and stores one sort
+  key per segment. Run on closed recordings. Excessive evidence fails the
+  check, including more than 65,536 unresolved intervals, over 1 MiB per
+  log line or over 16 MiB per manifest, recovery file or retained log summary.
+  The verifier is a separate process from the Listener memory measurements.
 - `memory.csv`: the memory samples.
 - `gen.txt`: what was sent. Each run needs a new output directory and
   destinations free of earlier soak recordings. Both runners invoke

@@ -159,6 +159,10 @@ fn unexpected_end(cause: impl std::fmt::Display) -> TransportOutcome {
 /// Tokio task. `run` consumes the runner, so transports are dispatched by
 /// value (e.g. via an enum), not as `dyn` trait objects.
 pub trait DataTransportRunner {
+    /// The cumulative loss counter of this socket, independent of advisory notices.
+    fn socket_drops(&self) -> Option<udp::SocketDrops> {
+        None
+    }
     fn run(self, out: Sender<ReceivedData>, cancel: CancellationToken) -> TransportJoinHandle;
 }
 

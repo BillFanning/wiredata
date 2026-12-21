@@ -338,6 +338,9 @@ pub(crate) fn spawn_channel_tasks<R: DataTransportRunner>(
         .with_recording_fault_tally(match_setup.recording_faults.clone())
         .with_match_firing_tally(match_setup.match_firings.clone())
         .with_kernel_drop_tally(match_setup.kernel_drops.clone());
+    if let Some(counter) = runner.socket_drops() {
+        pipeline.watch_socket_drops(counter);
+    }
     if let Some(name) = match_setup.channel_name {
         pipeline = pipeline.with_channel_name(name);
     }

@@ -41,6 +41,8 @@ jobs:
 
       # Release, as a long run is: a debug build's timing says little about
       # sustained rates.
+      - name: Exercise integrated recording partitions
+        run: cargo test --locked --release -p listener --lib integrated_partition
       - name: Soak tests
         run: cargo test --workspace --release -- --ignored
 

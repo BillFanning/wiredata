@@ -6,6 +6,19 @@ use std::{
 
 use talker::core::logging::{self, FileLogConfig, FileLogState, LogLevel, LoggingConfig, Rotation};
 
+// A decorative write before stop handling can block forever on an
+// already-full pipe, even if no channel is going to send anything.
+#[test]
+fn redirected_echo_does_not_write_before_admission() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_talker"))
+        .args(["--quiet", "--echo", "--profile-path"])
+        .arg(unique_log_directory().join("absent.toml"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+}
+
 #[test]
 fn the_info_level_gates_the_gui_and_runtime_file_together() {
     let directory = unique_log_directory();

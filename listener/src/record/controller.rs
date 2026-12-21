@@ -233,6 +233,9 @@ pub struct Finalized {
     /// Set when the stop was not clean — accepted data truncated, or the
     /// finalize failed — so it never reads as clean (§56.1).
     pub fault: Option<String>,
+    /// A terminal Begin refusal already explains the discarded queue.
+    /// Keep this fact even when its report was polled before retirement.
+    pub refused: bool,
     /// Reports not yet taken, including any the stop itself made.
     pub reports: Vec<RecorderReport>,
 }
@@ -394,7 +397,9 @@ impl<I: RecordItem> Recording<I> {
             let _ = terminate.send(());
         }
         drop(self.items);
-        let mut fault = match self.task.await {
+        let joined = self.task.await;
+        let completed = joined.is_ok();
+        let mut fault = match joined {
             Ok(fault) => fault,
             Err(join) => {
                 let mut gate = gate_lock(&self.shared.gate);
@@ -412,6 +417,7 @@ impl<I: RecordItem> Recording<I> {
         let missing_notices = gate.missing_notices();
         Finalized {
             fault,
+            refused: gate.refused && completed,
             reports: gate.take_reports(),
             accounts,
             gap_episodes,

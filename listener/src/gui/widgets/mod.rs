@@ -206,11 +206,21 @@ pub(super) fn apply_serial_settings(serial: &mut SerialConfig, settings: &shared
     };
 }
 
+pub(super) fn show_line_results(ui: &mut egui::Ui, port: &str, lines: Option<SerialControlLines>) {
+    if let Some(lines) = lines {
+        for (status, line) in [(lines.rts_status, "RTS"), (lines.dtr_status, "DTR")] {
+            if let Some(msg) = status.notice(port, line) {
+                ui.label(msg);
+            }
+        }
+    }
+}
+
 /// The transport's control lines as the shared lines show them.
 pub(super) fn control_lines(lines: SerialControlLines) -> shared::ControlLines {
     shared::ControlLines {
-        rts: Some(lines.rts),
-        dtr: Some(lines.dtr),
+        rts: lines.rts_status.confirmed(lines.rts),
+        dtr: lines.dtr_status.confirmed(lines.dtr),
         cts: lines.cts,
         dsr: lines.dsr,
         dcd: lines.dcd,
@@ -391,6 +401,7 @@ pub(super) fn edit_interface(
                     )
                 })
                 .inner;
+            show_line_results(ui, &serial.port, lines);
             click = second.click;
             if first.changed || second.changed {
                 apply_serial_settings(serial, &settings);
@@ -1331,6 +1342,7 @@ mod tests {
             dsr: false,
             dcd: true,
             ri: false,
+            ..Default::default()
         };
         let shared = control_lines(lines);
         assert_eq!(
@@ -1344,6 +1356,7 @@ mod tests {
             dsr: true,
             dcd: false,
             ri: true,
+            ..Default::default()
         });
         assert_eq!(
             (

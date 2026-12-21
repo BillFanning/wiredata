@@ -163,6 +163,7 @@ impl UdpTransport {
             channel_id: self.channel_id,
             socket,
             notices: None,
+            drops: SocketDrops::default(),
             drop_counter_supported,
             kernel_timestamps_active,
             shared_port,
@@ -336,6 +337,7 @@ pub struct BoundUdpTransport {
     channel_id: ChannelId,
     socket: UdpSocket,
     notices: Option<Sender<TransportNotice>>,
+    drops: SocketDrops,
     drop_counter_supported: bool,
     kernel_timestamps_active: bool,
     shared_port: SharedPortStatus,
@@ -358,12 +360,48 @@ impl BoundUdpTransport {
     }
 }
 
+/// One writer per socket. The pipeline reads the latest total even if
+/// the advisory notice carrying the final increment was dropped.
+#[derive(Debug, Clone, Default)]
+pub struct SocketDrops(std::sync::Arc<std::sync::atomic::AtomicU64>);
+impl SocketDrops {
+    pub(crate) fn total(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn observe(
+        &self,
+        previous: &mut u32,
+        reported: u32,
+        notices: Option<&Sender<TransportNotice>>,
+        channel_id: ChannelId,
+    ) {
+        let delta = reported.wrapping_sub(*previous);
+        *previous = reported;
+        if delta == 0 {
+            return;
+        }
+        let total = self.total().saturating_add(u64::from(delta));
+        self.0.store(total, std::sync::atomic::Ordering::Relaxed);
+        if let Some(tx) = notices {
+            let _ = tx.try_send(TransportNotice::UdpKernelDrops {
+                channel_id,
+                dropped: Some(total),
+            });
+        }
+    }
+}
+
 impl DataTransportRunner for BoundUdpTransport {
+    fn socket_drops(&self) -> Option<SocketDrops> {
+        self.drop_counter_supported.then(|| self.drops.clone())
+    }
     fn run(self, out: Sender<ReceivedData>, cancel: CancellationToken) -> TransportJoinHandle {
         let BoundUdpTransport {
             channel_id,
             socket,
             notices,
+            drops,
             drop_counter_supported,
             kernel_timestamps_active,
             shared_port,
@@ -376,7 +414,7 @@ impl DataTransportRunner for BoundUdpTransport {
         let handle = tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_DATAGRAM];
             let mut last_kernel_drops = 0u32;
-            let mut cumulative_kernel_drops = 0u64;
+
             if let Some(notices) = &notices {
                 let _ = notices.try_send(TransportNotice::UdpKernelDrops {
                     channel_id,
@@ -416,20 +454,7 @@ impl DataTransportRunner for BoundUdpTransport {
                             );
                             if drop_counter_supported {
                                 if let Some(kernel_drops) = kernel_drops {
-                                    let newly_dropped = kernel_drops.wrapping_sub(last_kernel_drops);
-                                    last_kernel_drops = kernel_drops;
-                                    if newly_dropped > 0 {
-                                        cumulative_kernel_drops = cumulative_kernel_drops
-                                            .saturating_add(u64::from(newly_dropped));
-                                        if let Some(notices) = &notices {
-                                            let _ = notices.try_send(
-                                                TransportNotice::UdpKernelDrops {
-                                                    channel_id,
-                                                    dropped: Some(cumulative_kernel_drops),
-                                                },
-                                            );
-                                        }
-                                    }
+                                    drops.observe(&mut last_kernel_drops,kernel_drops,notices.as_ref(),channel_id);
                                 }
                             }
                             // A zero-length datagram carries no bytes, so it is no

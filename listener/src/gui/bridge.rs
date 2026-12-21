@@ -302,6 +302,8 @@ pub enum LinemonUpdate {
     Snapshot(Box<ChannelSnapshot>),
     /// Opening or re-opening failed; the reason, as a sentence for the window.
     Error(String),
+    /// The command was refused before reaching the device.
+    LineNotSent(&'static str),
     /// The open serial port's live control lines (§161).
     ControlLines(SerialControlLines),
 }
@@ -352,7 +354,7 @@ impl UiUpdate {
             | Self::ResumeChecked(..)
             | Self::Resumed(..)
             | Self::LocalAddresses(_)
-            | Self::Linemon(_, LinemonUpdate::Error(_)) => false,
+            | Self::Linemon(_, LinemonUpdate::Error(_) | LinemonUpdate::LineNotSent(_)) => false,
         }
     }
 }
@@ -2169,8 +2171,8 @@ impl Driver {
             UiCommand::ResumeDisplay(id) => {
                 let _ = self.listener.resume_display(id);
             }
-            // A line command for a Channel that is not a running serial Channel
-            // is ignored; one its serial reader did not take in time is said so.
+            // Admission refusals are command results. The worker reports the
+            // device outcome in the channel's control-line snapshot.
             UiCommand::SetRts(id, on) => {
                 let result = self.listener.set_rts(id, on).await;
                 self.report_untaken(id, result);
@@ -2402,11 +2404,9 @@ impl Driver {
         self.queue_workspace(WorkspaceStep::Clear { new_profile: true });
     }
 
-    /// Say so when a line command was not taken in time. Any other refusal
-    /// (not a running serial Channel) is ignored, as the lines are not shown
-    /// then.
+    /// Preserve a refusal before a command reaches the device.
     fn report_untaken(&self, id: ChannelId, result: Result<(), OrchestratorError>) {
-        if let Err(err @ OrchestratorError::NotTakenInTime(_)) = result {
+        if let Err(err) = result {
             self.push_channel_error(id, err);
         }
     }
@@ -2518,11 +2518,17 @@ impl Driver {
         else {
             return;
         };
-        let _ = if rts {
+        let result = if rts {
             self.listener.set_rts(id, on).await
         } else {
             self.listener.set_dtr(id, on).await
         };
+        if let (Err(_), Some(l)) = (result, self.linemon.as_ref()) {
+            self.push(UiUpdate::Linemon(
+                l.request,
+                LinemonUpdate::LineNotSent(if rts { "RTS" } else { "DTR" }),
+            ));
+        }
     }
 
     /// Linemon's share of a poll round: a snapshot and the stream's new bytes,

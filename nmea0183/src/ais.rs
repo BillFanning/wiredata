@@ -1,6 +1,6 @@
 //! AIS (Automatic Identification System) VHF data-link sentences.
 //!
-//! AIS sentences start with `!` (not `$`), use the `AI` talker, and carry a
+//! AIS sentences start with `!` (not `$`), use a two-character talker such as `AI`, and carry a
 //! 6-bit ASCII armored binary payload. This module handles the sentence
 //! envelope and the armoring codec ([`armor`] / [`unarmor`]); it does not
 //! interpret the AIS message bitstream itself.
@@ -19,6 +19,7 @@ use crate::error::NmeaError;
 pub struct AisSentence {
     /// The two-character talker: `AI` for a mobile station, or another such as
     /// `AB` (base station), `AN` (aid to navigation) or `SA` (shore station).
+    #[cfg_attr(feature = "serde", serde(default = "default_talker"))]
     pub talker: String,
     /// `false` → `VDM`; `true` → `VDO`.
     pub own_vessel: bool,
@@ -36,6 +37,10 @@ pub struct AisSentence {
     pub fill_bits: u8,
 }
 
+fn default_talker() -> String {
+    "AI".to_owned()
+}
+
 impl AisSentence {
     /// Build a single-fragment AIS sentence from raw binary `data`.
     ///
@@ -43,7 +48,7 @@ impl AisSentence {
     pub fn new(own_vessel: bool, channel: impl Into<String>, data: &[u8]) -> Self {
         let (payload, fill_bits) = armor(data);
         Self {
-            talker: "AI".to_owned(),
+            talker: default_talker(),
             own_vessel,
             fragment_count: 1,
             fragment_number: 1,

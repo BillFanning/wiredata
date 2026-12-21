@@ -107,6 +107,13 @@ impl TalkerApp {
         } else {
             self.profile.name.as_str()
         };
+        if let Some(job) = &self.profile_io.active {
+            ui.label(if job.loading {
+                "Loading…"
+            } else {
+                "Saving…"
+            });
+        }
         let marker = if self.dirty { " *" } else { "" };
         ui.label(egui::RichText::new(format!("{name}{marker}")).weak())
             .on_hover(&Hover::new(

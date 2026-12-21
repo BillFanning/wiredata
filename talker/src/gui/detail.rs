@@ -321,6 +321,7 @@ impl TalkerApp {
                 ui.label(NAME_LOCKED.layout(ui.style()));
             });
             if name_r.changed() {
+                self.profile_io.edited();
                 self.dirty = true;
             }
             ui.label(bold("Name"))
@@ -1152,6 +1153,7 @@ impl TalkerApp {
                     } else {
                         CadenceAlignment::Immediate
                     };
+                    self.profile_io.edited();
                     self.dirty = true;
                 }
                 interface_result
@@ -1162,6 +1164,7 @@ impl TalkerApp {
             self.deferred.apply.push(i);
         }
         if edit.edited {
+            self.profile_io.edited();
             self.dirty = true;
         }
         if edit.refresh_ports {
@@ -1197,14 +1200,19 @@ impl TalkerApp {
                 message_state(phase, interval)
             })
             .collect();
+        let mut edited = false;
         let interval_changes = show_schedule_section(
             ui,
             &mut self.sched_drafts[i],
             &mut self.message_analysis[i],
-            &mut self.dirty,
+            &mut edited,
             &per_message_counts,
             &message_states,
         );
+        if edited {
+            self.profile_io.edited();
+            self.dirty = true;
+        }
         // A channel still waiting to open restarts its open with the new
         // interval instead (ADR-080 correction), once however many changed.
         if !interval_changes.is_empty() && !self.sup.takes_live_changes(i) {

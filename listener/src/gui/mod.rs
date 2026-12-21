@@ -552,20 +552,22 @@ impl ListenerApp {
             UiCommand::NewProfile => Some(ProfileRequest::New),
             _ => None,
         };
-        let resume = matches!(command, UiCommand::Resume(_));
+        let resume = matches!(command, UiCommand::Resume(_) | UiCommand::CheckResume(_));
         if request.is_some() && self.profile_request.is_some() {
             self.command_drop = Some((
                 "Profile operation still in progress. Retry when it finishes.".into(),
                 std::time::Instant::now(),
             ));
             if resume {
-                self.state.clear_resume();
+                self.state.refuse_resume("Profile operation in progress. Open the profile manually to retry when it finishes.".into());
             }
             return;
         }
         if let Err(e) = self.bridge.commands.try_send(command) {
             if resume {
-                self.state.clear_resume();
+                self.state.refuse_resume(
+                    "Runtime busy or stopped. Open the profile manually to retry.".into(),
+                );
             }
             tracing::warn!("UI command dropped ({e}) — the driver is busy or stopped; retry");
             self.command_drop = Some((
@@ -575,6 +577,16 @@ impl ListenerApp {
                 std::time::Instant::now(),
             ));
         } else if let Some(request) = request {
+            // Explicit workspace replacement cancels startup intent, including
+            // a check whose result has not reached the GUI yet.
+            if matches!(request, ProfileRequest::Load(_) | ProfileRequest::New)
+                && matches!(
+                    self.state.resume(),
+                    ResumeState::Checking | ResumeState::Counting { .. }
+                )
+            {
+                self.state.clear_resume();
+            }
             self.profile_request = Some(request);
         }
     }
@@ -1266,6 +1278,45 @@ mod profile_identity_tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn s6_a_full_lane_refuses_both_resume_steps_without_replaying_them() {
+        let ctx = egui::Context::default();
+        let mut app = ListenerApp::new(
+            bridge::spawn(|| {}).unwrap(),
+            wiredata_ui::repaint::RepaintCoalescer::for_ctx(ctx.clone()),
+            &ctx,
+            None,
+            crate::diagnostics::EventLogStatus::absent(),
+        );
+        let (commands, inbox) = command_lanes::command_lanes(1);
+        commands.try_send(UiCommand::ListLocalAddresses).unwrap();
+        let original = std::mem::replace(&mut app.bridge.commands, commands);
+        let path = std::path::PathBuf::from("logging.toml");
+        app.state.start_resume_check();
+        app.send(UiCommand::CheckResume(path.clone()));
+        assert!(matches!(app.state.resume(), ResumeState::Refused(why) if why.contains("retry")));
+        app.state.start_resume_check();
+        app.state
+            .apply(bridge::UiUpdate::ResumeChecked(path, Ok("logging".into())));
+        let ResumeState::Counting { until, .. } = app.state.resume().clone() else {
+            panic!()
+        };
+        let due = app.state.resume_due(until).unwrap();
+        app.send(UiCommand::Resume(due));
+        assert!(matches!(app.state.resume(), ResumeState::Refused(why) if why.contains("retry")));
+        assert!(app.profile_request.is_none());
+        drop(inbox);
+        app.bridge.commands = original;
+        assert!(app.state.resume_due(until).is_none());
+        app.state.clear_resume();
+        app.state.apply(bridge::UiUpdate::ResumeChecked(
+            "old".into(),
+            Err("late".into()),
+        ));
+        assert_eq!(app.state.resume(), &ResumeState::Idle);
+        app.bridge.shutdown_and_join();
     }
 
     #[test]

@@ -110,6 +110,7 @@ pub(super) struct State {
     faults: VecDeque<Instant>,
     unstable: bool,
     stop_failed: bool,
+    pub(super) refused: bool,
     timings: Timings,
 }
 
@@ -138,6 +139,7 @@ impl State {
             faults: VecDeque::new(),
             unstable: false,
             stop_failed: false,
+            refused: false,
             timings,
         }
     }
@@ -673,6 +675,7 @@ impl State {
         self.effect = Effect::Idle;
         self.end_gap(true);
         self.admission = Admission::Faulted;
+        self.refused = true;
         self.report(RecorderReport::CouldNotBegin { detail });
     }
 

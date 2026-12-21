@@ -376,12 +376,22 @@ fn marker_text_with(interface: &InterfaceConfig, lines: Option<SerialControlLine
 /// it. Under RTS/CTS, RTS is given only where its level is known
 /// ([`RTS_HIGH_UNDER_RTS_CTS`]).
 fn outputs_text(serial: &SerialConfig, lines: Option<SerialControlLines>) -> String {
-    let level = |high: bool| if high { "high" } else { "low" };
+    let level = |high: Option<bool>| match high {
+        Some(true) => "high",
+        Some(false) => "low",
+        None => "unknown",
+    };
     let rts_cts = serial.flow_control == FlowControl::RtsCts;
     let rts_known = !rts_cts || RTS_HIGH_UNDER_RTS_CTS || serial.rts.is_some();
     let (rts, dtr) = match lines {
-        Some(lines) => (lines.rts, lines.dtr),
-        None => (serial.rts.unwrap_or(rts_cts), serial.dtr.unwrap_or(false)),
+        Some(lines) => (
+            lines.rts_status.confirmed(lines.rts),
+            lines.dtr_status.confirmed(lines.dtr),
+        ),
+        None => (
+            Some(serial.rts.unwrap_or(rts_cts)),
+            Some(serial.dtr.unwrap_or(false)),
+        ),
     };
     if rts_known {
         format!("RTS {}, DTR {}", level(rts), level(dtr))
@@ -435,7 +445,7 @@ pub(super) struct StatusFacts<'a> {
     pub paused: bool,
     /// Why the hidden Channel could not open the port.
     pub open_error: Option<&'a str>,
-    /// An RTS or DTR click that did not reach the runtime: the line's name.
+    /// The name of a line whose command did not reach the device.
     pub line_not_delivered: Option<&'a str>,
     pub run: Option<&'a RunFacts>,
     /// The serial port is not in the port list as last refreshed. The list
@@ -556,8 +566,7 @@ fn status_line(facts: &StatusFacts) -> StatusLine {
     }
     if let Some(line) = facts.line_not_delivered {
         return problem(format!(
-            "The {line} change did not reach Linemon's runtime, which is busy or has \
-             stopped. Click {line} again."
+            "The {line} change did not reach the device. Check the port and retry when ready."
         ));
     }
     let Some(run) = facts.run else {
@@ -746,7 +755,10 @@ impl Linemon {
         if self.request != Some(request) {
             return;
         }
-        if !matches!(update, LinemonUpdate::Error(_)) {
+        if !matches!(
+            update,
+            LinemonUpdate::Error(_) | LinemonUpdate::LineNotSent(_)
+        ) {
             self.confirm_port();
         }
         self.handle(update);
@@ -786,6 +798,7 @@ impl Linemon {
                     self.take_run(RunFacts::from_snapshot(&snapshot));
                 }
             }
+            LinemonUpdate::LineNotSent(line) => self.line_not_delivered = Some(line),
             LinemonUpdate::Error(reason) => {
                 if self.sent.is_some() {
                     self.serial_port_failed();
@@ -909,6 +922,7 @@ impl Linemon {
         self.control_lines = None;
         let request = uuid::Uuid::new_v4();
         self.request = Some(request);
+        self.line_not_delivered = None;
         self.pending_marker = true;
         out.push(UiCommand::LinemonOpen(
             request,
@@ -1052,6 +1066,11 @@ impl Linemon {
             &mut settings,
             self.serial_ports.as_deref(),
             wiredata_ui::serial::Refused::default(),
+        );
+        super::widgets::show_line_results(
+            ui,
+            &self.settings.serial.port,
+            self.live_control_lines(),
         );
         if response.changed {
             apply_serial_settings(&mut self.settings.serial, &settings);
@@ -2334,6 +2353,18 @@ mod tests {
             "{}",
             line.text
         );
+    }
+
+    #[test]
+    fn lc12_pre_device_rejection_keeps_the_port_open() {
+        let mut l = started_on("COM4");
+        l.sync(&mut Vec::new());
+        let current = l.request.unwrap();
+        l.receive(uuid::Uuid::new_v4(), LinemonUpdate::LineNotSent("RTS"));
+        assert_eq!(l.line_not_delivered, None);
+        l.receive(current, LinemonUpdate::LineNotSent("DTR"));
+        assert_eq!(l.line_not_delivered, Some("DTR"));
+        assert!(l.open_error.is_none() && l.sent.is_some());
     }
 
     #[test]

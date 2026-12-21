@@ -18,7 +18,7 @@ use talker::{cli, gui};
                   schedule. Run with --gui for the graphical editor, or with \
                   --profile / --profile-path on the command line to start sending \
                   immediately. Profiles are TOML files (see \
-                  talker/profiles/profile.example.toml) and live in the \
+                  profiles/profile.example.toml in the release archive) and live in the \
                   OS-appropriate config directory by default."
 )]
 struct TopArgs {
@@ -56,7 +56,11 @@ fn main() {
     // Clap strips leading whitespace from `about` strings, so this
     // can't be done declaratively in the attribute. Nothing printed here
     // may panic on a stream nobody reads (ADR-093).
-    console::print(Stream::Out, "");
+    // Never touch redirected stdout here. A full pipe would prevent
+    // startup and bypass the echo writer's deadline.
+    if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        console::print(Stream::Out, "");
+    }
     let args = TopArgs::parse();
 
     // No actionable arg → behave like `-h` rather than dropping

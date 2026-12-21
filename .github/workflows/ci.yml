@@ -87,7 +87,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
-      - run: cargo deny check
+      - run: cargo deny --locked check -D yanked
+      - run: cargo deny --manifest-path fuzz/Cargo.toml --config deny.toml --locked check -D yanked advisories
 
   # Linux release binaries to download from the run's page. Built only once the
   # tests pass on every OS, so a broken push leaves none. Ubuntu 22.04 rather

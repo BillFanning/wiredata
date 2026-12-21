@@ -187,10 +187,18 @@ pub struct Verdict {
     pub records: u64,
     /// Sequence numbers not recorded covered by exact recovery evidence.
     pub excused: u64,
+    /// Total including examples omitted from the bounded diagnostic list.
+    pub finding_count: u64,
     pub findings: Vec<Finding>,
 }
 
 impl Verdict {
+    fn note(&mut self, f: Finding) {
+        self.finding_count += 1;
+        if self.findings.len() < 20 {
+            self.findings.push(f);
+        }
+    }
     pub fn passed(&self) -> bool {
         self.findings.is_empty()
     }
@@ -206,51 +214,143 @@ pub fn verify(
     mut segments: Vec<Segment>,
     gaps: &LoggedGaps,
 ) -> Verdict {
+    segments.sort_by_key(Segment::first);
+    let input = segments.into_iter().map(|s| {
+        let damaged = s.damaged.into_iter().map(|e| Ok(Err(e)));
+        Ok((
+            s.name,
+            damaged.chain(s.records.into_iter().map(|r| Ok(Ok(r)))),
+        ))
+    });
+    verify_ordered(stream, first, last, input, gaps).unwrap_or_else(|_| {
+        let mut v = Verdict::default();
+        v.note(Finding::IncompleteEvidence);
+        v
+    })
+}
+
+type Block = Result<Result<Record, String>, String>;
+
+// Each pass owns one file at a time. Find the first intact record even
+// if the initial block was damaged. Check identity again on the full pass.
+fn blocks(
+    path: &std::path::Path,
+    run: Option<u128>,
+) -> Result<impl Iterator<Item = Block>, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut offset = 0u64;
+    Ok(std::iter::from_fn(move || {
+        let mut data = [0; RECORD_LEN];
+        let mut used = 0;
+        while used < RECORD_LEN {
+            match reader.read(&mut data[used..]) {
+                Ok(0) if used == 0 => return None,
+                Ok(0) => {
+                    return Some(Ok(Err(format!(
+                        "{used} trailing bytes are not a whole {RECORD_LEN}-byte record"
+                    ))))
+                }
+                Ok(n) => used += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Some(Err(e.to_string())),
+            }
+        }
+        if run.is_some_and(|id| data[14..30] != id.to_le_bytes()) {
+            return Some(Err(format!("record from another run at byte {offset}")));
+        }
+        let result = Record::decode(&data).map_err(|why| format!("bytes {offset}: {why}"));
+        offset += RECORD_LEN as u64;
+        Some(Ok(result))
+    }))
+}
+
+/// Verify offline files with bounded record buffers and one sort key per file.
+pub fn verify_files(
+    stream: u16,
+    first: u64,
+    last: u64,
+    paths: &[std::path::PathBuf],
+    run: Option<u128>,
+    gaps: &LoggedGaps,
+) -> Result<Verdict, String> {
+    let mut sorted = Vec::new();
+    for path in paths {
+        let mut key = None;
+        for block in blocks(path, run)? {
+            if let Ok(r) = block? {
+                key = Some(r.seq);
+                break;
+            }
+        }
+        sorted.push((key, path));
+    }
+    sorted.sort_by_key(|s| s.0);
+    let files = sorted.into_iter().map(|(_, path)| {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        Ok((name, blocks(path, run)?))
+    });
+    verify_ordered(stream, first, last, files, gaps)
+}
+
+fn verify_ordered<I>(
+    stream: u16,
+    first: u64,
+    last: u64,
+    segments: impl Iterator<Item = Result<(String, I), String>>,
+    gaps: &LoggedGaps,
+) -> Result<Verdict, String>
+where
+    I: Iterator<Item = Block>,
+{
     let mut verdict = Verdict::default();
     if first > last || last == u64::MAX {
-        verdict.findings.push(Finding::Damaged {
+        verdict.note(Finding::Damaged {
             at: "manifest".into(),
             what: "invalid sequence interval".into(),
         });
-        return verdict;
+        return Ok(verdict);
     }
     let mut allowed = gaps.intervals.iter().peekable();
     if gaps.incomplete_evidence {
-        verdict.findings.push(Finding::IncompleteEvidence);
+        verdict.note(Finding::IncompleteEvidence);
     }
-    for segment in &segments {
-        for what in &segment.damaged {
-            verdict.findings.push(Finding::Damaged {
-                at: segment.name.clone(),
-                what: what.clone(),
-            });
-        }
-    }
-    segments.retain(|segment| !segment.records.is_empty());
-    segments.sort_by_key(|segment| segment.first());
-    if segments.is_empty() {
-        verdict.findings.push(Finding::Empty);
-        return verdict;
-    }
-
     // `next` is the sequence number the recording should hold next; every
     // number below it was either recorded, excused, or is in `missing`.
     let mut next = first;
     let mut missing: Vec<(u64, u64, String)> = Vec::new();
-    for segment in &segments {
-        for (position, record) in segment.records.iter().enumerate() {
+    for segment in segments {
+        let (name, records) = segment?;
+        let mut first_record = true;
+        for block in records {
+            let record = match block? {
+                Ok(record) => record,
+                Err(what) => {
+                    verdict.note(Finding::Damaged {
+                        at: name.clone(),
+                        what,
+                    });
+                    continue;
+                }
+            };
+            let at_start = std::mem::take(&mut first_record);
             verdict.records += 1;
             if record.stream != stream {
-                verdict.findings.push(Finding::WrongStream {
+                verdict.note(Finding::WrongStream {
                     stream: record.stream,
-                    at: segment.name.clone(),
+                    at: name.clone(),
                 });
                 continue;
             }
             let seq = record.seq;
             if seq < first || seq > last {
-                verdict.findings.push(Finding::Damaged {
-                    at: segment.name.clone(),
+                verdict.note(Finding::Damaged {
+                    at: name.clone(),
                     what: format!("sequence {seq} outside manifest"),
                 });
                 continue;
@@ -270,48 +370,52 @@ pub fn verify(
                         if from < seq {
                             missing.insert(i, (from, seq - 1, at));
                         }
-                        verdict.findings.push(Finding::Reordered {
+                        if missing.len() > 65536 {
+                            return Err("too many unresolved sequence gaps to certify".into());
+                        }
+                        verdict.note(Finding::Reordered {
                             seq,
                             after: next - 1,
-                            at: segment.name.clone(),
+                            at: name.clone(),
                         });
                     }
-                    None => verdict.findings.push(Finding::Duplicate {
+                    None => verdict.note(Finding::Duplicate {
                         seq,
-                        at: segment.name.clone(),
+                        at: name.clone(),
                     }),
                 }
                 continue;
             }
             if seq > next {
                 // An interval must end exactly where the named segment starts.
-                if position == 0
+                if at_start
                     && allowed
-                        .next_if(|(lo, hi, file)| {
-                            *lo == next && *hi == seq - 1 && *file == segment.name
-                        })
+                        .next_if(|(lo, hi, file)| *lo == next && *hi == seq - 1 && *file == name)
                         .is_some()
                 {
                     verdict.excused += seq - next;
                 } else {
-                    let at = if position == 0 {
-                        format!("before {}", segment.name)
+                    let at = if at_start {
+                        format!("before {}", name)
                     } else {
-                        format!("inside {}", segment.name)
+                        format!("inside {}", name)
                     };
                     missing.push((next, seq - 1, at));
+                    if missing.len() > 65536 {
+                        return Err("too many unresolved sequence gaps to certify".into());
+                    }
                 }
             }
             next = seq + 1;
         }
     }
-    verdict
-        .findings
-        .extend(
-            missing
-                .into_iter()
-                .map(|(from, to, at)| Finding::Missing { from, to, at }),
-        );
+    if verdict.records == 0 {
+        verdict.note(Finding::Empty);
+        return Ok(verdict);
+    }
+    for (from, to, at) in missing {
+        verdict.note(Finding::Missing { from, to, at });
+    }
     if next <= last {
         if allowed
             .next_if(|(lo, hi, file)| *lo == next && *hi == last && file == "-")
@@ -319,7 +423,7 @@ pub fn verify(
         {
             verdict.excused += last + 1 - next;
         } else {
-            verdict.findings.push(Finding::Missing {
+            verdict.note(Finding::Missing {
                 from: next,
                 to: last,
                 at: "after the last file".to_owned(),
@@ -327,13 +431,81 @@ pub fn verify(
         }
     }
     if allowed.next().is_some() {
-        verdict.findings.push(Finding::IncompleteEvidence);
+        verdict.note(Finding::IncompleteEvidence);
     }
-    verdict
+    Ok(verdict)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn streaming_files_match_the_small_oracle_and_bound_reports() {
+        let dir = std::env::temp_dir().join(format!("wiredata-verify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.raw");
+        let b = dir.join("b.raw");
+        let bytes = |seqs: &[u64]| {
+            seqs.iter()
+                .flat_map(|&seq| Record { stream: 3, seq }.encode_run(Some(17)))
+                .collect::<Vec<_>>()
+        };
+        for seqs in [
+            vec![0, 1, 2],
+            vec![0, 2, 1],
+            vec![0, 1, 1],
+            vec![0, 1],
+            vec![0, 2],
+            vec![0, 1, 7],
+        ] {
+            let one = bytes(&seqs);
+            let two = bytes(&[3, 4]);
+            std::fs::write(&a, &one).unwrap();
+            std::fs::write(&b, &two).unwrap();
+            for gaps in [
+                LoggedGaps::default(),
+                LoggedGaps {
+                    intervals: vec![(2, 2, "b.raw".into())],
+                    ..Default::default()
+                },
+            ] {
+                let expected = verify(
+                    3,
+                    0,
+                    4,
+                    vec![Segment::read("a.raw", &one), Segment::read("b.raw", &two)],
+                    &gaps,
+                );
+                let streamed =
+                    verify_files(3, 0, 4, &[b.clone(), a.clone()], Some(17), &gaps).unwrap();
+                assert_eq!(streamed, expected);
+            }
+        }
+        let check = |run, stream| {
+            verify_files(
+                stream,
+                0,
+                4,
+                std::slice::from_ref(&a),
+                run,
+                &LoggedGaps::default(),
+            )
+        };
+        assert!(check(Some(18), 3).is_err());
+        assert!(!check(Some(17), 2).unwrap().passed());
+        let mut broken = bytes(&[0, 1, 2, 3, 4]);
+        broken[40] ^= 1;
+        broken.push(0);
+        std::fs::write(&a, broken).unwrap();
+        assert_eq!(check(Some(17), 3).unwrap().finding_count, 3);
+        std::fs::write(&a, bytes(&vec![0; 100_000])).unwrap();
+        let result = check(Some(17), 3).unwrap();
+        assert_eq!(result.finding_count, 100_000);
+        assert!(result.findings.len() <= 20);
+        std::fs::remove_file(a).unwrap();
+        std::fs::remove_file(b).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn incomplete_recording_evidence_prevents_certification() {
         for log in [

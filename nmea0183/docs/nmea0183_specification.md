@@ -13,7 +13,11 @@
 
 `nmea0183` handles NMEA 0183 sentence construction, parsing, checksum, talker IDs,
 proprietary sentences (`$PRDID`, `$PASHR`, arbitrary `$P`), and AIS sentences
-(`!AIVDM`/`!AIVDO` with 6-bit payload armoring). `SentenceType::time_fields()`
+(VDM and VDO with two-character talkers and 6-bit payload armoring).
+For example, `!AIVDM` and `!AIVDO` use AI. The formatter returns an owned
+String. Callers constructing an AIS value directly must supply its talker.
+With serde, older named-field inputs without that field default to AI
+(ADR-098). `SentenceType::time_fields()`
 exposes the explicit zero-based time/date field positions applications need for
 live UTC substitution (ADR-028), and `format_utc_time` supplies their shared
 fixed-width UTC field rendering without taking a clock-library dependency (ADR-030).

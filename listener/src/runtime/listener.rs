@@ -34,8 +34,8 @@ use crate::transport::{
 use super::activity::ChannelActivity;
 use super::build::{build_display_view, build_serial, build_udp, BuildError};
 use super::channel::{
-    hand_off, spawn_monitored_channel, HandOffError, KernelDropTally, KernelDrops,
-    MatchFiringTally, MatchSetup, MonitoredChannel, RecordingFaultTally, TRANSPORT_NOTICES,
+    spawn_monitored_channel, HandOffError, KernelDropTally, KernelDrops, MatchFiringTally,
+    MatchSetup, MonitoredChannel, RecordingFaultTally, TRANSPORT_NOTICES,
 };
 use super::lifecycle::{
     new_instance, new_operation, ClaimWatch, Deadline, Holder, Lane, PendingClaim, Refusal,
@@ -935,6 +935,10 @@ pub enum OrchestratorError {
     },
     #[error("serial control is not available (not a running serial channel)")]
     SerialControlUnavailable(ChannelId),
+    #[error("RTS is controlled by RTS/CTS flow control")]
+    RtsByFlow,
+    #[error("A command for this line is still pending. Wait for confirmation and retry.")]
+    LinePending,
     /// A command's bounded queue stayed full (see `COMMAND_HANDOFF_WAIT`), so the
     /// Channel's task is not reading it.
     #[error("The channel did not take the command in time. The command was not sent, and it can be tried again.")]
@@ -1494,12 +1498,23 @@ impl Listener {
             .get(&id)
             .and_then(|c| c.serial_control.as_ref())
             .ok_or(OrchestratorError::SerialControlUnavailable(id))?;
-        hand_off(&control.commands, command)
-            .await
-            .map_err(|err| match err {
-                HandOffError::Ended => OrchestratorError::SerialControlUnavailable(id),
-                HandOffError::TimedOut => OrchestratorError::NotTakenInTime(id),
-            })
+        if matches!(command, SerialControlCommand::SetRts(_))
+            && matches!(&self.channels[&id].config.interface,InterfaceConfig::Serial(s) if s.flow_control==crate::config::FlowControl::RtsCts)
+        {
+            return Err(OrchestratorError::RtsByFlow);
+        }
+        let permit = tokio::time::timeout(
+            super::channel::COMMAND_HANDOFF_WAIT,
+            control.commands.reserve(),
+        )
+        .await
+        .map_err(|_| OrchestratorError::NotTakenInTime(id))?
+        .map_err(|_| OrchestratorError::SerialControlUnavailable(id))?;
+        if !lock_recover(&control.state).admit(command) {
+            return Err(OrchestratorError::LinePending);
+        }
+        permit.send(command);
+        Ok(())
     }
 
     /// The current serial control-line state of a running serial Channel (§161, the
@@ -1518,7 +1533,11 @@ impl Listener {
             return None;
         }
         let control = channel.serial_control.as_ref()?;
-        Some(*lock_recover(&control.state))
+        let mut snapshot = *lock_recover(&control.state);
+        if control.commands.is_closed() {
+            snapshot.disconnected();
+        }
+        Some(snapshot)
     }
 
     pub fn has_pending(&self, id: ChannelId) -> bool {
@@ -3704,6 +3723,47 @@ mod tests {
         assert!(asked.elapsed() <= super::super::channel::COMMAND_HANDOFF_WAIT);
         // The orchestrator is free afterwards.
         assert!(listener.snapshot(id).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn lc12_flow_control_owns_rts_and_disconnect_retires_pending_dtr() {
+        let mut listener = Listener::with_default_capacities();
+        let id = listener.add_channel(checked(udp_channel()));
+        listener.start(id).await.unwrap();
+        let mut serial = templates::serial_template();
+        let InterfaceConfig::Serial(cfg) = &mut serial.interface else {
+            unreachable!()
+        };
+        cfg.flow_control = crate::config::schema::FlowControl::RtsCts;
+        let (commands, mut inbox) = mpsc::channel(2);
+        let channel = listener.channels.get_mut(&id).unwrap();
+        channel.config.interface = serial.interface;
+        let old = Arc::new(Mutex::new(SerialControlLines::default()));
+        channel.serial_control = Some(SerialControl {
+            commands,
+            state: old.clone(),
+        });
+        assert!(listener.set_rts(id, true).await.is_err());
+        assert!(inbox.try_recv().is_err());
+        listener.set_dtr(id, true).await.unwrap();
+        let pending = listener.serial_control_lines(id).unwrap();
+        assert!(!pending.dtr, "queued is not confirmed");
+        assert_ne!(pending, SerialControlLines::default());
+        drop(inbox);
+        let cancelled = listener.serial_control_lines(id).unwrap();
+        assert_ne!(cancelled, pending);
+        assert!(!cancelled.dtr);
+        let (commands, _new_inbox) = mpsc::channel(2);
+        listener.channels.get_mut(&id).unwrap().serial_control = Some(SerialControl {
+            commands,
+            state: Arc::new(Mutex::new(Default::default())),
+        });
+        old.lock().unwrap().dtr = true;
+        assert_eq!(
+            listener.serial_control_lines(id),
+            Some(SerialControlLines::default())
+        );
+        listener.stop(id).await.unwrap();
     }
 
     #[tokio::test]

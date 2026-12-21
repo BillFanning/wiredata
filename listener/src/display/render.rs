@@ -693,6 +693,15 @@ impl StreamRenderer {
         self.render_slice(&all[..render_len], &now)
     }
 
+    /// An Idle marker occupies a line of its own. Keep the incomplete
+    /// character and its pending annotations for the next data chunk.
+    pub(crate) fn idle_line(&mut self, text: &str) -> String {
+        debug_assert!(text.ends_with('\n'));
+        self.col = 0;
+        self.hex_cursor = HexCursor::default();
+        text.to_owned()
+    }
+
     /// Flush at recording finalize: render any still-carried tail (now genuinely
     /// truncated data — the lossy decoder applies) plus deferred annotations.
     /// Possibly empty; the caller appends it before closing the file.

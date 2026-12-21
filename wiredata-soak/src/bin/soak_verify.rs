@@ -14,10 +14,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use wiredata_soak::{verify, LoggedGaps, Segment};
+use wiredata_soak::{verify_files, LoggedGaps};
 
 /// How many findings to list for a failing Channel before summarizing.
-const LISTED: usize = 20;
+const LISTED: u64 = 20;
 
 struct Args {
     manifest: PathBuf,
@@ -70,7 +70,7 @@ struct Manifest {
     streams: HashMap<u16, (u64, u64)>,
 }
 fn read_manifest(path: &Path) -> Result<Manifest, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let text = metadata_text(path)?;
     let mut manifest = Manifest::default();
     for line in text
         .lines()
@@ -141,27 +141,85 @@ fn belongs_to(file: &str, channel: &str) -> bool {
             .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
-fn read_logs(dir: &Path) -> Result<String, String> {
+// Read evidence one bounded line at a time. Refuse excessive inputs
+// rather than certifying a truncated summary or an incomplete log.
+fn evidence(path: &Path, summary: bool) -> Result<String, String> {
+    use std::io::{BufRead, BufReader, Read};
+    let mut reader = BufReader::new(std::fs::File::open(path).map_err(|e| e.to_string())?);
     let mut text = String::new();
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for entry in entries {
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        let len = reader
+            .by_ref()
+            .take(1024 * 1024 + 1)
+            .read_until(b'\n', &mut bytes)
+            .map_err(|e| e.to_string())?;
+        if len == 0 {
+            break;
+        }
+        if len > 1024 * 1024 {
+            return Err("oversized evidence line".into());
+        }
+        if summary && std::str::from_utf8(&bytes).is_err() {
+            return Err("invalid UTF-8 in Listener summary".into());
+        }
+        let line = String::from_utf8_lossy(&bytes);
+        if line.contains("incomplete_recording_evidence=true")
+            || (!summary && line.contains("incomplete recording evidence"))
+            || (summary
+                && (line.trim() == "summary:"
+                    || (!text.is_empty() && line.trim_start().starts_with('['))))
+        {
+            text.push_str(&line);
+            if text.len() > 16 * 1024 * 1024 {
+                return Err("excessive summary evidence".into());
+            }
+        }
+    }
+    Ok(text)
+}
+
+fn read_logs(
+    dir: &Path,
+    channels: &[(String, u16)],
+) -> Result<std::collections::HashSet<String>, String> {
+    let mut incomplete = std::collections::HashSet::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         if entry
             .file_name()
             .to_string_lossy()
             .starts_with("listener.log")
         {
-            let bytes = std::fs::read(entry.path()).map_err(|e| e.to_string())?;
-            text.push_str(&String::from_utf8_lossy(&bytes));
-            text.push('\n');
+            let text = evidence(&entry.path(), false)?;
+            for (channel, _) in channels {
+                if LoggedGaps::read(channel, &text).incomplete_evidence {
+                    incomplete.insert(channel.clone());
+                }
+            }
         }
+    }
+    Ok(incomplete)
+}
+
+fn metadata_text(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .map_err(|e| e.to_string())?
+        .take(16 * 1024 * 1024 + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() > 16 * 1024 * 1024 {
+        return Err("excessive manifest or recovery evidence".into());
     }
     Ok(text)
 }
 
 fn run(args: &Args) -> Result<bool, String> {
     let manifest = read_manifest(&args.manifest)?;
-    let logs = read_logs(&args.logs)?;
+    let logs = read_logs(&args.logs, &args.channels)?;
     let files: Vec<PathBuf> = std::fs::read_dir(&args.recordings)
         .map_err(|e| format!("{}: {e}", args.recordings.display()))?
         .map(|entry| entry.map(|e| e.path()).map_err(|e| e.to_string()))
@@ -180,27 +238,19 @@ fn run(args: &Args) -> Result<bool, String> {
         for path in &files {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             if belongs_to(&name, channel) {
-                let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                if let Some(run) = manifest.run {
-                    if bytes
-                        .as_chunks::<{ wiredata_soak::RECORD_LEN }>()
-                        .0
-                        .iter()
-                        .any(|b| b[14..30] != run.to_le_bytes())
-                    {
-                        return Err(format!("record from another run in {name}"));
-                    }
-                }
-                segments.push(Segment::read(name.into_owned(), &bytes));
+                segments.push(path.clone());
             }
         }
         let files = segments.len();
-        let mut gaps = LoggedGaps::read(channel, &logs);
+        let mut gaps = LoggedGaps {
+            incomplete_evidence: logs.contains(channel),
+            ..Default::default()
+        };
         if let Some(path) = &args.recovery {
-            let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let text = metadata_text(path)?;
             gaps.intervals = recovery(&text, manifest.run, channel, *stream)?.intervals;
         }
-        let verdict = verify(*stream, first, last, segments, &gaps);
+        let verdict = verify_files(*stream, first, last, &segments, manifest.run, &gaps)?;
         if verdict.passed() {
             println!(
                 "{channel}: PASS: {} records in {files} files, {} excused by {} explicit intervals",
@@ -212,14 +262,13 @@ fn run(args: &Args) -> Result<bool, String> {
             all_passed = false;
             println!(
                 "{channel}: FAIL: {} findings, {} records in {files} files",
-                verdict.findings.len(),
-                verdict.records
+                verdict.finding_count, verdict.records
             );
-            for finding in verdict.findings.iter().take(LISTED) {
+            for finding in verdict.findings.iter() {
                 println!("  {finding}");
             }
-            if verdict.findings.len() > LISTED {
-                println!("  … and {} more", verdict.findings.len() - LISTED);
+            if verdict.finding_count > LISTED {
+                println!("  … and {} more", verdict.finding_count - LISTED);
             }
         }
     }
@@ -258,16 +307,14 @@ fn main() -> ExitCode {
     let argv: Vec<_> = std::env::args().skip(1).collect();
     if let [flag, path, status, count, log] = argv.as_slice() {
         if flag == "--check-run" {
-            let result = std::fs::read_to_string(log)
-                .map_err(|e| e.to_string())
-                .and_then(|text| {
-                    check_run(
-                        Path::new(path),
-                        status.parse().unwrap_or(-1),
-                        count.parse().unwrap_or(0),
-                        &text,
-                    )
-                });
+            let result = evidence(Path::new(log), true).and_then(|text| {
+                check_run(
+                    Path::new(path),
+                    status.parse().unwrap_or(-1),
+                    count.parse().unwrap_or(0),
+                    &text,
+                )
+            });
             if let Err(e) = result {
                 eprintln!("{e}");
                 return ExitCode::FAILURE;
@@ -295,6 +342,23 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_log_scan_keeps_failures_and_rejects_oversized_or_invalid_summaries() {
+        let path = std::env::temp_dir().join(format!("wd-summary-{}", std::process::id()));
+        std::fs::write(
+            &path,
+            b"noise\nsummary:\n [soak00] ok\nincomplete_recording_evidence=true\n",
+        )
+        .unwrap();
+        let text = evidence(&path, true).unwrap();
+        assert!(text.contains("incomplete_recording_evidence=true") && !text.contains("noise"));
+        std::fs::write(&path, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+        assert!(evidence(&path, true).is_err());
+        std::fs::write(&path, b"summary:\n [soak00] \xff\n").unwrap();
+        assert!(evidence(&path, true).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn p1_runner_requires_complete_current_evidence() {

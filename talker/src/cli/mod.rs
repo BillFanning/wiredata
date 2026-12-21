@@ -493,14 +493,14 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
     let mut handles = Vec::new();
     // Echo tags stay positional ("ch0:", as before): map each stable id back
     // to the channel's position in the profile.
-    let mut echo_index: HashMap<ChannelId, usize> = HashMap::new();
+    let mut echo_index: HashMap<ChannelId, (usize, u64)> = HashMap::new();
     for (i, (who, name, config, schedule)) in prepared.into_iter().enumerate() {
         if stop.reason().is_some() {
             break;
         }
         let (cmd_tx, cmd_rx) = crossbeam_channel::bounded(8);
         cmd_txs.push(cmd_tx);
-        echo_index.insert(who.id, i);
+        echo_index.insert(who.id, (i, 0));
         health.add(who.id, &name, true);
         // No notify callback: the main thread waits on the channels anyway.
         let observer = runner::RunnerObserver::new(status_tx.clone(), policy)
@@ -582,8 +582,9 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
                 let now = Instant::now();
                 match status {
                     TalkerStatus::SendSample { channel, payload, .. } => {
-                        if let (Some(out), Some(&index)) = (echo_out.as_mut(), echo_index.get(&channel)) {
-                            out.write(echo_line(index, &payload, echo_format, tag));
+                        if let (Some(out), Some((index, received))) = (echo_out.as_mut(), echo_index.get_mut(&channel)) {
+                            *received += 1;
+                            out.write(echo_line(*index, &payload, echo_format, tag));
                         }
                     }
                     TalkerStatus::OpenFailed {
@@ -603,13 +604,7 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
                         say(state.apply(&mut health,channel,event,&open_retry,&send_retry,now));
                         finals.insert(
                             channel,
-                            FinalCounts {
-                                sent: totals.total_count,
-                                bytes: totals.total_bytes,
-                                failed: totals.failed_sends,
-                                possibly_partial: totals.possibly_partial_sends,
-                                dropped: totals.dropped_statuses,
-                            },
+                            FinalCounts::from_snapshot(&totals, echo_index.get(&channel).map_or(0, |(_, n)| *n)),
                         );
                     }
                     _ => {}
@@ -794,9 +789,22 @@ struct FinalCounts {
     failed: u64,
     /// Sends that failed after part of the message was written (§4.4).
     possibly_partial: u64,
-    /// Status updates dropped because the reader was full: with `--echo`,
-    /// echo lines not printed (§5.8).
+    /// Successful sends whose payload sample never reached the echo queue.
     dropped: u64,
+}
+
+impl FinalCounts {
+    // Echo requests every successful send. Counters follow the samples on
+    // the same FIFO, so losses of unrelated statuses never enter this count.
+    fn from_snapshot(totals: &crate::core::run_summary::RunTotals, received: u64) -> Self {
+        Self {
+            sent: totals.total_count,
+            bytes: totals.total_bytes,
+            failed: totals.failed_sends,
+            possibly_partial: totals.possibly_partial_sends,
+            dropped: totals.total_count.saturating_sub(received),
+        }
+    }
 }
 
 /// The summary's note on a channel's final send counters, and with `--echo`
@@ -862,7 +870,9 @@ const ECHO_FINISH_LIMIT: Duration = Duration::from_secs(1);
 /// drops lines and counts them; the stop never waits on stdout.
 struct EchoWriter {
     lines: Option<crossbeam_channel::Sender<String>>,
-    done: crossbeam_channel::Receiver<()>,
+    done: crossbeam_channel::Receiver<bool>,
+    written: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    offered: u64,
     dropped: u64,
 }
 
@@ -882,21 +892,26 @@ impl EchoWriter {
     ) -> std::io::Result<Self> {
         let (lines, queued) = crossbeam_channel::bounded::<String>(capacity);
         let (finished, done) = crossbeam_channel::bounded(1);
+        let written = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let confirmed = written.clone();
         std::thread::Builder::new()
             .name("talker echo".to_owned())
             .spawn(move || {
                 let mut out = open();
                 for line in queued {
                     if writeln!(out, "{line}").is_err() {
-                        break;
+                        let _ = finished.send(false);
+                        return;
                     }
+                    confirmed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                let _ = out.flush();
-                let _ = finished.send(());
+                let _ = finished.send(out.flush().is_ok());
             })?;
         Ok(Self {
             lines: Some(lines),
             done,
+            written,
+            offered: 0,
             dropped: 0,
         })
     }
@@ -904,6 +919,7 @@ impl EchoWriter {
     /// Queue `line`. After stdout has stopped taking writes, nothing is
     /// queued: the writer's thread has ended.
     fn write(&mut self, line: String) {
+        self.offered += 1;
         let Some(lines) = self.lines.as_ref() else {
             return;
         };
@@ -924,16 +940,28 @@ impl EchoWriter {
     /// return the closing lines to print.
     fn finish(mut self) -> Vec<String> {
         drop(self.lines.take());
-        let _ = self.done.recv_timeout(ECHO_FINISH_LIMIT);
-        let mut closing = Vec::new();
-        if self.dropped > 0 {
-            closing.push(format!(
-                "WARNING: {} --echo line{} not written: standard output was not taking them",
-                thousands(self.dropped),
-                if self.dropped == 1 { " was" } else { "s were" }
-            ));
-        }
-        closing
+        let outcome = self.done.recv_timeout(ECHO_FINISH_LIMIT);
+        let written = self.written.load(std::sync::atomic::Ordering::Relaxed);
+        let unconfirmed = self.offered - self.dropped - written;
+        let end = match outcome {
+            Ok(true) => "",
+            Ok(false) => ", stdout write or flush failed",
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => ", stdout finish timed out",
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                ", stdout writer ended unexpectedly"
+            }
+        };
+        let warning = if self.dropped == 0 && end.is_empty() {
+            ""
+        } else {
+            "WARNING: "
+        };
+        vec![format!(
+            "{warning}--echo: {} written, {} not written (queue full), {} unconfirmed{end}",
+            thousands(written),
+            thousands(self.dropped),
+            thousands(unconfirmed)
+        )]
     }
 }
 
@@ -1158,7 +1186,46 @@ mod tests {
         let closing = echo.finish();
         assert!(started.elapsed() < ECHO_FINISH_LIMIT + Duration::from_secs(1));
         assert_eq!(closing.len(), 1, "{closing:?}");
-        assert!(closing[0].contains("not written"), "{closing:?}");
+        // Depending on scheduling, the writer holds zero or one line
+        // outside the two slots. Account for all ten offers exactly once.
+        assert!(
+            closing[0].contains("0 written, 7 not written (queue full), 3 unconfirmed")
+                || closing[0].contains("0 written, 8 not written (queue full), 2 unconfirmed"),
+            "{closing:?}"
+        );
+    }
+
+    #[test]
+    fn echo_timeout_reports_unconfirmed_lines_without_queue_overflow() {
+        struct Blocked(crossbeam_channel::Receiver<()>);
+        impl std::io::Write for Blocked {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let _ = self.0.recv();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (_release, blocked) = crossbeam_channel::bounded(0);
+        let mut echo = EchoWriter::start_with(2, move || Blocked(blocked)).unwrap();
+        echo.write("one".into());
+        echo.write("two".into());
+        let start = Instant::now();
+        let closing = echo.finish().join(" ");
+        assert!(start.elapsed() < ECHO_FINISH_LIMIT + Duration::from_secs(1));
+        assert!(closing.contains("2 unconfirmed"), "{closing}");
+        assert!(closing.contains("0 written"), "{closing}");
+        assert!(closing.contains("timed out"), "{closing}");
+    }
+
+    #[test]
+    fn echo_confirms_complete_lines_on_success() {
+        let mut echo = EchoWriter::start_with(2, std::io::sink).unwrap();
+        echo.write("one".into());
+        echo.write("two".into());
+        assert!(echo.finish().join(" ").contains("2 written"));
     }
 
     fn hex_of_len(bytes: usize) -> MessageConfig {
@@ -1210,6 +1277,76 @@ mod tests {
         });
         let text = prepare(udp_profile("127.0.0.1:9", message)).unwrap_err();
         assert!(text.contains("larger than one UDP datagram"), "{text}");
+    }
+
+    // Isolate process-wide signal registration from the rest of the test suite.
+    #[cfg(unix)]
+    #[test]
+    fn first_unix_signal_during_admission_wins() {
+        use std::process::Command;
+        const CHILD: &str = "TALKER_ADMISSION_SIGNAL_TEST";
+        let Ok(signal) = std::env::var(CHILD) else {
+            for first in ["-INT", "-TERM", "-HUP"] {
+                let result = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "cli::tests::first_unix_signal_during_admission_wins",
+                    ])
+                    .env(CHILD, first)
+                    .output()
+                    .unwrap();
+                let output = String::from_utf8_lossy(&result.stdout);
+                assert!(
+                    result.status.success() && output.contains("1 passed"),
+                    "{output}"
+                );
+            }
+            return;
+        };
+
+        let expected = match signal.as_str() {
+            "-INT" => "Ctrl-C",
+            "-TERM" => "SIGTERM",
+            "-HUP" => "SIGHUP",
+            _ => panic!("unexpected signal"),
+        };
+        let flag = wiredata_stop::StopFlag::default();
+        let hold = flag.install().unwrap();
+        let seen = flag.clone();
+        let result = admit_all(vec![1, 2], &flag, Duration::from_secs(5), move |n| {
+            assert_eq!(n, 1);
+            let pid = std::process::id().to_string();
+            let second = if signal == "-INT" { "-TERM" } else { "-INT" };
+            for request in [signal.as_str(), second] {
+                assert!(Command::new("kill")
+                    .args([request, &pid])
+                    .status()?
+                    .success());
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while seen.reason().is_none() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(seen.reason().unwrap().to_string(), expected);
+            }
+            Ok(n)
+        })
+        .unwrap();
+        assert!(matches!(result, Admission::Stopped(false)));
+        assert_eq!(flag.reason().unwrap().to_string(), expected);
+        hold.finish();
+    }
+
+    #[test]
+    fn echo_losses_exclude_other_status_drops() {
+        let totals = crate::core::run_summary::RunTotals {
+            total_count: 7,
+            dropped_statuses: 5,
+            ..Default::default()
+        };
+        let mixed = FinalCounts::from_snapshot(&totals, 5);
+        assert_eq!(mixed.dropped, 2);
+        let no_payload_loss = FinalCounts::from_snapshot(&totals, 7);
+        assert_eq!(no_payload_loss.dropped, 0);
     }
 
     #[test]

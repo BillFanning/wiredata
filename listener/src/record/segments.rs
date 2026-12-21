@@ -159,39 +159,24 @@ impl SegmentPlan {
         for entry in std::fs::read_dir(self.folder())?.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if let Some(except) = &except {
-                let base = name_str.strip_suffix(".idx").unwrap_or(&name_str);
-                if base == except.to_string_lossy() {
+            if let Some((base, _)) = classify(&name_str, |literal| self.segment(literal)) {
+                if except.as_ref().is_some_and(|n| n.to_string_lossy() == base) {
                     continue;
                 }
-            }
-            if self.is_recording_file(&name_str) {
-                // A file removed mid-scan is simply not counted.
                 total += entry.metadata().map_or(0, |meta| meta.len());
             }
         }
         Ok(total)
     }
 
-    /// Whether `name` is one of this recording's segments or their indexes.
-    fn is_recording_file(&self, name: &str) -> bool {
-        let name = name.strip_suffix(".idx").unwrap_or(name);
+    fn segment(&self, name: &str) -> Option<()> {
         match self.rotation {
-            FileRotationPolicy::None => {
-                let (stem, ext) = split_name(&self.destination);
-                let Some(rest) = name.strip_suffix(ext.as_str()) else {
-                    return false;
-                };
-                rest == stem
-                    || rest
-                        .strip_prefix(&format!("{stem}_"))
-                        .and_then(|n| n.parse::<u32>().ok())
-                        .is_some_and(|n| n >= 2)
-            }
+            FileRotationPolicy::None => segment_number(&self.destination, name).map(|_| ()),
             FileRotationPolicy::Hourly | FileRotationPolicy::Daily => name
                 .strip_suffix(self.ext.as_str())
                 .and_then(|rest| rest.strip_prefix(&format!("{}_", self.channel)))
-                .is_some_and(|rest| is_period_and_segment(rest, self.rotation)),
+                .filter(|rest| is_period_and_segment(rest, self.rotation))
+                .map(|_| ()),
         }
     }
 
@@ -286,36 +271,46 @@ fn split_name(base: &Path) -> (String, String) {
     (stem, ext)
 }
 
+/// A literal data segment wins over interpreting its suffix as an index.
+fn classify<T>(name: &str, matches: impl Fn(&str) -> Option<T>) -> Option<(&str, T)> {
+    if let Some(value) = matches(name) {
+        return Some((name, value));
+    }
+    let data = name.strip_suffix(".idx")?;
+    matches(data).map(|value| (data, value))
+}
+
+fn segment_number(base: &Path, name: &str) -> Option<u32> {
+    if base
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy() == name)
+    {
+        return Some(1);
+    }
+    let (stem, ext) = split_name(base);
+    name.strip_prefix(&stem)?
+        .strip_prefix('_')?
+        .strip_suffix(&ext)
+        .filter(|digits| !digits.starts_with(['0', '+']))
+        .and_then(|digits| digits.parse::<u32>().ok())
+        .filter(|n| *n >= 2)
+}
+
 /// The segment numbers that exist for `base`: 1 for the base itself, `n` for
 /// each `<stem>_<n><ext>`. A timestamp index (`.idx`) takes its segment's
 /// number as its `.raw` does, so a new segment never opens beside an index
 /// it did not write (ADR-101).
 fn existing_numbers(base: &Path) -> std::io::Result<Vec<u32>> {
-    let (stem, ext) = split_name(base);
     let folder = base.parent().unwrap_or_else(|| Path::new("."));
-    let base_name = base.file_name().map(|n| n.to_string_lossy().into_owned());
-    let prefix = format!("{stem}_");
     let mut numbers = Vec::new();
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(numbers),
         Err(error) => return Err(error),
     };
-    let number = |name: &str| {
-        if base_name.as_deref() == Some(name) {
-            return Some(1);
-        }
-        name.strip_prefix(&prefix)
-            .and_then(|rest| rest.strip_suffix(ext.as_str()))
-            .filter(|digits| !digits.starts_with(['0', '+']))
-            .and_then(|digits| digits.parse::<u32>().ok())
-            .filter(|n| *n >= 2)
-    };
     for entry in entries {
         let name = entry?.file_name().to_string_lossy().into_owned();
-        // The name as a segment first, so a recording whose own name ends
-        // in `.idx` is not taken for an index; then as a segment's index.
-        if let Some(n) = number(&name).or_else(|| name.strip_suffix(".idx").and_then(number)) {
+        if let Some((_, n)) = classify(&name, |literal| segment_number(base, literal)) {
             numbers.push(n);
         }
     }
@@ -805,7 +800,9 @@ mod tests {
             file.finalize().await.unwrap();
             drop(file);
             source.release().await;
-            assert!(!daily.is_recording_file(path.file_name().unwrap().to_str().unwrap()));
+            assert!(daily
+                .segment(path.file_name().unwrap().to_str().unwrap())
+                .is_none());
         }
         let mut source = RawSegments::new(daily.clone(), false, &physical::test_run());
         let file = source.open(req("2099-06-03")).await.unwrap();
@@ -1011,6 +1008,29 @@ mod tests {
             numbered(Path::new("run.raw"), 2),
             PathBuf::from("run_2.raw")
         );
+    }
+
+    #[test]
+    fn lc3_literal_idx_data_and_its_index_are_distinct() {
+        let dir = temp_dir("literal-idx");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.idx");
+        let plan = plan(&path, FileRotationPolicy::None);
+        for (file, size) in [
+            ("data.idx", 3),
+            ("data_2.idx", 5),
+            ("data_02.idx", 11),
+            ("data.idx.idx.idx", 19),
+        ] {
+            std::fs::write(dir.join(file), vec![0; size]).unwrap();
+        }
+        assert_eq!(plan.scan_size(None).unwrap(), 8);
+        std::fs::write(dir.join("data.idx.idx"), [0; 7]).unwrap();
+        std::fs::write(dir.join("data_2.idx.idx"), [0; 9]).unwrap();
+        assert_eq!(plan.scan_size(None).unwrap(), 24);
+        assert_eq!(plan.scan_size(Some(&path)).unwrap(), 14);
+        assert_eq!(plan.scan_size(Some(&dir.join("data_2.idx"))).unwrap(), 10);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

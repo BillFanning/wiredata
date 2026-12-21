@@ -277,6 +277,94 @@ struct PreparedProfileLoad {
     sched_drafts: Vec<Vec<ScheduleDraft>>,
 }
 
+// At most one file operation and one replacement load. A save is never
+// silently superseded. Dropping the receiver at exit cannot wait on disk.
+#[derive(Default)]
+struct ProfileIo {
+    active: Option<ProfileJob>,
+    pending: Option<PathBuf>,
+}
+
+enum ProfileResult {
+    Loaded(Box<PreparedProfileLoad>),
+    Folder(bool),
+    Saved,
+}
+
+struct ProfileJob {
+    path: PathBuf,
+    loading: bool,
+    current: bool,
+    result: crossbeam_channel::Receiver<anyhow::Result<ProfileResult>>,
+}
+
+struct ProfileCompletion {
+    path: PathBuf,
+    loading: bool,
+    current: bool,
+    result: anyhow::Result<ProfileResult>,
+}
+
+impl ProfileIo {
+    fn edited(&mut self) {
+        if let Some(job) = &mut self.active {
+            job.current = false;
+        }
+        self.pending = None;
+    }
+
+    fn replace_load(&mut self, path: &Path) -> bool {
+        if let Some(job) = self.active.as_mut().filter(|job| job.loading) {
+            job.current = false;
+            self.pending = Some(path.to_owned());
+            return true;
+        }
+        false
+    }
+
+    fn start(
+        &mut self,
+        path: PathBuf,
+        loading: bool,
+        work: impl FnOnce() -> anyhow::Result<ProfileResult> + Send + 'static,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.active.is_none(),
+            "A profile operation is still running. Retry when it finishes."
+        );
+        let (tx, result) = crossbeam_channel::bounded(1);
+        std::thread::Builder::new()
+            .name("talker profile".into())
+            .spawn(move || {
+                let _ = tx.send(work());
+            })?;
+        self.active = Some(ProfileJob {
+            path,
+            loading,
+            current: true,
+            result,
+        });
+        Ok(())
+    }
+
+    fn poll(&mut self) -> Option<ProfileCompletion> {
+        let result = match self.active.as_ref()?.result.try_recv() {
+            Ok(r) => r,
+            Err(crossbeam_channel::TryRecvError::Empty) => return None,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                Err(anyhow::anyhow!("Profile worker ended unexpectedly"))
+            }
+        };
+        let job = self.active.take()?;
+        Some(ProfileCompletion {
+            path: job.path,
+            current: job.current,
+            loading: job.loading,
+            result,
+        })
+    }
+}
+
 enum MessagePreview {
     Incomplete,
     Invalid(String),
@@ -561,6 +649,7 @@ struct TalkerApp {
     /// platform has no config folder.
     profile_dir: Option<PathBuf>,
     dirty: bool,
+    profile_io: ProfileIo,
     conn_drafts: Vec<ConnDraft>,
     sched_drafts: Vec<Vec<ScheduleDraft>>,
     /// Revision-keyed compile/validation/preview results, shape-matched to
@@ -805,6 +894,7 @@ impl TalkerApp {
             profile_path: None,
             profile_dir: profile_start.folder,
             dirty: false,
+            profile_io: ProfileIo::default(),
             conn_drafts: Vec::new(),
             sched_drafts: Vec::new(),
             message_analysis: Vec::new(),
@@ -957,41 +1047,80 @@ impl TalkerApp {
     // ── Profile actions ───────────────────────────────────────────────────────
 
     fn load_profile_from_path(&mut self, path: &Path) {
-        // Complete every fallible operation before touching the active workspace.
-        // A missing, malformed, or unrepresentable profile leaves healthy runners
-        // and all current drafts exactly as they were.
-        match prepare_profile_load(path) {
-            Ok(prepared) => {
-                let PreparedProfileLoad {
-                    profile,
-                    conn_drafts,
-                    sched_drafts,
-                } = prepared;
-                let n = profile.channels.len();
+        if self.profile_io.replace_load(path) {
+            return;
+        }
+        let file = path.to_owned();
+        if let Err(e) = self.profile_io.start(path.to_owned(), true, move || {
+            prepare_profile_load(&file).map(|load| ProfileResult::Loaded(Box::new(load)))
+        }) {
+            profile_failed("Profile not loaded", &e);
+        }
+    }
 
-                self.stop_all();
-                self.conn_drafts = conn_drafts;
-                self.sched_drafts = sched_drafts;
-                self.message_analysis.clear();
-                self.refresh_message_analysis();
-                self.sup.resize_slots(0); // orphan any old runners, then size fresh
-                self.sup.resize_slots(n);
-                self.views = (0..n).map(|_| ChannelView::default()).collect();
-                // Fresh slots minted fresh ids, so old entries are unreachable
-                // — clear rather than leak them.
-                self.log_counts.clear();
-                self.channel_logs.clear();
-                self.confirm_remove = None;
-                self.selected = if n > 0 { Some(0) } else { None };
-                self.profile = profile;
-                self.profile_path = Some(path.to_path_buf());
-                self.push_recent(path);
-                self.dirty = false;
-                tracing::info!("profile '{}' loaded", self.profile.name);
+    fn poll_profile(&mut self) {
+        if let Some(done) = self.profile_io.poll() {
+            let path = done.path.as_path();
+            match done.result {
+                Ok(ProfileResult::Loaded(prepared)) if done.current => {
+                    let PreparedProfileLoad {
+                        profile,
+                        conn_drafts,
+                        sched_drafts,
+                    } = *prepared;
+                    let n = profile.channels.len();
+
+                    self.stop_all();
+                    self.conn_drafts = conn_drafts;
+                    self.sched_drafts = sched_drafts;
+                    self.message_analysis.clear();
+                    self.refresh_message_analysis();
+                    self.sup.resize_slots(0); // orphan any old runners, then size fresh
+                    self.sup.resize_slots(n);
+                    self.views = (0..n).map(|_| ChannelView::default()).collect();
+                    // Fresh slots minted fresh ids, so old entries are unreachable
+                    // — clear rather than leak them.
+                    self.log_counts.clear();
+                    self.channel_logs.clear();
+                    self.confirm_remove = None;
+                    self.selected = if n > 0 { Some(0) } else { None };
+                    self.profile = profile;
+                    self.profile_path = Some(path.to_path_buf());
+                    self.push_recent(path);
+                    self.dirty = false;
+                    tracing::info!("profile '{}' loaded", self.profile.name);
+                }
+                Ok(ProfileResult::Folder(exists)) if done.current => {
+                    self.pick_save_path(exists.then_some(path));
+                }
+                Ok(ProfileResult::Saved) if done.current => {
+                    self.profile_path = Some(path.to_path_buf());
+                    self.push_recent(path);
+                    // Keep the in-memory display name in sync with the
+                    // file root — see [`Profile::name`]. Especially
+                    // matters after Save As to a new path.
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        self.profile.name = stem.to_string();
+                    }
+                    self.dirty = false;
+                    tracing::info!("profile '{}' saved", self.profile.name);
+                }
+
+                Err(e) if done.current || !done.loading => {
+                    tracing::error!("profile operation failed: {e:#}");
+                    profile_failed(
+                        if done.loading {
+                            "Profile not loaded"
+                        } else {
+                            "Profile not saved"
+                        },
+                        &e,
+                    );
+                }
+                _ => tracing::info!("profile operation finished after the workspace changed"),
             }
-            Err(e) => {
-                tracing::error!("load failed: {e:#}");
-                profile_failed("Profile not loaded", &e);
+            if let Some(next) = self.profile_io.pending.take() {
+                self.load_profile_from_path(&next);
             }
         }
     }
@@ -1037,6 +1166,7 @@ impl TalkerApp {
         self.stop_all();
         self.profile = Profile::default();
         self.profile_path = None;
+        self.profile_io.edited();
         self.dirty = true;
         self.conn_drafts.clear();
         self.sched_drafts.clear();
@@ -1066,7 +1196,6 @@ impl TalkerApp {
         // A folder that does not exist yet has nothing in it to load.
         if let Some(folder) =
             dialog_folder(self.profile_path.as_deref(), self.profile_dir.as_deref())
-                .filter(|folder| folder.is_dir())
         {
             dialog = dialog.set_directory(folder);
         }
@@ -1080,30 +1209,34 @@ impl TalkerApp {
         if !self.flush_or_report() {
             return;
         }
-        let path = match &self.profile_path {
-            Some(p) => p.clone(),
-            None => match self.pick_save_path() {
-                Some(p) => p,
-                None => return,
-            },
-        };
-        self.write_profile_to(&path);
-    }
-
-    /// Always opens the native save dialog, so the user can fork the
-    /// current profile to a new file. On success the new path becomes
-    /// the bound `profile_path`, so subsequent plain Save writes there.
-    fn save_profile_as(&mut self) {
-        if !self.flush_or_report() {
-            return;
+        if let Some(path) = self.profile_path.clone() {
+            self.write_profile_to(&path);
+        } else {
+            self.prepare_save_dialog();
         }
-        let Some(path) = self.pick_save_path() else {
-            return;
-        };
-        self.write_profile_to(&path);
     }
 
-    fn pick_save_path(&self) -> Option<PathBuf> {
+    fn save_profile_as(&mut self) {
+        if self.flush_or_report() {
+            self.prepare_save_dialog();
+        }
+    }
+
+    fn prepare_save_dialog(&mut self) {
+        let Some(folder) = dialog_folder(self.profile_path.as_deref(), self.profile_dir.as_deref())
+        else {
+            self.pick_save_path(None);
+            return;
+        };
+        let dir = folder.to_owned();
+        if let Err(e) = self.profile_io.start(folder.to_owned(), false, move || {
+            Ok(ProfileResult::Folder(std::fs::create_dir_all(dir).is_ok()))
+        }) {
+            profile_failed("Cannot prepare save dialog", &e);
+        }
+    }
+
+    fn pick_save_path(&mut self, folder: Option<&Path>) {
         let stem = if self.profile.name.is_empty() {
             "profile"
         } else {
@@ -1113,37 +1246,21 @@ impl TalkerApp {
         let mut dialog = rfd::FileDialog::new()
             .add_filter("TOML Profile", &["toml"])
             .set_file_name(&name);
-        // Save As lands next to the original, and a new profile in the
-        // profile folder, which is made on first use. If it cannot be
-        // made, the dialog opens where the system chooses.
-        if let Some(folder) =
-            dialog_folder(self.profile_path.as_deref(), self.profile_dir.as_deref())
-        {
-            if std::fs::create_dir_all(&folder).is_ok() {
-                dialog = dialog.set_directory(folder);
-            }
+        if let Some(folder) = folder {
+            dialog = dialog.set_directory(folder);
         }
-        dialog.save_file()
+        if let Some(path) = dialog.save_file() {
+            self.write_profile_to(&path);
+        }
     }
 
     fn write_profile_to(&mut self, path: &Path) {
-        match self.profile.save(path) {
-            Ok(()) => {
-                self.profile_path = Some(path.to_path_buf());
-                self.push_recent(path);
-                // Keep the in-memory display name in sync with the
-                // file root — see [`Profile::name`]. Especially
-                // matters after Save As to a new path.
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    self.profile.name = stem.to_string();
-                }
-                self.dirty = false;
-                tracing::info!("profile '{}' saved", self.profile.name);
-            }
-            Err(e) => {
-                tracing::error!("save failed: {e:#}");
-                profile_failed("Profile not saved", &e);
-            }
+        let snapshot = self.profile.clone();
+        let file = path.to_owned();
+        if let Err(e) = self.profile_io.start(path.to_owned(), false, move || {
+            snapshot.save(&file).map(|()| ProfileResult::Saved)
+        }) {
+            profile_failed("Profile not saved", &e);
         }
     }
 
@@ -1270,6 +1387,7 @@ impl TalkerApp {
     /// only by drift checks a stopped channel never shows, and the push for
     /// a new channel could put it at the wrong index (TG-11).
     fn apply_connection(&mut self, i: usize) {
+        self.profile_io.edited();
         self.dirty = true;
         // A channel still waiting to open takes no live change (TR-1); it
         // restarts its open with the edit instead (ADR-080 correction), or a
@@ -1433,6 +1551,7 @@ impl eframe::App for TalkerApp {
         // arriving mid-drain either lands in this frame's batch or triggers a
         // fresh wake — never lost.
         self.repaint.frame_started();
+        self.poll_profile();
         self.debug_assert_channel_state_aligned();
         self.sync_file_log_state(ui.ctx());
         self.sync_log_folder_state();
@@ -1489,6 +1608,10 @@ impl eframe::App for TalkerApp {
             });
         });
         self.show_remove_confirm(ui.ctx());
+        if self.profile_io.active.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
         // Apply user-requested mutations AFTER the layout closes — never
         // inside it — so egui's two-pass layout sees one consistent state.
         self.process_deferred();
@@ -2032,6 +2155,7 @@ impl TalkerApp {
                 Some(s) if s > i => Some(s - 1),
                 other => other,
             };
+            self.profile_io.edited();
             self.dirty = true;
         }
         if let Some(kind) = d.add_channel {
@@ -2043,6 +2167,7 @@ impl TalkerApp {
             // log_counts: entries appear on demand, keyed by the new slot's id.
             // Jump straight to the new channel for editing.
             self.selected = Some(self.conn_drafts.len() - 1);
+            self.profile_io.edited();
             self.dirty = true;
         }
         if d.refresh_ports {
@@ -2097,6 +2222,96 @@ fn restarts_for_edit(phase: crate::core::supervisor::ChannelPhase, can_start: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn profile_io_locked_save_remains_pollable_and_preserves_original() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Duration;
+        let path =
+            std::env::temp_dir().join(format!("talker-gui-lock-{}.toml", std::process::id()));
+        std::fs::write(&path, b"original").unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let mut io = ProfileIo::default();
+        let file = path.clone();
+        let (ready, entered) = crossbeam_channel::bounded(1);
+        io.start(path.clone(), false, move || {
+            ready.send(()).unwrap();
+            Profile::new("replacement")
+                .save(&file)
+                .map(|()| ProfileResult::Saved)
+        })
+        .unwrap();
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut polls = 0;
+        let completion = loop {
+            if let Some(c) = io.poll() {
+                break c;
+            }
+            assert!(Instant::now() < until);
+            polls += 1;
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(polls > 1);
+        assert!(completion.result.is_err());
+        drop(held);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn profile_io_keeps_edits_and_only_the_latest_load() {
+        let mut io = ProfileIo::default();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        io.start("first".into(), false, move || {
+            rx.recv().unwrap();
+            Ok(ProfileResult::Saved)
+        })
+        .unwrap();
+        assert!(io.poll().is_none());
+        assert!(io
+            .start("duplicate".into(), false, || Ok(ProfileResult::Saved))
+            .is_err());
+        io.edited();
+        tx.send(()).unwrap();
+        let wait = |io: &mut ProfileIo| {
+            let end = Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(out) = io.poll() {
+                    return out;
+                }
+                assert!(Instant::now() < end);
+                std::thread::yield_now();
+            }
+        };
+        assert!(!wait(&mut io).current, "new edits must stay dirty");
+        io.start("old".into(), true, || Ok(ProfileResult::Saved))
+            .unwrap();
+        assert!(io.replace_load(Path::new("next")));
+        assert!(io.replace_load(Path::new("latest")));
+        assert!(!wait(&mut io).current);
+        assert_eq!(io.pending.take().unwrap(), Path::new("latest"));
+    }
+
+    #[test]
+    fn profile_io_close_does_not_wait_for_a_blocked_worker() {
+        let mut io = ProfileIo::default();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        io.start("blocked".into(), true, move || {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+            Ok(ProfileResult::Saved)
+        })
+        .unwrap();
+        let start = Instant::now();
+        drop(io);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        let _ = tx.send(());
+    }
 
     #[test]
     fn only_core_warnings_and_errors_reach_the_notice_strip() {

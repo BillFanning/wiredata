@@ -43,12 +43,71 @@ use super::{
 /// read back), inputs reflect the last poll.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SerialControlLines {
+    pub rts_status: OutputStatus,
+    pub dtr_status: OutputStatus,
     pub rts: bool,
     pub dtr: bool,
     pub cts: bool,
     pub dsr: bool,
     pub dcd: bool,
     pub ri: bool,
+}
+
+/// Confirmation for the last command on this run. The level itself remains
+/// the last confirmed value even if the device refused a later write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputStatus {
+    #[default]
+    Confirmed,
+    Pending(bool),
+    Rejected(bool, io::ErrorKind, Option<i32>),
+    Disconnected,
+}
+
+impl OutputStatus {
+    pub fn confirmed(self, level: bool) -> Option<bool> {
+        (self == Self::Confirmed).then_some(level)
+    }
+
+    pub fn notice(self, port: &str, line: &str) -> Option<String> {
+        let level = |on| if on { "high" } else { "low" };
+        Some(match self {
+            Self::Confirmed => return None,
+            Self::Pending(on) => format!("{port}: setting {line} {}…", level(on)),
+            Self::Disconnected => format!("{port}: disconnected before confirming {line}"),
+            Self::Rejected(on, kind, code) => {
+                let why = code
+                    .map(io::Error::from_raw_os_error)
+                    .unwrap_or_else(|| kind.into());
+                format!(
+                    "{port}: could not set {line} {} ({why}). Level unknown.",
+                    level(on)
+                )
+            }
+        })
+    }
+}
+
+impl SerialControlLines {
+    pub(crate) fn admit(&mut self, cmd: SerialControlCommand) -> bool {
+        let (state, on) = match cmd {
+            SerialControlCommand::SetRts(on) => (&mut self.rts_status, on),
+            SerialControlCommand::SetDtr(on) => (&mut self.dtr_status, on),
+        };
+        if matches!(state, OutputStatus::Pending(_)) {
+            return false;
+        }
+        *state = OutputStatus::Pending(on);
+        true
+    }
+
+    pub(crate) fn disconnected(&mut self) {
+        for state in [&mut self.rts_status, &mut self.dtr_status] {
+            if matches!(state, OutputStatus::Pending(_)) {
+                *state = OutputStatus::Disconnected;
+            }
+        }
+    }
 }
 
 /// Authoritative Serial Transport-to-Pipeline backpressure for one channel run.
@@ -799,11 +858,33 @@ fn service_control_lines_at(
 ) {
     let mut changed = false;
     while let Ok(cmd) = ctl.commands.try_recv() {
-        let applied = match cmd {
-            SerialControlCommand::SetRts(on) => reader.set_rts(on).map(|()| lines.rts = on),
-            SerialControlCommand::SetDtr(on) => reader.set_dtr(on).map(|()| lines.dtr = on),
+        let (on, result) = match cmd {
+            SerialControlCommand::SetRts(on) => (on, reader.set_rts(on)),
+            SerialControlCommand::SetDtr(on) => (on, reader.set_dtr(on)),
         };
-        changed |= applied.is_ok();
+        let status = match result {
+            Ok(()) => OutputStatus::Confirmed,
+            Err(e) => OutputStatus::Rejected(on, e.kind(), e.raw_os_error()),
+        };
+        // Never hold the snapshot lock while waiting on the device.
+        let mut shared = lock_recover(&ctl.state);
+        match cmd {
+            SerialControlCommand::SetRts(_) => {
+                if status == OutputStatus::Confirmed {
+                    lines.rts = on;
+                }
+                shared.rts = lines.rts;
+                shared.rts_status = status;
+            }
+            SerialControlCommand::SetDtr(_) => {
+                if status == OutputStatus::Confirmed {
+                    lines.dtr = on;
+                }
+                shared.dtr = lines.dtr;
+                shared.dtr_status = status;
+            }
+        }
+        changed = true;
     }
     // A just-applied command re-polls immediately (fresh feedback on lines a
     // driven RTS/DTR may loop back); otherwise honor the cadence.
@@ -823,7 +904,14 @@ fn service_control_lines_at(
     if changed {
         // Recover a poisoned cell rather than skipping the write: dropping a
         // live line change would freeze the panel on stale values (`core::sync`).
-        *lock_recover(&ctl.state) = *lines;
+        // Preserve a pending command submitted during the input poll.
+        let mut shared = lock_recover(&ctl.state);
+        shared.cts = lines.cts;
+        shared.dsr = lines.dsr;
+        shared.dcd = lines.dcd;
+        shared.ri = lines.ri;
+        *lines = *shared;
+        drop(shared);
         let _ = ctl
             .events
             .try_send(RuntimeEvent::ControlLinesChanged(channel_id));
@@ -1198,6 +1286,95 @@ mod tests {
         assert!(lines.cts);
         assert!(lines.rts, "RTS was set on at open");
         cancel.cancel();
+    }
+
+    #[test]
+    fn lc12_an_output_rejection_is_visible_then_recovers_without_stopping_reads() {
+        struct Device;
+        impl BlockingReader for Device {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                buf[0] = 7;
+                Ok(1)
+            }
+            fn set_rts(&mut self, on: bool) -> io::Result<()> {
+                if on {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                }
+            }
+            fn set_dtr(&mut self, on: bool) -> io::Result<()> {
+                if on {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let (commands, inbox) = mpsc::channel(2);
+        let (events, mut changes) = mpsc::channel(2);
+        let mut lines = SerialControlLines {
+            rts: true,
+            ..Default::default()
+        };
+        let mut hooks = SerialControlHooks {
+            commands: inbox,
+            events,
+            state: Arc::new(Mutex::new(lines)),
+        };
+        let mut device = Device;
+        let mut poll = Instant::now() + Duration::from_secs(1);
+        let id = ChannelId::new();
+        commands
+            .try_send(SerialControlCommand::SetRts(false))
+            .unwrap();
+        service_control_lines(&mut device, &mut hooks, &mut lines, id, &mut poll);
+        assert_eq!(
+            changes.try_recv().unwrap(),
+            RuntimeEvent::ControlLinesChanged(id)
+        );
+        let rejected = *hooks.state.lock().unwrap();
+        assert_eq!(rejected.rts_status.confirmed(rejected.rts), None);
+        assert!(rejected
+            .rts_status
+            .notice("COM7", "RTS")
+            .unwrap()
+            .contains("COM7: could not set RTS low"));
+        assert!(rejected.rts, "last confirmed high is retained");
+        commands
+            .try_send(SerialControlCommand::SetDtr(true))
+            .unwrap();
+        service_control_lines(&mut device, &mut hooks, &mut lines, id, &mut poll);
+        assert_eq!(lines.rts_status, rejected.rts_status);
+        assert!(lines
+            .dtr_status
+            .notice("COM7", "DTR")
+            .unwrap()
+            .contains("DTR high"));
+        commands
+            .try_send(SerialControlCommand::SetDtr(false))
+            .unwrap();
+        assert_ne!(
+            rejected,
+            SerialControlLines {
+                rts: true,
+                ..Default::default()
+            }
+        );
+        let mut byte = [0];
+        assert_eq!(device.read(&mut byte).unwrap(), 1);
+        assert_eq!(byte, [7]);
+        commands
+            .try_send(SerialControlCommand::SetRts(true))
+            .unwrap();
+        service_control_lines(&mut device, &mut hooks, &mut lines, id, &mut poll);
+        assert_eq!(
+            *hooks.state.lock().unwrap(),
+            SerialControlLines {
+                rts: true,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]

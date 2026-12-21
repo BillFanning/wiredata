@@ -27,6 +27,7 @@ default = []
 serde   = ["dep:serde"]
 
 [dev-dependencies]
+serde_json = "1"
 # Unit tests live at the bottom of each source file per project convention.
 # proptest generates sentences for the build-then-parse round trip.
 proptest = { workspace = true }

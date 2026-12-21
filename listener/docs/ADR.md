@@ -4280,6 +4280,25 @@ periodic data. The first matching update commits the marker and any clear.
 Late updates after a switch or close are ignored. A rejected switch keeps the
 history and requests closure of the previous port.
 
+## ADR-120 — Recording evidence and operator feedback
+
+**Status:** Accepted 2026-12-21.
+
+A refused Begin counts once per tap even if retirement also reports the
+discarded queue. Repeated identical warnings are rate limited. Independent
+failures still count. Storage totals match literal segment names before
+considering index suffixes. Idle marker lines end the current rendering row
+while keeping any partial character for the next read.
+
+The socket retains its cumulative observed Linux drop count separately from
+the notice queue. A fresh socket starts a new count. A line command belongs
+to the active serial connection. The panel can show a pending or rejected
+write without presenting an unconfirmed level as current.
+
+A refused startup check or resume settles with instructions for the operator.
+A later workspace selection cancels pending startup intent. Late results
+cannot restart a cancelled countdown.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_

@@ -163,6 +163,19 @@ Only workspace tests call the parsers, so no application behaviour changes.
 
 ---
 
+## ADR-98 — AIS talker compatibility
+
+**Status:** Accepted 2026-12-21.
+
+Previous tagged sources returned a static formatter string. Supporting
+other talker identifiers requires an owned formatter. Consumers should
+accept String and borrow it when needed. Struct literals must supply the
+talker. The constructor defaults to AI. With serde, missing talker fields
+in older named-field data also default to AI. Explicit values survive a
+round trip. This does not establish compatibility for positional binary
+encodings or change application profile formats. Review the breaking API
+before publishing the independently versioned library.
+
 ## Open questions
 
 **OQ-4 — `nmea0183` library MSRV policy.** ADR-008 sets the workspace MSRV to current stable Rust. The `nmea0183` library, intended for crates.io publication, may benefit from a looser MSRV to accommodate cautious downstream users. The policy (e.g., N-6 months of stable releases) and the mechanism (per-crate `rust-version` override) are deferred to a future ADR when publication approaches. See ADR-008 (in `talker/docs/ADR.md`) for context.

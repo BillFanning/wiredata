@@ -389,6 +389,7 @@ pub struct ChannelPipeline {
     kernel_drops: super::channel::KernelDropTally,
     /// This run's lines about those drops (ADR-111).
     kernel_drop_log: KernelDropLog,
+    socket_drops: Option<crate::transport::udp::SocketDrops>,
     /// Compiled find/trigger rules (§50.2, §165); empty when none are configured.
     match_rules: MatchRuleSet,
     /// Whether this run has already noted a boundary split (§50.2). Only the
@@ -470,6 +471,7 @@ struct Tap<S> {
     generation: Arc<()>,
     episodes_seen: u64,
     automatic_begins_suppressed: u64,
+    last_refusal: Option<(String, Instant)>,
     /// "Record on start" (§53, §54): when set, `run_channel` begins once at
     /// startup, through the same path as the live Record toggle, so a start
     /// failure (e.g. Refuse over an existing file) records a diagnostic and
@@ -488,6 +490,7 @@ impl<S> Default for Tap<S> {
             generation: Arc::new(()),
             episodes_seen: 0,
             automatic_begins_suppressed: 0,
+            last_refusal: None,
             auto_begin: false,
             disk: DiskWatch::default(),
         }
@@ -644,6 +647,7 @@ impl ChannelPipeline {
             notify_log: HashMap::new(),
             kernel_drops: super::channel::KernelDropTally::default(),
             kernel_drop_log: KernelDropLog::default(),
+            socket_drops: None,
             match_rules: MatchRuleSet::compile(&[]),
             boundary_split_noted: false,
             recent_matches: DropOldestQueue::with_capacity(RECENT_MATCHES_CAP),
@@ -787,6 +791,18 @@ impl ChannelPipeline {
     pub(crate) fn with_kernel_drop_tally(mut self, tally: super::channel::KernelDropTally) -> Self {
         self.kernel_drops = tally;
         self
+    }
+
+    pub(crate) fn watch_socket_drops(&mut self, counter: crate::transport::udp::SocketDrops) {
+        self.socket_drops = Some(counter);
+    }
+
+    fn reconcile_socket_drops(&mut self) {
+        if let Some(counter) = &self.socket_drops {
+            let total = counter.total();
+            self.transport_health.udp_kernel_drops = CounterAvailability::Available(total);
+            self.note_kernel_drops(total, Instant::now());
+        }
     }
 
     /// Note this run's socket drop count, `total`, as Linux reported it at
@@ -1073,6 +1089,7 @@ impl ChannelPipeline {
     /// recorder opens files and meets faults in its own task, so on a quiet
     /// stream there is no later chunk to report them on.
     pub fn poll_recorders(&mut self) {
+        self.reconcile_socket_drops();
         self.collect_recording_evidence();
         let raw = self
             .raw_recorder
@@ -1134,6 +1151,12 @@ impl ChannelPipeline {
                 None,
             ),
             RecorderReport::SegmentOpened { path, kind } => {
+                if current {
+                    match tap {
+                        RecordingTap::Raw => self.raw.last_refusal = None,
+                        RecordingTap::Display => self.display.last_refusal = None,
+                    }
+                }
                 let file = path.map_or_else(|| "its file".to_owned(), |p| p.display().to_string());
                 match kind {
                     OpenKind::First => (
@@ -1225,6 +1248,17 @@ impl ChannelPipeline {
                 )
             }
             RecorderReport::CouldNotBegin { detail } => {
+                let last = match tap {
+                    RecordingTap::Raw => &mut self.raw.last_refusal,
+                    RecordingTap::Display => &mut self.display.last_refusal,
+                };
+                let now = Instant::now();
+                let repeat = current && last.as_ref().is_some_and(|(reason, at)|
+                    reason == &detail && now.saturating_duration_since(*at) < NOTIFY_LOG_EVERY
+                );
+                if current && !repeat {
+                    *last = Some((detail.clone(), now));
+                }
                 let target = if !current { None } else { match tap {
                     RecordingTap::Raw => self
                         .raw
@@ -1241,7 +1275,7 @@ impl ChannelPipeline {
                     .map(|(dest, overwrite)| format!(" to {dest} (on-exists: {overwrite:?})"))
                     .unwrap_or_default();
                 (
-                    Some(Diagnostic::error(format!(
+                    (!repeat).then(|| Diagnostic::error(format!(
                         "could not begin {what}{to}: {detail}"
                     ))),
                     Some(RuntimeEvent::RecordingFaulted(self.channel_id, tap)),
@@ -1506,14 +1540,13 @@ impl ChannelPipeline {
     /// The `MatchTriggered` event and `recent_matches` log (written by the
     /// caller) are the marker's display/event surfaces.
     fn write_mark(&mut self, text: &str) {
-        let text = text.to_owned();
         let channel_id = self.channel_id;
         let pos = self.stream_pos_now();
         if let Some(rec) = self.display_recorder.as_mut() {
             rec.recording.try_record(
                 RenderedOutput {
                     channel_id,
-                    text,
+                    text: rec.renderer.idle_line(text),
                     timestamp: None,
                 },
                 pos,
@@ -1824,6 +1857,7 @@ impl ChannelPipeline {
                 self.raw.settings = Some(settings);
             }
         }
+        self.raw.last_refusal = None;
         if enabled {
             self.begin_recording(BeginOrigin::User).await;
         } else {
@@ -2070,6 +2104,9 @@ impl ChannelPipeline {
         for report in finalized.reports {
             self.note_recorder_report_for(tap, report, current);
         }
+        if finalized.refused {
+            return;
+        }
         let what = format!(
             "{} recording{}",
             tap.label(),
@@ -2115,6 +2152,7 @@ impl ChannelPipeline {
                 self.display.settings = Some(settings);
             }
         }
+        self.display.last_refusal = None;
         if enabled {
             self.begin_display_recording(BeginOrigin::User).await;
         } else {
@@ -2227,6 +2265,7 @@ impl ChannelPipeline {
                 channel_id: _,
                 dropped,
             } => {
+                let dropped = self.socket_drops.as_ref().map(|c| c.total()).or(dropped);
                 self.transport_health.udp_kernel_drops = dropped.map_or(
                     CounterAvailability::Unsupported,
                     CounterAvailability::Available,
@@ -2479,6 +2518,7 @@ impl ChannelPipeline {
                 .record(finalization_incomplete(&self.channel_name, grace));
         }
         self.flush_notify_log();
+        self.reconcile_socket_drops();
         self.flush_kernel_drop_log();
         self.record_event("Channel stopped");
     }
@@ -3434,6 +3474,60 @@ mod tests {
             p.apply_pending_records().await;
             assert_eq!(p.diagnostics().errors().count(), 6);
         }
+    }
+
+    #[tokio::test]
+    async fn refused_spans_count_once_per_attempt_without_a_stop_error() {
+        let cid = ChannelId::new();
+        let raw = temp_path("refused-span-raw");
+        let disp = temp_path("refused-span-display");
+        for path in [&raw, &disp] {
+            tokio::fs::write(path, b"keep").await.unwrap();
+        }
+        let mut p = pipeline(cid, PipelineCapacities::default())
+            .with_match_rules(&[
+                byte_rule("begin", b"B", begin(RecordTarget::Both)),
+                byte_rule(
+                    "stop",
+                    b"S",
+                    vec![MatchAction::Record {
+                        target: RecordTarget::Both,
+                        control: RecordControl::Stop,
+                    }],
+                ),
+            ])
+            .with_recording_settings(RawRecordingSettings {
+                overwrite: OverwritePolicy::Refuse,
+                ..raw_settings(&raw)
+            })
+            .with_display_recording_settings(DisplayRecordingSettings {
+                destination: disp.clone(),
+                channel_name: "guarded".into(),
+                overwrite: OverwritePolicy::Refuse,
+                file_rotation: FileRotationPolicy::None,
+                queue_budget: DEFAULT_QUEUE_BUDGET,
+                size_cap: DEFAULT_SIZE_CAP,
+                extra: DisplayExtra {
+                    renderer: DisplayView::default(),
+                    mark_gaps: false,
+                },
+            });
+        for _ in 0..4 {
+            p.ingest(bytes_chunk(cid, b"BS"));
+            p.apply_pending_records().await;
+            p.drain_retiring().await;
+        }
+        p.finish().await;
+        for path in [raw, disp] {
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), b"keep");
+            tokio::fs::remove_file(path).await.unwrap();
+        }
+        assert_eq!(p.recording_faults.counts(), [4, 4]);
+        assert_eq!(errors_starting(&p, "could not begin"), 2);
+        assert!(!p
+            .diagnostics()
+            .errors()
+            .any(|d| d.message.contains("faulted while stopping")));
     }
 
     #[tokio::test]
@@ -4852,6 +4946,38 @@ mod tests {
     /// run's drops. Five minutes passing is stood in for by moving the last
     /// line's time back.
     #[tokio::test]
+    async fn lc11_full_notice_lane_preserves_kernel_tally_across_wrap_and_restart() {
+        let cid = ChannelId::new();
+        let tally = super::super::channel::KernelDropTally::default();
+        for (drops, expected) in [
+            (vec![u32::MAX, 4, 4], (1u64 << 32) + 4),
+            (vec![3], (1u64 << 32) + 7),
+        ] {
+            let counter = crate::transport::udp::SocketDrops::default();
+            let mut p =
+                pipeline(cid, PipelineCapacities::default()).with_kernel_drop_tally(tally.clone());
+            p.watch_socket_drops(counter.clone());
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            tx.try_send(TransportNotice::UdpKernelDrops {
+                channel_id: cid,
+                dropped: Some(0),
+            })
+            .unwrap();
+            let mut previous = 0;
+            for value in drops {
+                counter.observe(&mut previous, value, Some(&tx), cid);
+            }
+            let stale = rx.try_recv().unwrap();
+            if expected > (1u64 << 32) + 4 {
+                p.record_notice(stale);
+            }
+            assert!(rx.try_recv().is_err());
+            p.finish().await;
+            assert_eq!(tally.get().dropped, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn dropped_datagrams_are_said_once_then_counted() {
         let cid = ChannelId::new();
         let tally = super::super::channel::KernelDropTally::default();
@@ -5815,6 +5941,88 @@ mod tests {
         p.finish().await;
         assert!(p.stats().incomplete_recording_evidence);
         assert!(p.finalization_abandoned());
+    }
+
+    // The real lazy-open path must replay the earlier annotation even
+    // when a later read completes the Begin. Exhaust the trigger's partitions.
+    #[tokio::test]
+    async fn integrated_partition_begin_and_stop() {
+        let mut at = ChunkTime::now();
+        at.wall_clock = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let mut reference = None;
+        for mask in 0..32 {
+            let mode = OverwritePolicy::Refuse;
+            let cid = ChannelId::new();
+            let path = temp_path("spans");
+            let mut settings = raw_settings(&path);
+            settings.overwrite = mode;
+            let mut p = pipeline(cid, PipelineCapacities::default())
+                .with_match_rules(&[
+                    byte_rule(
+                        "mark",
+                        b"A",
+                        vec![MatchAction::Mark {
+                            timestamp: Some(crate::config::MarkTimestamp {
+                                position: MarkPosition::After,
+                                style: Default::default(),
+                                format: Default::default(),
+                                separator: "!".into(),
+                            }),
+                        }],
+                    ),
+                    byte_rule("begin", b"ABC", begin(RecordTarget::Both)),
+                    byte_rule(
+                        "stop",
+                        b"X",
+                        vec![MatchAction::Record {
+                            target: RecordTarget::Both,
+                            control: RecordControl::Stop,
+                        }],
+                    ),
+                ])
+                .with_recording_settings(settings)
+                .with_display_recording_settings(DisplayRecordingSettings {
+                    destination: path.with_extension("disp"),
+                    channel_name: "spans".into(),
+                    overwrite: mode,
+                    file_rotation: FileRotationPolicy::None,
+                    queue_budget: DEFAULT_QUEUE_BUDGET,
+                    size_cap: DEFAULT_SIZE_CAP,
+                    extra: DisplayExtra {
+                        renderer: DisplayView::default(),
+                        mark_gaps: false,
+                    },
+                });
+
+            let mut start = 0;
+            for end in 1..=6 {
+                if end != 6 && mask & (1 << (end - 1)) == 0 {
+                    continue;
+                }
+                let mut item = bytes_chunk(cid, &b"ABC1Xz"[start..end]);
+                item.received_at = at;
+                p.ingest(item);
+                p.apply_pending_records().await;
+                if (3..5).contains(&end) {
+                    assert!(
+                        p.raw_recording_state().is_some() && p.display_recording_state().is_some()
+                    );
+                }
+                start = end;
+            }
+            assert!(p.raw_recording_state().is_none() && p.display_recording_state().is_none());
+            p.finish().await;
+            let raw = std::fs::read(&path).unwrap();
+            let display = std::fs::read_to_string(path.with_extension("disp")).unwrap();
+            std::fs::remove_file(path.with_extension("disp")).unwrap();
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(raw, b"ABC1X");
+            assert!(
+                display.starts_with('A') && display.ends_with("!BC1X"),
+                "{display:?}"
+            );
+            assert_eq!(&display, reference.get_or_insert_with(|| display.clone()));
+        }
     }
 
     #[tokio::test]
@@ -7090,6 +7298,80 @@ mod placement_tests {
         (captured.text(), view_text(&p))
     }
 
+    // Both recorders are in memory. The idle instant and each arrival
+    // are fixed, so only read boundaries differ between executions.
+    async fn integrated_partition_run(
+        input: &[u8],
+        sizes: &[usize],
+        at: ChunkTime,
+    ) -> (Vec<u8>, String, Vec<Option<u64>>) {
+        let cid = ChannelId::new();
+        let raw = RawCaptured::default();
+        let rules = [
+            rule("short", b"A", vec![timestamp(MarkPosition::After)]),
+            rule("long", b"ABC", vec![timestamp(MarkPosition::After)]),
+            MatchRule {
+                name: "quiet".into(),
+                condition: MatchCondition::Idle { timeout_ms: 100 },
+                actions: vec![marker()],
+                enabled: true,
+            },
+            rule(
+                "stop",
+                b"X",
+                vec![MatchAction::Record {
+                    target: RecordTarget::Both,
+                    control: RecordControl::Stop,
+                }],
+            ),
+        ];
+        let (p, captured) = recorded(cid, &rules);
+        let mut p = p.with_raw_recorder(start_raw_recording(raw.clone(), DEFAULT_QUEUE_BUDGET));
+        for (index, part) in [input, &b"Xtail"[..]].into_iter().enumerate() {
+            let mut rest = part;
+            let mut times = at;
+            if index == 1 {
+                p.evaluate_idle_rules(at.monotonic + Duration::from_millis(200));
+                times.monotonic += Duration::from_millis(250);
+            }
+            for n in sizes.iter().cycle() {
+                if rest.is_empty() {
+                    break;
+                }
+                let (chunk, next) = rest.split_at((*n).min(rest.len()));
+                p.ingest(read(cid, chunk, times));
+                p.apply_pending_records().await;
+                rest = next;
+            }
+        }
+        assert!(p.raw_recording_state().is_none() && p.display_recording_state().is_none());
+        p.finish().await;
+        let bytes = raw.0.lock().unwrap().clone();
+        assert_eq!(bytes, [input, b"X"].concat());
+        let disp = captured.text();
+        assert!(disp.contains("MARK") && disp.ends_with('X'), "{disp:?}");
+        (
+            bytes,
+            disp,
+            p.recent_matches.iter().map(|m| m.byte_offset).collect(),
+        )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(if cfg!(debug_assertions) { 48 } else { 1024 }))]
+        #[test]
+        fn integrated_partition_idle_and_stop(
+            data in proptest::collection::vec(prop::sample::select(b"ABC\t1".to_vec()),0..40),
+            sizes in proptest::collection::vec(1usize..6,1..18)
+        ){
+            let at=ChunkTime::now();
+            let input=[b"ABC".as_slice(),&data,"é".as_bytes()].concat();
+            let baseline=block_on(integrated_partition_run(&input,&[128],at));
+            let split=block_on(integrated_partition_run(&input,&sizes,at));
+            prop_assert_eq!(baseline,split);
+        }
+    }
+
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -7378,6 +7660,41 @@ mod placement_tests {
             "{writes:?}"
         );
         assert!(captured.text().ends_with("$GPGGA END"), "{writes:?}");
+    }
+
+    #[tokio::test]
+    async fn lc13_idle_breaks_reset_columns_and_keep_pending_characters() {
+        use crate::display::DisplayMode::{Hex, Rendered};
+        for (mode, before, after, expected) in [
+            (Hex, &b"A"[..], &b"B"[..], "41\nM\n42"),
+            (Rendered, b"A", b"\tB", "A\nM\n        B"),
+            (Rendered, b"\xe2", b"\x82\xac", "\nM\n€"),
+        ] {
+            let cid = ChannelId::new();
+            let captured = Captured::default();
+            let raw = RawCaptured::default();
+            let mut p = ChannelPipeline::new(
+                cid,
+                PipelineCapacities::default(),
+                crate::record::physical::test_run(),
+            )
+            .with_raw_recorder(start_raw_recording(raw.clone(), DEFAULT_QUEUE_BUDGET));
+            p.set_display_recorder(
+                DisplayView {
+                    mode,
+                    ..Default::default()
+                },
+                start_display_recording(captured.clone(), DEFAULT_QUEUE_BUDGET),
+            );
+            p.write_mark("\nM\n");
+            p.write_mark("\nM\n");
+            p.ingest(read(cid, before, ChunkTime::now()));
+            p.write_mark("\nM\n");
+            p.ingest(read(cid, after, ChunkTime::now()));
+            p.finish().await;
+            assert_eq!(captured.text(), format!("\nM\n\nM\n{expected}"));
+            assert_eq!(*raw.0.lock().unwrap(), [before, after].concat());
+        }
     }
 
     /// Test 8: the `.raw` never waits, and an After timestamp never holds
