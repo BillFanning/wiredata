@@ -138,7 +138,7 @@ pub(super) struct Unowned {
 #[derive(Default)]
 struct UnownedErrors {
     channels: HashMap<ChannelId, String>,
-    linemon: Option<String>,
+    linemon: Option<(uuid::Uuid, String)>,
 }
 
 impl Unowned {
@@ -151,7 +151,9 @@ impl Unowned {
                 UiUpdate::ChannelError(id, why) => {
                     errors.channels.insert(id, why);
                 }
-                UiUpdate::Linemon(LinemonUpdate::Error(why)) => errors.linemon = Some(why),
+                UiUpdate::Linemon(id, LinemonUpdate::Error(why)) => {
+                    errors.linemon = Some((id, why))
+                }
                 other => return Err(other),
             }
         }
@@ -167,8 +169,8 @@ impl Unowned {
     /// One unread error, if any.
     pub(super) fn take(&self) -> Option<UiUpdate> {
         let mut errors = lock_recover(&self.errors);
-        if let Some(why) = errors.linemon.take() {
-            return Some(UiUpdate::Linemon(LinemonUpdate::Error(why)));
+        if let Some((id, why)) = errors.linemon.take() {
+            return Some(UiUpdate::Linemon(id, LinemonUpdate::Error(why)));
         }
         let id = *errors.channels.keys().next()?;
         let why = errors.channels.remove(&id)?;
@@ -254,14 +256,17 @@ mod tests {
         }
         unowned.keep(UiUpdate::ChannelError(b, "b".into())).unwrap();
         unowned
-            .keep(UiUpdate::Linemon(LinemonUpdate::Error("l".into())))
+            .keep(UiUpdate::Linemon(
+                uuid::Uuid::nil(),
+                LinemonUpdate::Error("l".into()),
+            ))
             .unwrap();
         assert_eq!(unowned.len(), 3);
         let mut taken = Vec::new();
         while let Some(update) = unowned.take() {
             taken.push(match update {
                 UiUpdate::ChannelError(_, why) => why,
-                UiUpdate::Linemon(LinemonUpdate::Error(why)) => why,
+                UiUpdate::Linemon(_, LinemonUpdate::Error(why)) => why,
                 _ => unreachable!(),
             });
         }

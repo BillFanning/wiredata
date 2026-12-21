@@ -123,11 +123,14 @@ ADR-046:
   stream, naming it and the error. A lost standard output is also said on
   standard error. Listener learns of the loss only when it next writes to that
   stream, and the exit code does not change.
-- **Stop signals.** Ctrl-C, SIGTERM on Linux, and console close, logoff and
+- **Stop signals.** Ctrl-C, SIGTERM and terminal hangup (SIGHUP) on Unix, and console close, logoff and
   shutdown on Windows all perform the graceful stop of §113. A stop request is
   acted on even while a port is still opening: the open is left behind, and the
   other Channels stop gracefully (ADR-052). The event log (§118) records which
   request stopped the run.
+- **Transport health at stop** (ADR-119). Use the effective Channel states
+  just before shutdown. An unfinished reconnect counts as down. A recovered
+  Channel counts as up even if the next periodic check has not run.
 - **A recording down at the stop counts** (ADR-107). A recording that was not
   recording when the run stopped, because it was in a gap, faulted while
   stopping or never began, makes the run degraded (exit 3), and its summary
@@ -1163,7 +1166,9 @@ it is not opened from Listener, and Listener need not be running.
   chosen while started, such as choosing Serial before a serial port, closes
   the port and is marked too. The status line then says to choose a port, which
   opens as soon as it is chosen. **Clear** empties the display. With **Clear display on port change**
-  ticked, choosing another port empties it too; it starts unticked.
+  ticked, a confirmed switch empties it too. It starts unticked.
+  A failed open leaves the existing history intact. Bytes, line levels,
+  errors and snapshots from earlier requests cannot update the new session.
 - **Pause.** Pause stops the display, not reception. Bytes that arrive while
   the display is paused are not shown.
 - **Copy.** Copy scroll buffer puts the whole scroll buffer on the clipboard, as

@@ -467,11 +467,12 @@ fn refused(refusal: Refusal) -> OrchestratorError {
 async fn open_interface(
     prepared: Result<(PipelineCapacities, UnopenedInterface), OrchestratorError>,
     run: &Run,
+    withdrawn: &Arc<AtomicBool>,
 ) -> Result<(PipelineCapacities, OpenedInterface), OrchestratorError> {
     let (caps, interface) = prepared?;
     let opened = match interface {
         UnopenedInterface::Serial(transport) => transport
-            .open_on(run.lane(Lane::Thread).await)
+            .open_on(run.lane(Lane::Thread).await, Arc::clone(withdrawn))
             .await
             .map(OpenedInterface::Serial)
             .map_err(OrchestratorError::SerialOpen),
@@ -996,6 +997,8 @@ pub struct Listener {
     /// Tests hold every open until a permit is added here.
     #[cfg(test)]
     open_hold: Option<Arc<tokio::sync::Semaphore>>,
+    #[cfg(test)]
+    dispatches: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Listener {
@@ -1021,6 +1024,8 @@ impl Listener {
             open_delay: None,
             #[cfg(test)]
             open_hold: None,
+            #[cfg(test)]
+            dispatches: Arc::default(),
         }
     }
 
@@ -1709,6 +1714,8 @@ impl Listener {
         let orphans = Arc::clone(&self.orphans);
         let settlements = Arc::clone(&self.settlements);
         #[cfg(test)]
+        let dispatches = self.dispatches.clone();
+        #[cfg(test)]
         let (delay, hold) = (self.open_delay, self.open_hold.clone());
         let pins = self
             .channels
@@ -1737,6 +1744,10 @@ impl Listener {
                     drained,
                 });
             }
+            // Settle the old run even if Stop withdrew its replacement.
+            if reopen && withdrawn.load(Ordering::Acquire) {
+                return;
+            }
             let reservation = match admission {
                 Admission::Now(run) => Ok(run),
                 Admission::AfterDrain { prior, pending } => pool
@@ -1756,6 +1767,9 @@ impl Listener {
             }
             let (opened, reservation) = match reservation {
                 Ok(run) => {
+                    if withdrawn.load(Ordering::Acquire) {
+                        return;
+                    }
                     let mut prepared = prepared;
                     if !pins.is_empty() {
                         use crate::record::{physical, segments::read_marker};
@@ -1778,7 +1792,12 @@ impl Listener {
                             prepared = Err(OrchestratorError::DestinationChanged(e.to_string()));
                         }
                     }
-                    (open_interface(prepared, &run).await, Some(run))
+                    if withdrawn.load(Ordering::Acquire) {
+                        return;
+                    }
+                    #[cfg(test)]
+                    dispatches.fetch_add(1, Ordering::Relaxed);
+                    (open_interface(prepared, &run, &withdrawn).await, Some(run))
                 }
                 Err(refusal) => (Err(refusal), None),
             };
@@ -3403,6 +3422,39 @@ mod tests {
     /// Put a Channel in Faulted with no run, as a start fault leaves it.
     fn faulted_without_a_run(listener: &mut Listener, id: ChannelId) {
         listener.channels.get_mut(&id).unwrap().phase = Phase::Faulted { lingering: None };
+    }
+
+    #[tokio::test]
+    async fn p1b_withdrawal_prevents_physical_dispatch() {
+        for stop in [false, true] {
+            let mut listener = Listener::with_default_capacities();
+            let hold = listener.hold_opens_for_test();
+            let id = listener.add_channel(checked(udp_channel()));
+            listener.set_reconnect_policy(id, crate::config::ReconnectPolicy { enabled: true });
+            faulted_without_a_run(&mut listener, id);
+            let ticket = listener.begin_reconnect(id).unwrap();
+            tokio::task::yield_now().await;
+            let stopping = if stop {
+                Some(listener.begin_stop(id).unwrap())
+            } else {
+                listener
+                    .set_reconnect_policy(id, crate::config::ReconnectPolicy { enabled: false });
+                listener.set_reconnect_policy(id, crate::config::ReconnectPolicy { enabled: true });
+                None
+            };
+            hold.add_permits(1);
+            assert!(listener.finish_start(ticket.open().await).is_err());
+            if let Some(s) = stopping {
+                assert_eq!(listener.finish_stop(s.drain().await), None);
+            } else {
+                listener.stop(id).await.unwrap();
+            }
+            assert_eq!(listener.dispatches.load(Ordering::Relaxed), 0);
+            hold.add_permits(1);
+            listener.start(id).await.unwrap();
+            assert_eq!(listener.dispatches.load(Ordering::Relaxed), 1);
+            listener.stop(id).await.unwrap();
+        }
     }
 
     /// Turning reconnect off withdraws a reconnect open for good: turning it

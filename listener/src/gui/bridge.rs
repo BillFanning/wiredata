@@ -164,9 +164,9 @@ pub enum UiCommand {
     /// profile at `path` (§67–§71). The driver replies with `ProfileSaved` or, on an
     /// I/O/serialization error, `ProfileError`.
     SaveProfile(std::path::PathBuf),
-    /// Stop keeping the loaded profile's `index`th channel that could not load,
+    /// Stop keeping the loaded profile's selected channel that could not load,
     /// so the next save leaves it out.
-    ForgetKept(usize),
+    ForgetKept(uuid::Uuid),
     /// Replace the current workspace with the profile loaded from `path` (§70): every
     /// existing channel is stopped and removed, then the profile's channels are
     /// registered Stopped (load never starts a channel). The driver emits the usual
@@ -190,7 +190,7 @@ pub enum UiCommand {
     NewProfile,
     /// Open Linemon's hidden Channel with this config, or re-open it with a new
     /// one (spec §50.3). The newest config wins.
-    LinemonOpen(Box<ChannelConfig>),
+    LinemonOpen(uuid::Uuid, Box<ChannelConfig>),
     /// Close Linemon's port. The hidden Channel stops; nothing else is touched.
     LinemonClose,
     /// Set RTS on Linemon's open serial port (§161). Ignored when no port is open.
@@ -267,7 +267,7 @@ pub enum UiUpdate {
     ProfileNew,
     /// The loaded profile's channels that could not load, by name and why, in
     /// the order a save writes them back (§71). Empty once none are left.
-    KeptChannels(Vec<(String, String)>),
+    KeptChannels(Vec<(String, String, uuid::Uuid)>),
     /// Whether a registered profile can resume: its name, or why not (ADR-045).
     ResumeChecked(std::path::PathBuf, Result<String, String>),
     /// A registered profile resumed, at this time (ADR-045).
@@ -275,7 +275,7 @@ pub enum UiUpdate {
     /// The host's local addresses, or why the OS could not list them (§15).
     LocalAddresses(Result<Vec<LocalAddress>, String>),
     /// Something about Linemon's hidden Channel (spec §50.3).
-    Linemon(LinemonUpdate),
+    Linemon(uuid::Uuid, LinemonUpdate),
 }
 
 /// Terminal status of a batch member that was not cancelled.
@@ -329,6 +329,7 @@ impl UiUpdate {
             | Self::StreamDelta(..)
             | Self::Unsaved(_)
             | Self::Linemon(
+                _,
                 LinemonUpdate::Stream(_)
                 | LinemonUpdate::Snapshot(_)
                 | LinemonUpdate::ControlLines(_),
@@ -351,7 +352,7 @@ impl UiUpdate {
             | Self::ResumeChecked(..)
             | Self::Resumed(..)
             | Self::LocalAddresses(_)
-            | Self::Linemon(LinemonUpdate::Error(_)) => false,
+            | Self::Linemon(_, LinemonUpdate::Error(_)) => false,
         }
     }
 }
@@ -693,7 +694,7 @@ enum Step {
 /// What Linemon's window last asked of its hidden Channel (spec §50.3).
 enum LinemonRequest {
     /// Run on this config.
-    Open(Box<ChannelConfig>),
+    Open(uuid::Uuid, Box<ChannelConfig>),
     /// Stop.
     Close,
 }
@@ -703,6 +704,8 @@ enum LinemonRequest {
 /// it, and everything about it goes out as [`UiUpdate::Linemon`].
 struct LinemonChannel {
     id: ChannelId,
+    request: uuid::Uuid,
+    confirmed: bool,
     /// The window wants the port open. Polling and error reports follow it.
     open: bool,
     /// The newest request that arrived while a step of the hidden Channel was
@@ -1035,7 +1038,7 @@ pub struct Driver {
     listener: Listener,
     /// The loaded profile's channels that could not load, which a save writes
     /// back unchanged until they are removed (§71).
-    kept: Vec<KeptChannel>,
+    kept: Vec<(uuid::Uuid, KeptChannel)>,
     /// What a Save would have written when the profile was last loaded or
     /// saved; empty after New and at launch.
     saved: SavedForm,
@@ -1081,6 +1084,10 @@ pub struct Driver {
     /// A piece of profile file work is running off the loop. It is not a
     /// Channel step: Shutdown does not wait for it.
     profile_running: bool,
+    /// Only the latest accepted replacement can install a file result.
+    workspace_epoch: u64,
+    reading_epoch: Option<u64>,
+    stale_save: bool,
     /// The command that owns the piece running now.
     profile_owner: Option<Outcome>,
     /// Where the next status poll round starts.
@@ -1132,6 +1139,9 @@ impl Driver {
             checked_pins: None,
             profile_work: VecDeque::new(),
             profile_running: false,
+            workspace_epoch: 0,
+            reading_epoch: None,
+            stale_save: false,
             profile_owner: None,
             poll_rotation: PollRotation::default(),
             linemon: None,
@@ -1394,7 +1404,17 @@ impl Driver {
     /// commit and start "Apply & Restart" runs (§13).
     fn queue_linemon(&mut self, id: ChannelId, request: LinemonRequest) {
         let steps = match request {
-            LinemonRequest::Open(config) => self.commit_steps(id, Some(config), true),
+            LinemonRequest::Open(request, config) => {
+                if let Some(channel) = self.linemon.as_mut() {
+                    channel.request = request;
+                    channel.confirmed = false;
+                    channel.cursor = StreamPollCursor::default();
+                }
+                // A rejected configuration must not leave the old port
+                // running under the new request.
+                self.commit_steps(id, Some(config), true)
+                    .or_else(|| Some(vec![Step::StopIfLive]))
+            }
             LinemonRequest::Close => Some(vec![Step::StopIfLive]),
         };
         if let Some(steps) = steps {
@@ -1408,18 +1428,20 @@ impl Driver {
     fn linemon_request(&mut self, request: LinemonRequest) {
         let id = match (&self.linemon, &request) {
             (Some(linemon), _) => linemon.id,
-            (None, LinemonRequest::Open(config)) => {
+            (None, LinemonRequest::Open(request, config)) => {
                 let checked = match check_channel((**config).clone(), &DefaultConfig::default()) {
                     Ok(checked) => checked,
                     Err(errors) => {
                         let why = OrchestratorError::Invalid(errors).to_string();
-                        self.push(UiUpdate::Linemon(LinemonUpdate::Error(why)));
+                        self.push(UiUpdate::Linemon(*request, LinemonUpdate::Error(why)));
                         return;
                     }
                 };
                 let id = self.listener.add_channel(checked);
                 self.linemon = Some(LinemonChannel {
                     id,
+                    request: *request,
+                    confirmed: false,
                     open: false,
                     waiting: None,
                     cursor: StreamPollCursor::default(),
@@ -1432,7 +1454,7 @@ impl Driver {
         let Some(linemon) = self.linemon.as_mut() else {
             return;
         };
-        linemon.open = matches!(request, LinemonRequest::Open(_));
+        linemon.open = matches!(request, LinemonRequest::Open(..));
         if busy {
             linemon.waiting = Some(request);
         } else {
@@ -1509,7 +1531,12 @@ impl Driver {
                     Ok(()) => {
                         self.push(UiUpdate::ChannelReconfigured(id, details, config));
                     }
-                    Err(err) => self.push_channel_error(id, err),
+                    Err(err) => {
+                        if self.is_linemon(id) {
+                            self.steps.entry(id).or_default().queue.clear();
+                        }
+                        self.push_channel_error(id, err);
+                    }
                 }
             }
             Step::Remove => {
@@ -1638,6 +1665,9 @@ impl Driver {
                 }
                 steps.opening = None;
                 steps.started = result.is_ok();
+                if let Some(channel) = self.linemon.as_mut().filter(|l| l.id == id) {
+                    channel.confirmed = result.is_ok();
+                }
                 if let Some(member) = steps.batch.take() {
                     member.complete(match &result {
                         Ok(_) => BatchStartResult::Started,
@@ -1666,7 +1696,21 @@ impl Driver {
                 self.profile_running = false;
                 let owner = self.profile_owner.take();
                 let outer = std::mem::replace(&mut self.owner, owner);
-                self.land_profile(*done);
+                let stale = self
+                    .reading_epoch
+                    .take()
+                    .is_some_and(|epoch| epoch != self.workspace_epoch);
+                if std::mem::take(&mut self.stale_save) {
+                    if let ProfileDone::Saved { path, result } = *done {
+                        let message = match result {
+                            Ok(_) => format!("Saved the previous workspace to {}.", path.display()),
+                            Err(e) => format!("Saving the previous workspace failed: {e}"),
+                        };
+                        self.push(UiUpdate::WorkspaceNotice(message));
+                    }
+                } else if !stale {
+                    self.land_profile(*done);
+                }
                 self.owner = outer;
             }
         }
@@ -1689,6 +1733,8 @@ impl Driver {
         };
         let (work, owner) = work;
         self.profile_running = true;
+        self.reading_epoch =
+            (!matches!(work, ProfileWork::Save { .. })).then_some(self.workspace_epoch);
         self.profile_owner = owner;
         let done = self.done_tx.clone();
         let hook = self.file_hook();
@@ -1998,6 +2044,22 @@ impl Driver {
     async fn handle_command(&mut self, seq: Seq, cmd: UiCommand) -> bool {
         match cmd {
             UiCommand::AddChannel(config) => {
+                if self.reading_epoch == Some(self.workspace_epoch)
+                    || self.profile_work.iter().any(|(w, _)| {
+                        matches!(
+                            w,
+                            ProfileTurn::Run(ProfileWork::Load { .. } | ProfileWork::Resume { .. })
+                        )
+                    })
+                    || self.workspace.iter().any(|(w, _)| {
+                        matches!(w, WorkspaceStep::Clear { .. } | WorkspaceStep::Load { .. })
+                    })
+                {
+                    self.push(UiUpdate::WorkspaceNotice(
+                        "Channel not added. A profile replacement is in progress.".into(),
+                    ));
+                    return true;
+                }
                 let name = config.name.as_str().to_string();
                 let details = describe_interface(&config);
                 let echo = config.clone();
@@ -2185,27 +2247,33 @@ impl Driver {
             // `ProfileWork`).
             // After every load and step asked for before it (LG-4).
             UiCommand::SaveProfile(path) => self.queue_profile(ProfileTurn::Save(path)),
-            UiCommand::ForgetKept(index) => {
-                if index < self.kept.len() {
+            UiCommand::ForgetKept(id) => {
+                if let Some(index) = self.kept.iter().position(|(key, _)| *key == id) {
                     self.kept.remove(index);
                     self.push(UiUpdate::KeptChannels(self.kept_list()));
                 }
             }
             UiCommand::LoadProfile(path) => {
+                self.begin_replacement(false);
+                self.checked_pins = None;
                 self.queue_profile(ProfileTurn::Run(ProfileWork::Load { path }));
             }
             UiCommand::CheckResume(path) => {
                 self.queue_profile(ProfileTurn::Run(ProfileWork::CheckResume { path }));
             }
             UiCommand::Resume(path) => {
+                self.begin_replacement(false);
                 self.queue_profile(ProfileTurn::Run(ProfileWork::Resume { path }));
             }
             UiCommand::ListLocalAddresses => {
                 self.push(UiUpdate::LocalAddresses(local_addresses()));
             }
             UiCommand::NewProfile => self.new_profile(),
-            UiCommand::LinemonOpen(config) => {
-                self.linemon_request(LinemonRequest::Open(Box::new(linemon_config(*config))));
+            UiCommand::LinemonOpen(request, config) => {
+                self.linemon_request(LinemonRequest::Open(
+                    request,
+                    Box::new(linemon_config(*config)),
+                ));
             }
             UiCommand::LinemonClose => self.linemon_request(LinemonRequest::Close),
             UiCommand::LinemonSetRts(on) => self.linemon_set_line(true, on).await,
@@ -2239,7 +2307,7 @@ impl Driver {
                 .iter()
                 .filter_map(|id| self.listener.config(*id).cloned())
                 .collect(),
-            kept: self.kept.clone(),
+            kept: self.kept.iter().map(|(_, entry)| entry.clone()).collect(),
         }
     }
 
@@ -2250,7 +2318,12 @@ impl Driver {
             .channels
             .iter()
             .filter_map(|id| self.listener.config(*id));
-        !(configs.eq(self.saved.channels.iter()) && self.kept == self.saved.kept)
+        !(configs.eq(self.saved.channels.iter())
+            && self
+                .kept
+                .iter()
+                .map(|(_, entry)| entry)
+                .eq(self.saved.kept.iter()))
     }
 
     /// Queue profile file work as work of the command being handled.
@@ -2259,17 +2332,72 @@ impl Driver {
     }
 
     /// Each kept channel's name and why it could not load, for the list.
-    fn kept_list(&self) -> Vec<(String, String)> {
+    fn kept_list(&self) -> Vec<(String, String, uuid::Uuid)> {
         self.kept
             .iter()
-            .map(|kept| (kept.name.clone(), kept.why.clone()))
+            .map(|(id, kept)| (kept.name.clone(), kept.why.clone(), *id))
             .collect()
+    }
+
+    // File work already running may finish, even after New. Drop queued
+    // reads and invalidate the in-flight read before accepting another.
+    fn begin_replacement(&mut self, new: bool) {
+        let cancel_saves = new
+            || self.reading_epoch == Some(self.workspace_epoch)
+            || self.profile_work.iter().any(|(turn, _)| {
+                matches!(
+                    turn,
+                    ProfileTurn::Run(ProfileWork::Load { .. } | ProfileWork::Resume { .. })
+                )
+            })
+            || self
+                .workspace
+                .iter()
+                .any(|(step, _)| matches!(step, WorkspaceStep::Load { .. }));
+        self.workspace_epoch = self.workspace_epoch.wrapping_add(1);
+        self.supersede_queued_loads();
+        self.profile_work.retain(|(turn, _)| {
+            matches!(
+                turn,
+                ProfileTurn::Save(_) | ProfileTurn::Run(ProfileWork::Save { .. })
+            )
+        });
+        if new {
+            self.checked_pins = None;
+            self.stale_save = self.profile_running && self.reading_epoch.is_none();
+        }
+        // A queued Save has no snapshot yet. Never let it capture a
+        // different workspace. A snapshot already sent to disk stays valid.
+        if cancel_saves {
+            let mut cancelled = Vec::new();
+            self.profile_work.retain(|(turn, owner)| {
+                if new || matches!(turn, ProfileTurn::Save(_)) {
+                    cancelled.push(owner.clone());
+                    return false;
+                }
+                true
+            });
+            self.workspace.retain(|(step, owner)| {
+                if matches!(step, WorkspaceStep::Save(_)) {
+                    cancelled.push(owner.clone());
+                    return false;
+                }
+                true
+            });
+            for owner in cancelled {
+                let outer = std::mem::replace(&mut self.owner, owner);
+                self.push(UiUpdate::WorkspaceNotice(
+                    "Save cancelled because the requested workspace was replaced.".into(),
+                ));
+                self.owner = outer;
+            }
+        }
     }
 
     /// Tear the workspace down and leave it empty: every Channel is stopped
     /// (§8.5) and removed, then the selection and cursors are cleared.
     fn new_profile(&mut self) {
-        self.supersede_queued_loads();
+        self.begin_replacement(true);
         self.queue_removal_of_all();
         self.queue_workspace(WorkspaceStep::Clear { new_profile: true });
     }
@@ -2303,7 +2431,7 @@ impl Driver {
                         gone.name,
                         describe_channel_errors(&gone.errors)
                     ));
-                    self.kept.push(gone.into_kept());
+                    self.kept.push((uuid::Uuid::new_v4(), gone.into_kept()));
                     continue;
                 }
             };
@@ -2405,21 +2533,30 @@ impl Driver {
         let Some(linemon) = self.linemon.as_ref() else {
             return;
         };
-        if !linemon.open || linemon.waiting.is_some() {
+        if !linemon.open || !linemon.confirmed || linemon.waiting.is_some() {
             return;
         }
-        let (id, cursor) = (linemon.id, linemon.cursor.clone());
+        let (id, cursor, request) = (linemon.id, linemon.cursor.clone(), linemon.request);
         if let Some(snap) = self.listener.snapshot(id).await {
-            self.push(UiUpdate::Linemon(LinemonUpdate::Snapshot(Box::new(snap))));
+            self.push(UiUpdate::Linemon(
+                request,
+                LinemonUpdate::Snapshot(Box::new(snap)),
+            ));
         }
         // `None` for UDP, or a serial port not open yet.
         if let Some(lines) = self.listener.serial_control_lines(id) {
-            self.push(UiUpdate::Linemon(LinemonUpdate::ControlLines(lines)));
+            self.push(UiUpdate::Linemon(
+                request,
+                LinemonUpdate::ControlLines(lines),
+            ));
         }
         if let Some(delta) = self.listener.stream_delta(id, cursor.offset).await {
             let next = StreamPollCursor::past(&delta);
             let advance = !cursor.wants(&delta)
-                || self.push(UiUpdate::Linemon(LinemonUpdate::Stream(Box::new(delta))));
+                || self.push(UiUpdate::Linemon(
+                    request,
+                    LinemonUpdate::Stream(Box::new(delta)),
+                ));
             if advance {
                 if let Some(linemon) = self.linemon.as_mut() {
                     linemon.cursor = next;
@@ -2500,7 +2637,10 @@ impl Driver {
         // newest request: a failure of one already replaced is not news.
         if let Some(linemon) = self.linemon.as_ref().filter(|l| l.id == id) {
             if linemon.open && linemon.waiting.is_none() {
-                self.push(UiUpdate::Linemon(LinemonUpdate::Error(error.to_string())));
+                self.push(UiUpdate::Linemon(
+                    linemon.request,
+                    LinemonUpdate::Error(error.to_string()),
+                ));
             }
             return;
         }
@@ -3405,7 +3545,10 @@ mod tests {
         profile.save(&path).unwrap();
 
         driver.fail_profile_task = true;
-        driver.handle(UiCommand::LoadProfile(path.clone())).await;
+        // A Save is serialized with Load, whereas two Loads supersede.
+        driver.handle(UiCommand::SaveProfile(path.clone())).await;
+        driver.pump().await;
+        driver.pump().await;
         driver.handle(UiCommand::LoadProfile(path.clone())).await;
         driver.pump().await;
         let mut updates = Vec::new();
@@ -4214,13 +4357,13 @@ mod tests {
             .send(UiCommand::LoadProfile(path.clone()))
             .await
             .unwrap();
-        loop {
+        let kept_id = loop {
             if let UiUpdate::KeptChannels(kept) = next(&mut upd_rx).await {
                 assert_eq!(kept.len(), 1);
                 assert_eq!(kept[0].0, "Bad");
-                break;
+                break kept[0].2;
             }
-        }
+        };
         let saved = save(&cmd_tx, &mut upd_rx).await;
         assert_eq!(
             saved.channels.len(),
@@ -4229,7 +4372,7 @@ mod tests {
         );
         assert!(saved.channels.contains(&bad), "unchanged");
 
-        cmd_tx.send(UiCommand::ForgetKept(0)).await.unwrap();
+        cmd_tx.send(UiCommand::ForgetKept(kept_id)).await.unwrap();
         loop {
             if let UiUpdate::KeptChannels(kept) = next(&mut upd_rx).await {
                 assert!(kept.is_empty());
@@ -4738,6 +4881,123 @@ mod tests {
             }
         };
         (cmd_tx, upd_rx, id, handle)
+    }
+
+    #[tokio::test]
+    async fn p1b_new_fences_pending_profile_work() {
+        let recordings = temp_profile_path().with_extension("rec");
+        std::fs::create_dir_all(&recordings).unwrap();
+        crate::record::segments::marker_id(&recordings, true).unwrap();
+        let path = resume_profile(&recordings);
+        for request in [
+            UiCommand::LoadProfile(path.clone()),
+            UiCommand::Resume(path.clone()),
+            UiCommand::LoadProfile(temp_profile_path()),
+        ] {
+            let mut listener = Listener::with_default_capacities();
+            let events = listener.take_events().unwrap();
+            let (_tx, commands) = command_lanes(8);
+            let (updates, mut rx) = update_lanes(64);
+            let mut d = Driver::new(listener, events, commands, updates, Box::new(|| {}));
+            let (gate, _release) = FileGate::closed();
+            d.file_hook = gate.hook();
+            d.handle(request).await;
+            d.pump().await;
+            assert!(d.profile_running);
+            d.handle(UiCommand::NewProfile).await;
+            d.pump().await;
+            d.handle(UiCommand::AddChannel(Box::new(udp_config(free_udp_port()))))
+                .await;
+            let added = d.channels.clone();
+            assert_eq!(added.len(), 1);
+            gate.release();
+            let done = tokio::time::timeout(Duration::from_secs(5), d.done_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            d.on_done(done);
+            d.pump().await;
+            assert_eq!(d.channels, added);
+            assert!(d.steps.is_empty());
+            assert!(!read_all(&mut rx).iter().any(|u| matches!(
+                u,
+                UiUpdate::ProfileLoaded(_) | UiUpdate::ProfileError(_) | UiUpdate::Resumed(..)
+            )));
+        }
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(recordings.join(".wiredata-destination"));
+        let _ = std::fs::remove_dir(recordings);
+    }
+
+    #[tokio::test]
+    async fn p1b_save_between_replacements_cannot_capture_the_wrong_workspace() {
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        let (_tx, commands) = command_lanes(8);
+        let (updates, mut rx) = update_lanes(64);
+        let mut d = Driver::new(listener, events, commands, updates, Box::new(|| {}));
+        let first = temp_profile_path();
+        let second = temp_profile_path();
+        let save = temp_profile_path();
+        d.handle(UiCommand::LoadProfile(first)).await;
+        d.handle(UiCommand::SaveProfile(save.clone())).await;
+        d.handle(UiCommand::LoadProfile(second)).await;
+        assert!(read_all(&mut rx)
+            .iter()
+            .any(|u| matches!(u, UiUpdate::WorkspaceNotice(_))));
+        assert_eq!(d.profile_work.len(), 1);
+        assert!(!save.exists());
+    }
+
+    #[tokio::test]
+    async fn p1b_add_during_read_is_explicitly_refused() {
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        let (_tx, commands) = command_lanes(8);
+        let (updates, mut rx) = update_lanes(64);
+        let mut d = Driver::new(listener, events, commands, updates, Box::new(|| {}));
+        d.handle(UiCommand::LoadProfile(temp_profile_path())).await;
+        d.handle(UiCommand::AddChannel(Box::new(udp_config(free_udp_port()))))
+            .await;
+        assert!(d.channels.is_empty());
+        assert!(read_all(&mut rx)
+            .iter()
+            .any(|u| matches!(u, UiUpdate::WorkspaceNotice(_))));
+    }
+
+    #[tokio::test]
+    async fn p1b_retained_removal_is_idempotent_across_profiles() {
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        let (_tx, commands) = command_lanes(8);
+        let (updates, _rx) = update_lanes(64);
+        let mut d = Driver::new(listener, events, commands, updates, Box::new(|| {}));
+        let mut p = Profile::new("kept");
+        let mut a = udp_config(free_udp_port());
+        a.retention = crate::config::RetentionConfig::default();
+        let mut b = udp_config(free_udp_port());
+        b.name = a.name.clone();
+        b.retention = crate::config::RetentionConfig::default();
+        p.channels = vec![a, b.clone()];
+        d.owner = Some(d.updates.outcome(None));
+        d.register_profile(p.clone(), &[]);
+        assert_eq!(d.kept.len(), 2);
+        let id = d.kept_list()[0].2;
+        for _ in 0..2 {
+            d.handle(UiCommand::ForgetKept(id)).await;
+        }
+        assert_eq!(d.kept.len(), 1);
+        let mut saved = Profile::new("kept");
+        saved.kept = d.saving_form().kept;
+        let file = temp_profile_path();
+        saved.save(&file).unwrap();
+        assert_eq!(Profile::load(&file).unwrap().channels, vec![b]);
+        let _ = std::fs::remove_file(file);
+        d.new_profile();
+        d.pump().await;
+        d.register_profile(p, &[]);
+        d.handle(UiCommand::ForgetKept(id)).await;
+        assert_eq!(d.kept.len(), 2);
     }
 
     /// Profile file work that never returns leaves the loop free: status keeps
@@ -5519,7 +5779,10 @@ mod tests {
 
     async fn open_linemon(driver: &mut Driver, port: u16) {
         driver
-            .handle(UiCommand::LinemonOpen(Box::new(udp_config(port))))
+            .handle(UiCommand::LinemonOpen(
+                uuid::Uuid::new_v4(),
+                Box::new(udp_config(port)),
+            ))
             .await;
         driver.pump().await;
     }
@@ -5541,7 +5804,7 @@ mod tests {
                 "a request waits beside the queue, never in it"
             );
             let waiting = driver.linemon.as_ref().and_then(|l| l.waiting.as_ref());
-            let Some(LinemonRequest::Open(config)) = waiting else {
+            let Some(LinemonRequest::Open(_, config)) = waiting else {
                 panic!("the newest open waits");
             };
             assert_eq!(udp_port_of(config), *port);
@@ -5593,7 +5856,10 @@ mod tests {
         config.raw_recording.enabled = true;
         config.display_recording.enabled = true;
         driver
-            .handle(UiCommand::LinemonOpen(Box::new(config)))
+            .handle(UiCommand::LinemonOpen(
+                uuid::Uuid::new_v4(),
+                Box::new(config),
+            ))
             .await;
         let id = driver.linemon.as_ref().unwrap().id;
         let stored = driver.listener.config(id).unwrap();
@@ -5642,12 +5908,12 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
             match next_update(rx, Duration::from_millis(250)).await {
-                Some(UiUpdate::Linemon(LinemonUpdate::Snapshot(snap)))
+                Some(UiUpdate::Linemon(_, LinemonUpdate::Snapshot(snap)))
                     if snap.state == ChannelState::Running =>
                 {
                     return;
                 }
-                Some(UiUpdate::Linemon(LinemonUpdate::Error(why))) => {
+                Some(UiUpdate::Linemon(_, LinemonUpdate::Error(why))) => {
                     panic!("Linemon did not open: {why}")
                 }
                 _ => {}
@@ -5662,7 +5928,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
             let _ = client.send_to(b"linemon", ("127.0.0.1", port)).await;
-            if let Some(UiUpdate::Linemon(LinemonUpdate::Stream(delta))) =
+            if let Some(UiUpdate::Linemon(_, LinemonUpdate::Stream(delta))) =
                 next_update(rx, Duration::from_millis(250)).await
             {
                 if !delta.bytes.is_empty() {
@@ -5697,7 +5963,10 @@ mod tests {
 
         let port = free_udp_port();
         cmd_tx
-            .send(UiCommand::LinemonOpen(Box::new(udp_config(port))))
+            .send(UiCommand::LinemonOpen(
+                uuid::Uuid::new_v4(),
+                Box::new(udp_config(port)),
+            ))
             .await
             .unwrap();
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -5710,11 +5979,11 @@ mod tests {
                 continue;
             };
             match &update {
-                UiUpdate::Linemon(LinemonUpdate::Snapshot(_)) => snapshot = true,
-                UiUpdate::Linemon(LinemonUpdate::Stream(delta)) => {
+                UiUpdate::Linemon(_, LinemonUpdate::Snapshot(_)) => snapshot = true,
+                UiUpdate::Linemon(_, LinemonUpdate::Stream(delta)) => {
                     stream |= !delta.bytes.is_empty();
                 }
-                UiUpdate::Linemon(LinemonUpdate::Error(why)) => panic!("{why}"),
+                UiUpdate::Linemon(_, LinemonUpdate::Error(why)) => panic!("{why}"),
                 other => assert!(
                     ordinary_channel(other).is_none_or(|id| id == user),
                     "an ordinary update is about the hidden Channel: {other:?}"
@@ -5750,7 +6019,7 @@ mod tests {
                     assert_eq!(id, user);
                     break;
                 }
-                Some(UiUpdate::Linemon(LinemonUpdate::Snapshot(snap))) => {
+                Some(UiUpdate::Linemon(_, LinemonUpdate::Snapshot(snap))) => {
                     assert_eq!(snap.state, ChannelState::Running);
                 }
                 Some(_) => {}
@@ -5770,14 +6039,20 @@ mod tests {
         let (cmd_tx, mut rx, handle) = run_driver();
         let (first, second) = (free_udp_port(), free_udp_port());
         cmd_tx
-            .send(UiCommand::LinemonOpen(Box::new(udp_config(first))))
+            .send(UiCommand::LinemonOpen(
+                uuid::Uuid::new_v4(),
+                Box::new(udp_config(first)),
+            ))
             .await
             .unwrap();
         until_linemon_running(&mut rx).await;
         assert!(!port_is_free(first));
 
         cmd_tx
-            .send(UiCommand::LinemonOpen(Box::new(udp_config(second))))
+            .send(UiCommand::LinemonOpen(
+                uuid::Uuid::new_v4(),
+                Box::new(udp_config(second)),
+            ))
             .await
             .unwrap();
         let bytes = until_linemon_bytes(&mut rx, second).await;
@@ -5796,7 +6071,10 @@ mod tests {
         let (cmd_tx, mut rx, handle) = run_driver();
         let port = free_udp_port();
         cmd_tx
-            .send(UiCommand::LinemonOpen(Box::new(udp_config(port))))
+            .send(UiCommand::LinemonOpen(
+                uuid::Uuid::new_v4(),
+                Box::new(udp_config(port)),
+            ))
             .await
             .unwrap();
         until_linemon_running(&mut rx).await;
@@ -5822,7 +6100,10 @@ mod tests {
 
         // The same hidden Channel opens again.
         cmd_tx
-            .send(UiCommand::LinemonOpen(Box::new(udp_config(port))))
+            .send(UiCommand::LinemonOpen(
+                uuid::Uuid::new_v4(),
+                Box::new(udp_config(port)),
+            ))
             .await
             .unwrap();
         until_linemon_running(&mut rx).await;
@@ -5839,12 +6120,15 @@ mod tests {
         let port = free_udp_port();
         let _held = std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
         cmd_tx
-            .send(UiCommand::LinemonOpen(Box::new(udp_config(port))))
+            .send(UiCommand::LinemonOpen(
+                uuid::Uuid::new_v4(),
+                Box::new(udp_config(port)),
+            ))
             .await
             .unwrap();
         let why = loop {
             match next_update(&mut rx, Duration::from_secs(5)).await {
-                Some(UiUpdate::Linemon(LinemonUpdate::Error(why))) => break why,
+                Some(UiUpdate::Linemon(_, LinemonUpdate::Error(why))) => break why,
                 Some(UiUpdate::ChannelError(_, why)) => panic!("an ordinary error: {why}"),
                 Some(_) => {}
                 None => panic!("no error arrived"),
@@ -5863,7 +6147,10 @@ mod tests {
         let (cmd_tx, mut rx, handle) = run_driver();
         let port = free_udp_port();
         cmd_tx
-            .send(UiCommand::LinemonOpen(Box::new(udp_config(port))))
+            .send(UiCommand::LinemonOpen(
+                uuid::Uuid::new_v4(),
+                Box::new(udp_config(port)),
+            ))
             .await
             .unwrap();
         until_linemon_running(&mut rx).await;
@@ -5878,15 +6165,18 @@ mod tests {
 
     #[test]
     fn linemon_stream_is_periodic_and_its_error_is_not() {
-        let stream = UiUpdate::Linemon(LinemonUpdate::Stream(Box::new(StreamDelta {
-            generation: 1,
-            base_offset: 0,
-            bytes: std::sync::Arc::from(&[][..]),
-            end_offset: 0,
-            marks: Vec::new(),
-        })));
+        let stream = UiUpdate::Linemon(
+            uuid::Uuid::nil(),
+            LinemonUpdate::Stream(Box::new(StreamDelta {
+                generation: 1,
+                base_offset: 0,
+                bytes: std::sync::Arc::from(&[][..]),
+                end_offset: 0,
+                marks: Vec::new(),
+            })),
+        );
         assert!(stream.is_periodic());
-        let error = UiUpdate::Linemon(LinemonUpdate::Error("x".to_string()));
+        let error = UiUpdate::Linemon(uuid::Uuid::nil(), LinemonUpdate::Error("x".to_string()));
         assert!(!error.is_periodic());
     }
 }

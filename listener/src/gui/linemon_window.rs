@@ -615,6 +615,8 @@ pub(super) struct Linemon {
     /// The interface the runtime's hidden Channel was last asked to open and
     /// has not been asked to close since.
     sent: Option<InterfaceConfig>,
+    request: Option<uuid::Uuid>,
+    pending_marker: bool,
     /// The port last opened, for Clear display on port change. Kept through Stop.
     last_port: Option<PortKey>,
     /// The display was marked "no port chosen" while started. The next port
@@ -674,6 +676,8 @@ impl Linemon {
             started: false,
             paused: false,
             sent: None,
+            request: None,
+            pending_marker: false,
             last_port: None,
             marked_no_port: false,
             control_lines: None,
@@ -719,10 +723,13 @@ impl Linemon {
     /// click is said as that, not as a port that could not be opened.
     pub fn request_not_delivered(&mut self, command: &UiCommand) {
         match command {
-            UiCommand::LinemonOpen(_) if self.sent.is_some() => {
+            UiCommand::LinemonOpen(id, _) if self.request == Some(*id) => {
+                self.request = None;
+                self.pending_marker = false;
+                // The previous port may still be active. Retry its close.
+                self.close_pending = true;
                 self.open_error = Some(
-                    "the request did not reach Linemon's runtime, which is busy or has \
-                     stopped. Press Start to try again."
+                    "the request did not reach Linemon's runtime. Closing any previous port. Press Start to try again."
                         .to_owned(),
                 );
             }
@@ -733,9 +740,41 @@ impl Linemon {
         }
     }
 
+    /// Only the current request may supply data. The driver emits periodic
+    /// facts only after the corresponding open has landed successfully.
+    pub fn receive(&mut self, request: uuid::Uuid, update: LinemonUpdate) {
+        if self.request != Some(request) {
+            return;
+        }
+        if !matches!(update, LinemonUpdate::Error(_)) {
+            self.confirm_port();
+        }
+        self.handle(update);
+    }
+
+    fn confirm_port(&mut self) {
+        if !std::mem::take(&mut self.pending_marker) {
+            return;
+        }
+        let Some(interface) = &self.sent else { return };
+        let Some(key) = port_key(interface) else {
+            return;
+        };
+        let changed = std::mem::take(&mut self.marked_no_port)
+            || self
+                .last_port
+                .as_ref()
+                .is_some_and(|last| is_port_change(last, &key));
+        if changed && self.settings.clear_on_port_change {
+            self.stream.clear();
+        }
+        self.stream.mark_change(&marker_text(interface));
+        self.last_port = Some(key);
+    }
+
     /// Fold an update about the hidden Channel. Stream bytes that arrive while
     /// the display is paused are not shown.
-    pub fn handle(&mut self, update: LinemonUpdate) {
+    fn handle(&mut self, update: LinemonUpdate) {
         match update {
             LinemonUpdate::Stream(delta) => {
                 if !self.paused {
@@ -751,6 +790,8 @@ impl Linemon {
                 if self.sent.is_some() {
                     self.serial_port_failed();
                     self.open_error = Some(reason);
+                    self.request = None;
+                    self.pending_marker = false;
                     // The port did not open, so nothing of a run is current:
                     // not a reading that landed late from the previous port.
                     self.run = None;
@@ -836,7 +877,9 @@ impl Linemon {
         }
         let interface = self.settings.interface();
         let key = port_key(&interface).filter(|_| self.started);
-        let Some(key) = key else {
+        let Some(_) = key else {
+            self.request = None;
+            self.pending_marker = false;
             if self.sent.take().is_some() {
                 out.push(UiCommand::LinemonClose);
                 self.control_lines = None;
@@ -864,20 +907,13 @@ impl Linemon {
         self.open_error = None;
         self.run = None;
         self.control_lines = None;
-        let changed = std::mem::take(&mut self.marked_no_port)
-            || self
-                .last_port
-                .as_ref()
-                .is_some_and(|last| is_port_change(last, &key));
-        if changed && self.settings.clear_on_port_change {
-            self.stream.clear();
-        }
-        self.stream.mark_change(&marker_text(&interface));
-        self.last_port = Some(key);
-        out.push(UiCommand::LinemonOpen(Box::new(build_config(
-            &interface,
-            &self.prefs,
-        ))));
+        let request = uuid::Uuid::new_v4();
+        self.request = Some(request);
+        self.pending_marker = true;
+        out.push(UiCommand::LinemonOpen(
+            request,
+            Box::new(build_config(&interface, &self.prefs)),
+        ));
         self.sent = Some(interface);
     }
 
@@ -1886,6 +1922,7 @@ mod tests {
         let mut l = started_on("COM4");
         let mut out = Vec::new();
         l.sync(&mut out);
+        l.confirm_port();
         let opened = l.stream.marks().len();
         // The first reading is the open's levels: the open's marker covers it.
         l.handle(LinemonUpdate::ControlLines(SerialControlLines::default()));
@@ -1940,7 +1977,7 @@ mod tests {
     fn opened(out: &[UiCommand]) -> Vec<&ChannelConfig> {
         out.iter()
             .filter_map(|c| match c {
-                UiCommand::LinemonOpen(config) => Some(&**config),
+                UiCommand::LinemonOpen(_, config) => Some(&**config),
                 _ => None,
             })
             .collect()
@@ -1953,10 +1990,84 @@ mod tests {
     }
 
     #[test]
+    fn p1b_only_current_linemon_request_can_publish() {
+        let mut l = started_on("COM4");
+        let mut out = Vec::new();
+        let delta = || {
+            LinemonUpdate::Stream(Box::new(StreamDelta {
+                generation: 1,
+                base_offset: 0,
+                bytes: b"A".to_vec().into(),
+                end_offset: 1,
+                marks: Vec::new(),
+            }))
+        };
+        l.sync(&mut out);
+        let a = l.request.unwrap();
+        l.receive(a, delta());
+        l.settings.serial.port = "COM5".into();
+        l.sync(&mut out);
+        let b = l.request.unwrap();
+        l.settings.serial.port = "COM6".into();
+        l.sync(&mut out);
+        let c = l.request.unwrap();
+        for stale in [a, b] {
+            l.receive(stale, delta());
+            l.receive(stale, LinemonUpdate::Error("late".into()));
+            l.receive(
+                stale,
+                LinemonUpdate::ControlLines(SerialControlLines::default()),
+            );
+        }
+        assert!(l.control_lines.is_none() && l.open_error.is_none());
+        assert_eq!(l.stream.marks().len(), 1);
+        assert_eq!(l.stream.len(), 1);
+        l.receive(
+            c,
+            LinemonUpdate::ControlLines(SerialControlLines::default()),
+        );
+        assert!(l.stream.marks()[1].text.contains("COM6"));
+        l.started = false;
+        l.sync(&mut out);
+        l.receive(c, delta());
+        assert_eq!(l.stream.len(), 1);
+    }
+
+    #[test]
+    fn p1b_failed_switch_keeps_confirmed_history() {
+        for clear in [true, false] {
+            let mut l = started_on("COM4");
+            l.settings.clear_on_port_change = clear;
+            let mut out = Vec::new();
+            l.sync(&mut out);
+            l.confirm_port();
+            l.stream.append(&StreamDelta {
+                generation: 1,
+                base_offset: 0,
+                bytes: b"A".to_vec().into(),
+                end_offset: 1,
+                marks: Vec::new(),
+            });
+            l.settings.serial.port = "COM5".into();
+            l.sync(&mut out);
+            l.request_not_delivered(out.last().unwrap());
+            assert_eq!(l.stream.len(), 1);
+            assert_eq!(l.stream.marks().len(), 1);
+            assert!(l.stream.marks()[0].text.contains("COM4"));
+            l.press_start();
+            l.sync(&mut out);
+            l.handle(LinemonUpdate::Error("busy".into()));
+            assert_eq!(l.stream.len(), 1);
+            assert_eq!(l.stream.marks().len(), 1);
+        }
+    }
+
+    #[test]
     fn started_with_a_port_opens_it_once_and_marks_the_display() {
         let mut l = started_on("COM4");
         let mut out = Vec::new();
         l.sync(&mut out);
+        l.confirm_port();
         assert_eq!(opened(&out).len(), 1);
         assert_eq!(l.stream.marks().len(), 1);
         assert_eq!(
@@ -1975,6 +2086,7 @@ mod tests {
         l.settings.clear_on_port_change = true;
         let mut out = Vec::new();
         l.sync(&mut out);
+        l.confirm_port();
         l.stream.append(&StreamDelta {
             generation: 1,
             base_offset: 0,
@@ -1984,6 +2096,7 @@ mod tests {
         });
         l.settings.serial.baud_rate = 115_200;
         l.sync(&mut out);
+        l.confirm_port();
         assert_eq!(opened(&out).len(), 2);
         assert_eq!(l.stream.len(), 3, "a baud change never clears");
         assert_eq!(l.stream.marks().len(), 2);
@@ -1998,6 +2111,7 @@ mod tests {
         l.started = true;
         let mut out = Vec::new();
         l.sync(&mut out);
+        l.confirm_port();
         assert_eq!(opened(&out).len(), 1);
 
         // A group typed one keystroke at a time, with its field focused.
@@ -2013,6 +2127,7 @@ mod tests {
         // Leaving the field lets the finished value through, once.
         l.editing_text = false;
         l.sync(&mut out);
+        l.confirm_port();
         assert_eq!(opened(&out).len(), 2);
         assert_eq!(l.stream.marks().len(), 2);
         assert_eq!(
@@ -2045,6 +2160,7 @@ mod tests {
             l.settings.clear_on_port_change = clear;
             let mut out = Vec::new();
             l.sync(&mut out);
+            l.confirm_port();
             l.stream.append(&StreamDelta {
                 generation: 1,
                 base_offset: 0,
@@ -2054,6 +2170,7 @@ mod tests {
             });
             l.settings.serial.port = "COM5".into();
             l.sync(&mut out);
+            l.confirm_port();
             assert_eq!(l.stream.len(), if clear { 0 } else { 3 });
             assert_eq!(l.stream.marks().len(), if clear { 1 } else { 2 });
         }
@@ -2261,6 +2378,7 @@ mod tests {
 
         l.settings.kind = SourceKind::Udp;
         l.sync(&mut out);
+        l.confirm_port();
         let marks = l.stream.marks();
         assert_eq!(marks.len(), 1, "only the new port's marker is left");
 
@@ -2272,10 +2390,12 @@ mod tests {
         l.settings.clear_on_port_change = false;
         l.started = true;
         l.sync(&mut out);
+        l.confirm_port();
         l.settings.kind = SourceKind::Serial;
         l.sync(&mut out);
         l.settings.kind = SourceKind::Udp;
         l.sync(&mut out);
+        l.confirm_port();
         assert_eq!(l.stream.marks().len(), 3);
     }
 

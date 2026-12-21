@@ -629,12 +629,12 @@ impl Serving {
         let mut reconnect = tokio::time::interval(crate::retry::RECONNECT_CHECK_EVERY);
         let mut opening: JoinSet<Opening> = JoinSet::new();
         let mut opening_ids: HashSet<ChannelId> = HashSet::new();
-        loop {
+        let reason = loop {
             tokio::select! {
                 request = stop.next_stop() => {
                     // Opens still in flight are dropped with `opening`, but
                     // the runtime owns them: the shutdown withdraws them.
-                    return request.unwrap_or_else(|| STOP_LISTENERS_ENDED.to_owned());
+                    break request.unwrap_or_else(|| STOP_LISTENERS_ENDED.to_owned());
                 }
                 _ = reconnect.tick() => {
                     self.begin_reconnects(&mut opening, &mut opening_ids).await;
@@ -670,10 +670,26 @@ impl Serving {
                             console.out(line);
                         }
                     }
-                    None => return "the event stream closed".to_owned(),
+                    None => break "the event stream closed".to_owned(),
                 },
             }
+        };
+        // Capture effective states before shutdown turns every Channel into
+        // Stopped. Initial startup interruptions have their own path.
+        let now = Instant::now();
+        for &id in &self.ids {
+            if self.listener.state(id) == Some(ChannelState::Running) {
+                self.health.up(id, now);
+            } else {
+                let why = if opening_ids.contains(&id) {
+                    "reconnect in progress at stop"
+                } else {
+                    "channel down at stop"
+                };
+                self.health.down_at_stop(id, why, now);
+            }
         }
+        reason
     }
 
     /// Begin the reconnect attempts now due (§9.1): each reopens straight
@@ -1203,6 +1219,48 @@ mod tests {
         let outcome = listener.shutdown().await;
         assert_eq!(outcome.incomplete.len(), 1);
         assert_eq!(listener.state(run.ids[0]), Some(ChannelState::Stopped));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn p1b_stop_health_includes_between_tick_changes() {
+        let mut listener = Listener::with_default_capacities();
+        let events = listener.take_events().unwrap();
+        let (config, blocker) = blocked_udp_channel("GPS", true);
+        let id = listener.add_channel(checked(config));
+        let mut health = health_watch();
+        health.add(id, "GPS", true);
+        health.up(id, Instant::now());
+        assert!(listener.start(id).await.is_err());
+        let mut serving = Serving {
+            listener,
+            events,
+            health,
+            names: HashMap::from([(id, "GPS".to_owned())]),
+            ids: vec![id],
+        };
+        let (tx, mut stops) = no_stops();
+        tx.send("stop".to_owned()).unwrap();
+        serving
+            .until_stopped(&Console::discard(), &EventLogStatus::absent(), &mut stops)
+            .await;
+        assert!(serving.health.degraded());
+        drop(blocker);
+        let ticket = serving.listener.begin_reconnect(id).unwrap();
+        serving.health.up(id, Instant::now());
+        let (tx, mut stops) = no_stops();
+        tx.send("stop".to_owned()).unwrap();
+        serving
+            .until_stopped(&Console::discard(), &EventLogStatus::absent(), &mut stops)
+            .await;
+        assert!(serving.health.degraded());
+        serving.listener.finish_start(ticket.open().await).unwrap();
+        let (tx, mut stops) = no_stops();
+        tx.send("stop".to_owned()).unwrap();
+        serving
+            .until_stopped(&Console::discard(), &EventLogStatus::absent(), &mut stops)
+            .await;
+        assert!(!serving.health.degraded());
+        assert!(serving.listener.shutdown().await.is_complete());
     }
 
     #[tokio::test]

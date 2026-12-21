@@ -377,7 +377,7 @@ pub struct AppState {
     /// loaded or saved, as the driver last said (§67).
     unsaved: bool,
     /// The loaded profile's channels that could not load: name and why.
-    kept: Vec<(String, String)>,
+    kept: Vec<(String, String, uuid::Uuid)>,
     /// Resuming a registered profile on launch (ADR-045).
     resume: ResumeState,
     /// The host's local addresses, for the UDP bind choice (§15).
@@ -507,7 +507,7 @@ impl AppState {
         match update {
             // Linemon's hidden Channel is not in this model (§50.3); its
             // window folds these itself.
-            UiUpdate::Linemon(_) => {}
+            UiUpdate::Linemon(..) => {}
             UiUpdate::ChannelAdded(id, name, details, config) => {
                 // The status line said what the last Save or Load did; once
                 // the channels change it describes a workspace no longer here.
@@ -709,7 +709,7 @@ impl AppState {
     }
 
     /// The loaded profile's channels that could not load: name and why.
-    pub(crate) fn kept_channels(&self) -> &[(String, String)] {
+    pub(crate) fn kept_channels(&self) -> &[(String, String, uuid::Uuid)] {
         &self.kept
     }
 

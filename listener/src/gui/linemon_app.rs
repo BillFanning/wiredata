@@ -108,7 +108,7 @@ impl LinemonApp {
     fn drain_updates(&mut self) {
         while let Ok(update) = self.bridge.updates.try_recv() {
             match update {
-                UiUpdate::Linemon(update) => self.linemon.handle(update),
+                UiUpdate::Linemon(request, update) => self.linemon.receive(request, update),
                 UiUpdate::LocalAddresses(Ok(listed)) => {
                     self.local_addresses = LocalAddresses::Listed(listed);
                 }

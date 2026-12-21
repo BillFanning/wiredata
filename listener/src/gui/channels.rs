@@ -181,7 +181,7 @@ impl ListenerApp {
         // kept for a save to write back until removed. A glyph and words mark
         // them, never colour alone.
         let kept = self.state.kept_channels().to_vec();
-        for (index, (name, why)) in kept.iter().enumerate() {
+        for (name, why, id) in &kept {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("\u{26A0} {name} could not load"))
                     .on_hover(&Hover::from_paragraphs([
@@ -196,7 +196,7 @@ impl ListenerApp {
                     .on_hover_text("Leave this channel out of the next save.")
                     .clicked()
                 {
-                    self.send(UiCommand::ForgetKept(index));
+                    self.send(UiCommand::ForgetKept(*id));
                 }
             });
         }

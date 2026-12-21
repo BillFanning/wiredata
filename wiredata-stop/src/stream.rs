@@ -36,7 +36,7 @@ impl StopRequests {
     }
 }
 
-/// Start listening for every stop request: Ctrl-C everywhere, SIGTERM on Unix
+/// Start listening for every stop request: Ctrl-C everywhere, SIGHUP on terminal disconnect and SIGTERM on Unix
 /// — what `systemctl stop` sends — and Ctrl-Break, console close, logoff and
 /// shutdown on Windows. Each listener is registered before this returns, so a
 /// request that arrives straight afterwards is not missed. Call it inside a
@@ -64,9 +64,14 @@ pub fn listen() -> StopRequests {
                         reason = "the stream owns it: it ends when the stream is dropped, and only forwards"
                     )]
                     tokio::spawn(async move {
-                        while listener.recv().await.is_some() {
-                            if tx.send($request).is_err() {
-                                break;
+                        loop {
+                            tokio::select! {
+                                _ = tx.closed() => break,
+                                signal = listener.recv() => {
+                                    if signal.is_none() || tx.send($request).is_err() {
+                                        break;
+                                    }
+                                }
                             }
                         }
                     });
@@ -79,6 +84,7 @@ pub fn listen() -> StopRequests {
     {
         use tokio::signal::unix::{signal, SignalKind};
         forward!(StopRequest::Interrupt, signal(SignalKind::interrupt()));
+        forward!(StopRequest::Hangup, signal(SignalKind::hangup()));
         forward!(StopRequest::Terminate, signal(SignalKind::terminate()));
     }
     #[cfg(windows)]
@@ -156,6 +162,23 @@ mod tests {
                 request_for(&mut requests, "-TERM").await,
                 Some(StopRequest::Terminate)
             );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_hangups_are_repeatable_stop_requests() {
+        in_turn(async {
+            let mut requests = listen();
+            assert!(requests.problems().is_empty());
+            for signal in ["-HUP", "-HUP", "-TERM"] {
+                let expected = if signal == "-TERM" {
+                    StopRequest::Terminate
+                } else {
+                    StopRequest::Hangup
+                };
+                assert_eq!(request_for(&mut requests, signal).await, Some(expected));
+            }
         });
     }
 

@@ -4260,6 +4260,26 @@ a completed tagged manifest and channel summaries with complete evidence
 in every mode. Raw verifies sequence coverage. Display checks file presence
 and nonempty output. Rendering equivalence requires the partition tests.
 
+## ADR-119 — Listener shutdown and workspace ownership
+
+**Decision.** Unix SIGHUP enters the same graceful stop as SIGTERM. The CLI
+takes its final transport health from effective Channel states before shutdown.
+An outstanding reconnect counts as down. Incomplete shutdown still wins.
+A withdrawn reconnect settles the old run and skips further admission or
+device dispatch. An OS call already in progress can finish, but cannot publish
+a withdrawn run.
+
+New, Load and Resume supersede older reads. The driver checks the workspace
+generation before accepting a completion. An Add during replacement is refused.
+A Save can wait for the replacement it follows. If that replacement is superseded
+before the Save can take its snapshot, the driver reports the cancellation.
+Kept Channels have per-load identities that stay out of the profile.
+
+Linemon gives each port request a fresh identity. Only a confirmed open supplies
+periodic data. The first matching update commits the marker and any clear.
+Late updates after a switch or close are ignored. A rejected switch keeps the
+history and requests closure of the previous port.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_

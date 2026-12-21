@@ -152,6 +152,17 @@ impl<K: Copy + PartialEq> HealthWatch<K> {
         ))
     }
 
+    /// Reconcile a final down state without replacing an observed fault's
+    /// cause or start time. No further retry message is needed at shutdown.
+    pub fn down_at_stop(&mut self, id: K, fallback: &str, now: Instant) {
+        if let Some(channel) = self.get(id) {
+            if channel.down_since.is_none() {
+                channel.down_since = Some(now);
+                channel.reason = fallback.to_owned();
+            }
+        }
+    }
+
     /// Whether a reminder is due: some channel is down, and five minutes have
     /// passed since the last reminder or, before the first, since the earliest
     /// outage began.
@@ -317,6 +328,23 @@ mod tests {
             lines(watch.summary(t0)),
             ["[GPS] never started: COM3 not found"]
         );
+    }
+
+    #[test]
+    fn p1b_stop_reason_preserves_known_faults() {
+        let mut health = HealthWatch::new("no retries");
+        let now = Instant::now();
+        for id in [1, 2] {
+            health.add(id, "GPS", false);
+            health.up(id, now);
+        }
+        health.down(1, "disconnected", "", now);
+        for id in [1, 2] {
+            health.down_at_stop(id, "down at shutdown", now);
+        }
+        let summary = health.summary(now);
+        assert!(summary[0].1.contains("disconnected"));
+        assert!(summary[1].1.contains("down at shutdown"));
     }
 
     #[test]

@@ -263,20 +263,34 @@ impl SerialTransport {
     /// it is let go only when the OS call returns, even if whatever awaits
     /// this is cancelled or its runtime shuts down first. An opened port
     /// keeps the lane for its receive thread (see [`OpenSerialTransport`]).
-    pub async fn open_on(self, thread: LanePermit) -> serialport::Result<OpenSerialTransport> {
-        let open = move || match self.open_blocking(thread.run()) {
-            Ok((port, lines, channel_id)) => Ok(OpenSerialTransport {
-                channel_id,
-                port,
-                lines,
-                notices: None,
-                control: None,
-                stall_state: SerialStallState::default(),
-                thread,
-            }),
-            Err(error) => {
+    pub async fn open_on(
+        self,
+        thread: LanePermit,
+        withdrawn: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> serialport::Result<OpenSerialTransport> {
+        let open = move || {
+            // A queued worker may outlive the request that obtained the lane.
+            if withdrawn.load(std::sync::atomic::Ordering::Acquire) {
                 thread.finish();
-                Err(error)
+                return Err(serialport::Error::new(
+                    serialport::ErrorKind::Unknown,
+                    "open withdrawn",
+                ));
+            }
+            match self.open_blocking(thread.run()) {
+                Ok((port, lines, channel_id)) => Ok(OpenSerialTransport {
+                    channel_id,
+                    port,
+                    lines,
+                    notices: None,
+                    control: None,
+                    stall_state: SerialStallState::default(),
+                    thread,
+                }),
+                Err(error) => {
+                    thread.finish();
+                    Err(error)
+                }
             }
         };
         #[expect(

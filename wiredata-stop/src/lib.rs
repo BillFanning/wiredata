@@ -46,6 +46,8 @@ pub enum StopRequest {
     Break,
     /// SIGTERM on Unix.
     Terminate,
+    /// The controlling terminal disconnected on Unix.
+    Hangup,
     /// The console window was closed, on Windows.
     ConsoleClose,
     /// The user is signing out, on Windows.
@@ -60,6 +62,7 @@ impl fmt::Display for StopRequest {
             Self::Interrupt => "Ctrl-C",
             Self::Break => "Ctrl-Break",
             Self::Terminate => "SIGTERM",
+            Self::Hangup => "SIGHUP",
             Self::ConsoleClose => "console close",
             Self::Logoff => "logoff",
             Self::Shutdown => "system shutdown",
@@ -405,6 +408,7 @@ mod tests {
 
     #[test]
     fn requests_name_themselves_in_words() {
+        assert_eq!(StopRequest::Hangup.to_string(), "SIGHUP");
         assert_eq!(StopRequest::Terminate.to_string(), "SIGTERM");
         assert_eq!(StopRequest::Shutdown.to_string(), "system shutdown");
     }

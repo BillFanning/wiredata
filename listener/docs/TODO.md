@@ -31,11 +31,10 @@ again. Remove an item when it is done: the commit says what changed.
 
 ## Stop requests
 
-- [ ] **Stop gracefully on SIGHUP (ADR-049).** A dropped SSH session sends
-  SIGHUP, and a terminal Listener then ends as if killed: no summary, no
-  finalized recordings. `wiredata_stop`'s stream (`stream.rs`) forwards only
-  `SignalKind::interrupt()` and `SignalKind::terminate()`. Talker already
-  stops on SIGHUP. Add a `StopRequest` for it, so the log names it.
+- [ ] **Verify graceful SIGHUP on the Pi (ADR-119).** Close the SSH
+  terminal with Raw and Display recording in flight. Verify the event
+  log names SIGHUP, recordings drain and indexes finalize. Repeat during
+  startup and with another stop request while draining.
 
 ## Recording
 
