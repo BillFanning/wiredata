@@ -3817,6 +3817,37 @@ receiver test needs it, that is a setting of its own.
 a malformed Hex payload does. A newly added message in the GUI starts empty,
 so it now shows as incomplete, and blocks Start, until a payload is typed.
 
+## ADR-096 — Stopping, restarting and reporting channel state
+
+**Status:** Accepted 2026-12-21. Amends ADR-070, ADR-074, ADR-080 and ADR-093.
+
+**Context.** A slow open or a full diagnostic pipe could delay shutdown.
+Repeated restarts could leave a chain of workers waiting for one port.
+Open events and send counters use separate queues, so arrival order alone
+cannot identify the current outage. A driver can accept new settings and
+then refuse an output level.
+
+**Decision.** Install stop handling before opening interfaces. Record the
+first request in a shared flag and check it at open and send boundaries.
+With `--require-all`, a worker opens the whole set before any runner sends.
+Give a blocked startup two seconds after observing stop. Keep one pending
+restart per channel and launch it only after reaping its predecessor.
+A stop discards that pending request.
+
+Once send evidence arrives, startup events can no longer change CLI health.
+Final counters settle the result. Queue standard error independently with
+room for 128 ordinary lines and a closing batch. Limit each closing wait to
+250 ms and try to record an undelivered summary in the file log.
+
+Track driver confirmation separately for RTS and DTR. Keep accepted settings
+when a subsequent line write fails. Report the affected line and allow an
+explicit level to be selected again.
+
+**Limits.** A request cannot retract an operating system call in progress.
+Exit 4 indicates an incomplete stop. A blocked output may lose diagnostics.
+Confirmation means the driver accepted a write. Physical levels require a
+separate measurement.
+
 ## Open questions
 
 The following decisions are deferred until the relevant module is written. They are recorded here so they are not forgotten and so the eventual decision (in a future ADR or commit) can reference the context.

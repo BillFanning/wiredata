@@ -314,6 +314,7 @@ pub enum CommandCompletion {
         channel: ChannelId,
         id: CommandId,
         effect: CommandEffect,
+        unconfirmed_outputs: Vec<(OutputLine, String)>,
     },
     Failed {
         channel: ChannelId,
@@ -370,6 +371,11 @@ struct Slot {
     /// the first start (falls back to the id's `#N` form).
     label: Option<String>,
     handle: Option<TalkerHandle>,
+    waiting: Option<(
+        RunnerIdentity,
+        InterfaceConfig,
+        crate::core::scheduler::Schedule,
+    )>,
     draining: Vec<DrainingRunner>,
     /// Reliable tails whose predecessor threads were handed to a replacement
     /// runner to join. Sampled status is stale for the replacement, but the
@@ -393,6 +399,7 @@ impl Slot {
             id: ChannelId::mint(),
             label: None,
             handle: None,
+            waiting: None,
             draining: Vec::new(),
             retired_control: Vec::new(),
             telemetry: ChannelTelemetry::default(),
@@ -522,7 +529,9 @@ impl TalkerSupervisor {
     /// Whether channel `i` has a run: started and not yet stopped, whether
     /// or not its interface has opened. [`phase`](Self::phase) says which.
     pub fn is_running(&self, i: usize) -> bool {
-        self.slots.get(i).is_some_and(|s| s.handle.is_some())
+        self.slots
+            .get(i)
+            .is_some_and(|s| s.handle.is_some() || s.waiting.is_some())
     }
 
     /// Whether channel `i` runs with its interface open but has nothing to
@@ -542,7 +551,9 @@ impl TalkerSupervisor {
         let Some(slot) = self.slots.get(i) else {
             return ChannelPhase::Stopped;
         };
-        if slot.handle.is_none() {
+        if slot.waiting.is_some() {
+            ChannelPhase::WaitingForPrevious
+        } else if slot.handle.is_none() {
             ChannelPhase::Stopped
         } else if slot.applied_run.is_some() {
             ChannelPhase::Running
@@ -556,7 +567,9 @@ impl TalkerSupervisor {
     }
 
     pub fn any_running(&self) -> bool {
-        self.slots.iter().any(|s| s.handle.is_some())
+        self.slots
+            .iter()
+            .any(|s| s.handle.is_some() || s.waiting.is_some())
     }
 
     /// Whether any stopped runner is still winding down (blocking send /
@@ -596,8 +609,8 @@ impl TalkerSupervisor {
     /// configuration passed every check and whose schedule compiled. `label`
     /// is the human name for log text (frozen for the run — ADR-020;
     /// attribution itself rides the slot's stable id). Telemetry
-    /// resets; the previous runner (if any) is stopped and handed to the new
-    /// thread as a predecessor to join before the interface reopens.
+    /// resets. While the old worker drains, poll owns a single replaceable
+    /// start request. Stop can discard it without spawning a thread.
     pub fn start(&mut self, i: usize, label: impl Into<String>, run: PreparedRun) {
         let (config, schedule) = run.into_parts();
         let cfg = config.interface;
@@ -620,14 +633,21 @@ impl TalkerSupervisor {
             label,
             run_id: RunId::mint(),
         };
-        let mut predecessors = Vec::new();
-        for predecessor in std::mem::take(&mut slot.draining) {
-            predecessors.push(predecessor.thread);
-            slot.retired_control.push(predecessor.control_rx);
-            // Its cumulative counters describe the old run and must not land
-            // in telemetry that `begin_start` reset for the replacement.
-            drop(predecessor.status_rx);
+        if !slot.draining.is_empty() {
+            slot.waiting = Some((who, cfg, schedule));
+            return;
         }
+        self.launch(i, who, cfg, schedule);
+    }
+
+    fn launch(
+        &mut self,
+        i: usize,
+        who: RunnerIdentity,
+        cfg: InterfaceConfig,
+        schedule: crate::core::scheduler::Schedule,
+    ) {
+        let message_count = schedule.len();
         let (cmd_tx, cmd_rx) = crossbeam_channel::bounded(CMD_QUEUE_CAP);
         let (control_tx, control_rx) = crossbeam_channel::bounded(CONTROL_QUEUE_CAP);
         let (status_tx, status_rx) = crossbeam_channel::bounded(STATUS_QUEUE_CAP);
@@ -648,24 +668,6 @@ impl TalkerSupervisor {
         let spawned = std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
-                for pred in predecessors {
-                    // Nothing else sees the previous run's thread end: it was
-                    // handed here to join, so a panic is reported here.
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "a predecessor's panic is logged below"
-                    )]
-                    let joined = pred.join();
-                    if let Err(payload) = joined {
-                        tracing::error!(
-                            channel,
-                            "channel {}: the previous run's sending thread stopped \
-                             unexpectedly ({})",
-                            who.label,
-                            runner::panic_message(payload.as_ref())
-                        );
-                    }
-                }
                 let observer =
                     runner::RunnerObserver::new(status_tx, policy).with_control(control_tx);
                 let observer = match notify {
@@ -718,6 +720,10 @@ impl TalkerSupervisor {
         let Some(slot) = self.slots.get_mut(i) else {
             return CommandOutcome::NotRunning;
         };
+        if slot.waiting.take().is_some() {
+            slot.pending_start = None;
+            return CommandOutcome::Enqueued;
+        }
         let Some(handle) = slot.handle.take() else {
             return CommandOutcome::NotRunning;
         };
@@ -1026,7 +1032,11 @@ impl TalkerSupervisor {
                 // interface. Retain only its self-contained completion summary;
                 // drain the other results to keep the reliable lane unblocked.
                 drain_finished_summaries(&d.control_rx, slot_id, last_run_summary, misrouted);
-                drain_statuses(i, &d.status_rx, telemetry, &mut samples);
+                if slot.waiting.is_some() {
+                    for _ in d.status_rx.try_iter() {}
+                } else {
+                    drain_statuses(i, &d.status_rx, telemetry, &mut samples);
+                }
                 finished
             });
             for d in reaped {
@@ -1039,6 +1049,13 @@ impl TalkerSupervisor {
             // exited run, or one still winding down, has none to show.
             if slot.handle.is_none() {
                 slot.telemetry.control_lines = None;
+            }
+        }
+        for i in 0..self.slots.len() {
+            if self.slots[i].draining.is_empty() {
+                if let Some((who, cfg, schedule)) = self.slots[i].waiting.take() {
+                    self.launch(i, who, cfg, schedule);
+                }
             }
         }
         self.orphans.retain_mut(|d| {
@@ -1168,8 +1185,27 @@ fn drain_control_statuses(
                     continue;
                 }
                 match execution {
-                    CommandExecution::Applied => {
+                    CommandExecution::Applied | CommandExecution::AppliedWithUnknownOutputs(_) => {
                         telemetry.resolve_command(id, target);
+                        let unconfirmed_outputs = match execution {
+                            CommandExecution::AppliedWithUnknownOutputs(lines) => lines,
+                            _ => Vec::new(),
+                        };
+                        if target == CommandTarget::Interface {
+                            for line in [OutputLine::Rts, OutputLine::Dtr] {
+                                telemetry.resolve_command(id, CommandTarget::Output(line));
+                            }
+                            for (line, why) in &unconfirmed_outputs {
+                                telemetry.record_command_failure(
+                                    id,
+                                    CommandTarget::Output(*line),
+                                    format!(
+                                        "Settings applied. {} level unknown: {why}",
+                                        line.name()
+                                    ),
+                                );
+                            }
+                        }
                         if let Some(run) = applied_run.as_mut() {
                             match &pending.effect {
                                 CommandEffect::Interface(config) => {
@@ -1188,6 +1224,7 @@ fn drain_control_statuses(
                             channel,
                             id,
                             effect: pending.effect,
+                            unconfirmed_outputs,
                         });
                     }
                     CommandExecution::Failed(message) => {
@@ -2605,6 +2642,58 @@ mod tests {
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].payload, b"??");
         assert_eq!(samples[0].replacement_wire_offsets, vec![1]);
+    }
+
+    #[test]
+    fn t1_a_restart_burst_waits_without_spawning_successors() {
+        for cancel in [true, false] {
+            let mut sup = TalkerSupervisor::new(ObserverPolicy::sampled());
+            sup.push_slot();
+            let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+            let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+            start_with_interface(
+                &mut sup,
+                0,
+                Box::new(StuckInterface {
+                    entered: entered_tx,
+                    release: release_rx,
+                }),
+                schedule(&[msg("01", 10)]),
+            );
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let cfg = InterfaceConfig::Udp(UdpConfig::unicast(sink.local_addr().unwrap()));
+            for _ in 0..16 {
+                sup.start(0, "latest", prepared(cfg.clone(), vec![msg("AB", 10)]));
+                assert_eq!(sup.phase(0), ChannelPhase::WaitingForPrevious);
+                assert!(
+                    sup.slots[0].handle.is_none(),
+                    "no joining thread for a pending request"
+                );
+            }
+            if cancel {
+                sup.stop(0);
+            } else {
+                sup.start(0, "replacement", prepared(cfg, vec![msg("CD", 10)]));
+            }
+            drop(release_tx);
+            if !cancel {
+                poll_until(&mut sup, &mut Vec::new(), |s| {
+                    s.telemetry(0).total_count > 0
+                });
+                sink.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut packet = [0; 16];
+                let n = sink.recv(&mut packet).unwrap();
+                assert_eq!(&packet[..n], &[0xcd]);
+                sup.stop(0);
+            }
+            poll_until(&mut sup, &mut Vec::new(), |s| {
+                s.slots[0].draining.is_empty()
+            });
+            assert!(!sup.any_running());
+            assert_eq!(sup.phase(0), ChannelPhase::Stopped);
+            assert!(sup.last_run_summary(0).is_some());
+        }
     }
 
     #[test]

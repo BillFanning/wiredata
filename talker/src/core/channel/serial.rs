@@ -49,8 +49,9 @@ pub(super) struct SerialInterface {
     /// then recover without a USB device having disappeared. The classifier
     /// still recognizes Windows' timeout-shaped aborted-write unplug error.
     reopen_required: bool,
-    /// The outputs as last set. An output cannot be read back, so this is
-    /// what the control lines report for RTS and DTR.
+    /// Desired levels survive a settings change. Only acknowledged writes
+    /// may be shown as confirmed.
+    unknown: Vec<(OutputLine, String)>,
     outputs: Outputs,
 }
 
@@ -59,6 +60,7 @@ impl SerialInterface {
         Ok(Self {
             port: Some(open_port(config)?),
             reopen_required: false,
+            unknown: Vec::new(),
             outputs: config.outputs_at_open(),
         })
     }
@@ -73,14 +75,45 @@ fn outputs_after_change(before: Outputs, next: &SerialConfig) -> Outputs {
     (rts, before.1)
 }
 
-/// Write the outputs to the port. RTS is left alone when the flow control
-/// sets it.
-fn write_outputs(port: &mut dyn serialport::SerialPort, (rts, dtr): Outputs) -> anyhow::Result<()> {
-    if let Some(rts) = rts {
-        port.write_request_to_send(rts).context("setting RTS")?;
+fn record_output(
+    unknown: &mut Vec<(OutputLine, String)>,
+    line: OutputLine,
+    result: &anyhow::Result<()>,
+) {
+    unknown.retain(|(which, _)| *which != line);
+    if let Err(error) = result {
+        unknown.push((line, format!("{error:#}")));
     }
-    port.write_data_terminal_ready(dtr).context("setting DTR")?;
-    Ok(())
+}
+
+fn apply_levels(
+    (rts, dtr): Outputs,
+    mut write: impl FnMut(OutputLine, bool) -> anyhow::Result<()>,
+) -> Vec<(OutputLine, String)> {
+    let mut unknown = Vec::new();
+    if let Some(high) = rts {
+        record_output(&mut unknown, OutputLine::Rts, &write(OutputLine::Rts, high));
+    }
+    record_output(&mut unknown, OutputLine::Dtr, &write(OutputLine::Dtr, dtr));
+    unknown
+}
+
+fn write_level(
+    port: &mut dyn serialport::SerialPort,
+    line: OutputLine,
+    high: bool,
+) -> anyhow::Result<()> {
+    match line {
+        OutputLine::Rts => port.write_request_to_send(high).context("setting RTS"),
+        OutputLine::Dtr => port.write_data_terminal_ready(high).context("setting DTR"),
+    }
+}
+
+fn write_outputs(
+    port: &mut dyn serialport::SerialPort,
+    levels: Outputs,
+) -> Vec<(OutputLine, String)> {
+    apply_levels(levels, |line, high| write_level(port, line, high))
 }
 
 fn open_port(config: &SerialConfig) -> anyhow::Result<Box<dyn serialport::SerialPort>> {
@@ -94,7 +127,16 @@ fn open_port(config: &SerialConfig) -> anyhow::Result<Box<dyn serialport::Serial
         .map_err(|error| describe_open_failure(&config.port, error))
         .and_then(|mut port| {
             // The levels shown are the levels set (ADR-070).
-            write_outputs(port.as_mut(), config.outputs_at_open())?;
+            let failed = write_outputs(port.as_mut(), config.outputs_at_open());
+            anyhow::ensure!(
+                failed.is_empty(),
+                "{}",
+                failed
+                    .into_iter()
+                    .map(|(_, why)| why)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
             Ok(port)
         })
         // Names the port. Why a port that appears in the list can still fail to
@@ -172,6 +214,7 @@ impl Interface for SerialInterface {
         // failure so every later backoff retry performs another real open.
         drop(self.port.take());
         self.port = Some(open_port(config)?);
+        self.unknown.clear();
         self.outputs = config.outputs_at_open();
         self.reopen_required = false;
         Ok(true)
@@ -194,6 +237,7 @@ impl Interface for SerialInterface {
             // settings and no untrusted handle.
             drop(self.port.take());
             self.port = Some(open_port(next)?);
+            self.unknown.clear();
             self.outputs = next.outputs_at_open();
             self.reopen_required = false;
             return Ok(true);
@@ -228,30 +272,46 @@ impl Interface for SerialInterface {
             before
         };
         if let Some(port) = self.port.as_mut() {
-            if let Err(error) = write_outputs(port.as_mut(), meant) {
-                tracing::warn!("serial port {:?}: {error:#}", next.port);
-            }
+            self.unknown = write_outputs(port.as_mut(), meant);
             self.outputs = meant;
+            for (line, why) in &self.unknown {
+                tracing::warn!(
+                    "serial port {:?}: {} unknown ({why})",
+                    next.port,
+                    line.name()
+                );
+            }
+            if !self.unknown.is_empty() {
+                let lines = self
+                    .unknown
+                    .iter()
+                    .map(|(line, _)| line.name())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return changed
+                    .map(|()| true)
+                    .map_err(|e| anyhow::anyhow!("{e:#}. Output level unknown: {lines}"));
+            }
         }
         changed.map(|()| true)
     }
 
+    fn unconfirmed_outputs(&self) -> &[(OutputLine, String)] {
+        &self.unknown
+    }
+
     fn set_output(&mut self, line: OutputLine, high: bool) -> anyhow::Result<()> {
         let port = self.port.as_mut().context("the serial port is not open")?;
+        anyhow::ensure!(
+            line != OutputLine::Rts || self.outputs.0.is_some(),
+            "RTS is set by RTS/CTS flow control"
+        );
+        let result = write_level(port.as_mut(), line, high);
+        record_output(&mut self.unknown, line, &result);
+        result?;
         match line {
-            OutputLine::Rts => {
-                anyhow::ensure!(
-                    self.outputs.0.is_some(),
-                    "RTS is set by RTS/CTS flow control"
-                );
-                port.write_request_to_send(high).context("setting RTS")?;
-                self.outputs.0 = Some(high);
-            }
-            OutputLine::Dtr => {
-                port.write_data_terminal_ready(high)
-                    .context("setting DTR")?;
-                self.outputs.1 = high;
-            }
+            OutputLine::Rts => self.outputs.0 = Some(high),
+            OutputLine::Dtr => self.outputs.1 = high,
         }
         Ok(())
     }
@@ -260,8 +320,12 @@ impl Interface for SerialInterface {
         let port = self.port.as_mut()?;
         let read = (|| -> serialport::Result<ControlLines> {
             Ok(ControlLines {
-                rts: self.outputs.0.unwrap_or(false),
-                dtr: self.outputs.1,
+                rts: self
+                    .outputs
+                    .0
+                    .filter(|_| !self.unknown.iter().any(|(l, _)| *l == OutputLine::Rts)),
+                dtr: (!self.unknown.iter().any(|(l, _)| *l == OutputLine::Dtr))
+                    .then_some(self.outputs.1),
                 cts: port.read_clear_to_send()?,
                 dsr: port.read_data_set_ready()?,
                 dcd: port.read_carrier_detect()?,
@@ -545,6 +609,40 @@ mod tests {
     /// A live change keeps the levels as last set, but RTS/CTS takes RTS, and
     /// leaving RTS/CTS gives RTS back at the profile's level, else low.
     #[test]
+    fn t5_output_restoration_tracks_failures_independently() {
+        for failed in [
+            vec![],
+            vec![OutputLine::Rts],
+            vec![OutputLine::Dtr],
+            vec![OutputLine::Rts, OutputLine::Dtr],
+        ] {
+            let mut calls = Vec::new();
+            let mut unknown = apply_levels((Some(true), false), |line, high| {
+                calls.push((line, high));
+                if failed.contains(&line) {
+                    anyhow::bail!("driver refused");
+                }
+                Ok(())
+            });
+            assert_eq!(calls, [(OutputLine::Rts, true), (OutputLine::Dtr, false)]);
+            assert_eq!(
+                unknown.iter().map(|(line, _)| *line).collect::<Vec<_>>(),
+                failed
+            );
+            record_output(&mut unknown, OutputLine::Dtr, &Ok(()));
+            assert_eq!(
+                unknown.len(),
+                usize::from(failed.contains(&OutputLine::Rts))
+            );
+        }
+        let errors = apply_levels((None, true), |line, high| {
+            assert_eq!((line, high), (OutputLine::Dtr, true));
+            Ok(())
+        });
+        assert!(errors.is_empty());
+    }
+
+    #[test]
     fn a_settings_change_keeps_the_outputs_but_hands_rts_to_flow_control() {
         let mut config = SerialConfig::new("COM3");
         assert_eq!(
@@ -576,6 +674,7 @@ mod tests {
         let mut interface = SerialInterface {
             port: None,
             reopen_required: false,
+            unknown: Vec::new(),
             outputs: (Some(false), false),
         };
 
@@ -589,6 +688,7 @@ mod tests {
         let mut interface = SerialInterface {
             port: None,
             reopen_required: true,
+            unknown: Vec::new(),
             outputs: (Some(false), false),
         };
 

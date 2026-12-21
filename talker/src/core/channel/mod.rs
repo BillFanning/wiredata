@@ -60,8 +60,10 @@ impl std::fmt::Display for ChannelId {
 /// DCD and RI are read from the port.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ControlLines {
-    pub rts: bool,
-    pub dtr: bool,
+    /// None when not confirmed by the driver, or managed by flow control.
+    pub rts: Option<bool>,
+    /// None when not confirmed by the driver.
+    pub dtr: Option<bool>,
     pub cts: bool,
     pub dsr: bool,
     pub dcd: bool,
@@ -128,6 +130,11 @@ pub trait Interface: Send {
     /// (ADR-070). Only a serial port has control lines.
     fn set_output(&mut self, _line: OutputLine, _high: bool) -> anyhow::Result<()> {
         anyhow::bail!("this interface has no control lines")
+    }
+
+    /// Individual driver writes that failed while applying settings.
+    fn unconfirmed_outputs(&self) -> &[(OutputLine, String)] {
+        &[]
     }
 
     /// The control lines now, or `None` when the interface has none or its

@@ -222,6 +222,8 @@ nobody watches the terminal:
   repeats the channel's current send error, and the CLI brings the channel's
   health into line with it, so a lost failure or recovery notice cannot leave
   these lines, the summary or the exit code wrong.
+  Once send counters arrive, older startup reports cannot change channel
+  health. Final counters settle the outcome (ADR-096).
 - **Final summary.** At exit the CLI prints each channel's outcome, its final send
   counters (§4.4), and the number of `--echo` lines dropped (§5.8).
 - **Output that goes away.** No console write can end a run. When writing to
@@ -230,9 +232,16 @@ nobody watches the terminal:
   logs one WARNING per stream, naming it and the error. A lost standard output
   is also said on standard error. The CLI learns of the loss only when it next
   writes to that stream, and the exit code does not change (ADR-093).
-- **Stop signals.** Ctrl-C, SIGTERM on Linux, and console close, logoff and
-  shutdown on Windows all stop every channel gracefully, bounded by a shutdown
-  time limit.
+  A reader that stays connected but stops reading standard error can cause
+  diagnostics to be dropped. Talker reserves space for the closing report,
+  waits up to 250 ms for each closing batch and tries to log an undelivered
+  summary before shutting down the log.
+- **Stop signals.** Before opening interfaces Talker starts listening for
+  Ctrl-C, SIGTERM and SIGHUP on Linux, and Ctrl-C, Ctrl-Break, console close,
+  logoff and shutdown on Windows. It records the first request and stops
+  starting work. With `--require-all`, sending waits for every open to succeed.
+  If startup is still blocked two seconds after Talker observes the request,
+  it reports an incomplete stop (ADR-096).
 - **Exit codes:**
 
   | Code | Meaning |
@@ -474,7 +483,8 @@ The **detail pane** (right) shows the selected channel:
   **Configure messages** sections (the editors) follow directly beneath them,
   above the Capacity and Cadence readouts and the rest of the diagnostics.
 - **Waiting to open** (ADR-074, ADR-080) — a started channel is running only
-  once its interface has opened. Until then it shows ◐ in the channel list and
+  once its interface has opened. While the previous run drains, only the
+  newest requested replacement waits. Stop cancels it (ADR-096). Until then it shows ◐ in the channel list and
   says why it is not sending: "waiting for the previous run to stop" while a
   restart waits for the old run to finish, "opening" during its first open, and
   "retrying in N s" after an open failed, counting down to when the runner tries
@@ -611,7 +621,10 @@ button and reads "RTS high, set by flow control" on Windows, "RTS set by flow
 control" elsewhere. CTS, DSR, DCD and RI are read from the port and shown while
 it is open, each as a circle filled when high; while the port is not open the
 lines are greyed out and a sentence says why. Setting a line neither reopens
-the port nor interrupts sending.
+the port nor interrupts sending. If the driver accepts a live settings change
+but refuses an output write, the settings remain applied. Talker reports the
+error and shows that output as unknown until a successful write or reopen.
+Choose Low or High to retry. The other line keeps its own status (ADR-096).
 
 If Windows describes an absent port with its known filesystem-oriented file- or
 path-not-found wording, the error instead reads `no device is present at

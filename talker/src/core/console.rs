@@ -34,7 +34,10 @@ impl Stream {
 pub fn print(stream: Stream, line: impl Display) {
     let _ = match stream {
         Stream::Out => write_line(std::io::stdout().lock(), line),
-        Stream::Err => write_line(std::io::stderr().lock(), line),
+        Stream::Err => {
+            Console::default().finish_err(line.to_string());
+            Ok(())
+        }
     };
 }
 
@@ -99,12 +102,52 @@ impl<W: Write> Write for Watched<W> {
     }
 }
 
+// One slot is reserved for the whole closing summary. The producer never
+// waits on a console lock, even when the kernel never returns from write.
+const DIAGNOSTICS: usize = 128;
+const ERR_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+#[derive(Debug)]
+struct Diagnostic {
+    text: String,
+    delivered: Option<crossbeam_channel::Sender<bool>>,
+}
+
+type Diagnostics = crossbeam_channel::Sender<Diagnostic>;
+
+fn start_diagnostics(watch: Watch) -> Option<Diagnostics> {
+    let (tx, rx) = crossbeam_channel::bounded::<Diagnostic>(DIAGNOSTICS + 1);
+    let error = watch.clone();
+    let worker = std::thread::Builder::new()
+        .name("talker stderr".into())
+        .spawn(move || {
+            for item in rx {
+                let mut sink = Watched {
+                    inner: std::io::stderr().lock(),
+                    watch: watch.clone(),
+                };
+                let written = write_line(&mut sink, item.text).is_ok();
+                if let Some(done) = item.delivered {
+                    let _ = done.try_send(written);
+                }
+            }
+        });
+    match worker {
+        Ok(_) => Some(tx),
+        Err(e) => {
+            error.note(&e);
+            None
+        }
+    }
+}
+
 /// The process's two console streams, and whether writing to each has
 /// failed. Clones share the record.
 #[derive(Debug, Clone, Default)]
 pub struct Console {
     out: Watch,
     err: Watch,
+    diagnostics: Arc<OnceLock<Option<Diagnostics>>>,
+    omitted: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Console {
@@ -121,10 +164,52 @@ impl Console {
         }
     }
 
-    /// Write one line to standard error. Never panics; a failure is noted.
+    fn diagnostics(&self) -> Option<&Diagnostics> {
+        self.diagnostics
+            .get_or_init(|| start_diagnostics(self.err.clone()))
+            .as_ref()
+    }
+
+    /// Enqueue a diagnostic without delaying acquisition or stop processing.
     pub fn err_line(&self, line: impl Display) {
-        let mut err = self.watched(std::io::stderr().lock(), Stream::Err);
-        let _ = write_line(&mut err, line);
+        if self.diagnostics().is_some_and(|tx| {
+            tx.len() < DIAGNOSTICS
+                && tx
+                    .try_send(Diagnostic {
+                        text: line.to_string(),
+                        delivered: None,
+                    })
+                    .is_ok()
+        }) {
+            return;
+        }
+        self.omitted.fetch_add(1, Ordering::Relaxed);
+        self.err.note(&std::io::Error::other(
+            "diagnostic queue full or unavailable",
+        ));
+    }
+
+    /// Submit the whole closing report together, and stop waiting even if
+    /// the reader keeps its pipe open indefinitely.
+    pub fn finish_err(&self, mut text: String) -> bool {
+        let count = self.omitted.swap(0, Ordering::Relaxed);
+        if count > 0 {
+            text.push_str(&format!("\nWARNING: {count} diagnostics were not queued"));
+        }
+        let (done, rx) = crossbeam_channel::bounded(1);
+        let ok = self.diagnostics().is_some_and(|tx| {
+            tx.try_send(Diagnostic {
+                text,
+                delivered: Some(done),
+            })
+            .is_ok()
+        }) && rx.recv_timeout(ERR_GRACE) == Ok(true);
+        if !ok {
+            self.err.note(&std::io::Error::other(
+                "diagnostic delivery deadline expired",
+            ));
+        }
+        ok
     }
 
     /// Each stream whose writes have started failing since the last call,
@@ -198,5 +283,56 @@ mod tests {
         let console = Console::default();
         let _ = write_line(console.clone().watched(Closed, Stream::Out), "lost");
         assert_eq!(console.newly_lost().len(), 1);
+    }
+
+    /// Keep the read end open but never read it. A broken pipe is a different
+    /// test: here the OS write never returns, even during process shutdown.
+    #[test]
+    fn an_unread_stderr_pipe_cannot_hold_the_run_or_its_exit() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const CHILD: &str = "TALKER_TEST_UNREAD_STDERR_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let console = Console::default();
+            let line = "x".repeat(8192);
+            for _ in 0..4096 {
+                console.err_line(&line);
+            }
+            let lost = console.newly_lost();
+            let reported_once =
+                matches!(lost.as_slice(), [(Stream::Err, _)]) && console.newly_lost().is_empty();
+            assert!(!console.finish_err("summary:".into()));
+            drop(console);
+            std::process::exit(if reported_once { 0 } else { 42 });
+        }
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "core::console::tests::an_unread_stderr_pipe_cannot_hold_the_run_or_its_exit",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(
+                    status.success(),
+                    "stderr loss was not reported once: {status}"
+                );
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("the child stalled on the unread stderr pipe");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

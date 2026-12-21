@@ -67,6 +67,7 @@ pub enum CommandTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandExecution {
     Applied,
+    AppliedWithUnknownOutputs(Vec<(OutputLine, String)>),
     Failed(String),
 }
 
@@ -583,6 +584,7 @@ pub type StatusNotify = Box<dyn Fn() + Send>;
 /// together prevents entry points from growing parallel positional arguments as
 /// observer and reliable-control lanes evolve.
 pub struct RunnerObserver {
+    stop: Option<wiredata_stop::StopFlag>,
     control_tx: Option<Sender<RunnerControlStatus>>,
     status_tx: Sender<TalkerStatus>,
     notify: Option<StatusNotify>,
@@ -592,11 +594,17 @@ pub struct RunnerObserver {
 impl RunnerObserver {
     pub fn new(status_tx: Sender<TalkerStatus>, policy: ObserverPolicy) -> Self {
         Self {
+            stop: None,
             control_tx: None,
             status_tx,
             notify: None,
             policy,
         }
+    }
+
+    pub(crate) fn with_stop(mut self, flag: wiredata_stop::StopFlag) -> Self {
+        self.stop = Some(flag);
+        self
     }
 
     pub fn with_control(mut self, control_tx: Sender<RunnerControlStatus>) -> Self {
@@ -664,11 +672,31 @@ fn open_retrying_and_run_with(
     first: Duration,
     max: Duration,
 ) {
+    let authorized = || loop {
+        if observer
+            .stop
+            .as_ref()
+            .is_some_and(|flag| flag.reason().is_some())
+        {
+            return false;
+        }
+        match cmd_rx.try_recv() {
+            Ok(TalkerCommand::Stop) | Err(TryRecvError::Disconnected) => return false,
+            Ok(cmd) => refuse_before_open(&who, &observer, cmd),
+            Err(TryRecvError::Empty) => return true,
+        }
+    };
     let mut wait = first;
     let mut failures = 0u64;
     loop {
+        if !authorized() {
+            return;
+        }
         match cfg.open() {
             Ok(interface) => {
+                if !authorized() {
+                    return;
+                }
                 emit_control(
                     &observer.control_tx,
                     &observer.notify,
@@ -1044,6 +1072,7 @@ struct RunState<'a> {
 /// for the loop, in the order it came. The loop takes the held commands
 /// before it reads the queue again, so the order is kept.
 struct CommandProbe {
+    stop: Option<wiredata_stop::StopFlag>,
     rx: Receiver<TalkerCommand>,
     held: VecDeque<TalkerCommand>,
     /// Set once a Stop or a dropped owner was read here.
@@ -1051,8 +1080,9 @@ struct CommandProbe {
 }
 
 impl CommandProbe {
-    fn new(rx: Receiver<TalkerCommand>) -> Self {
+    fn new(rx: Receiver<TalkerCommand>, stop: Option<wiredata_stop::StopFlag>) -> Self {
         Self {
+            stop,
             rx,
             held: VecDeque::new(),
             ended: None,
@@ -1062,6 +1092,13 @@ impl CommandProbe {
     /// Whether the send should end now: a Stop has come, or the owner has
     /// gone.
     fn stop_requested(&mut self) -> bool {
+        if self
+            .stop
+            .as_ref()
+            .is_some_and(|flag| flag.reason().is_some())
+        {
+            self.ended = Some(RunEndReason::StopCommand);
+        }
         while self.ended.is_none() {
             match self.rx.try_recv() {
                 Ok(TalkerCommand::Stop) => self.ended = Some(RunEndReason::StopCommand),
@@ -1140,7 +1177,10 @@ impl<'a> RunState<'a> {
             TalkerCommand::UpdateInterface { id, config } => {
                 let execution = match self.current_config.as_ref() {
                     Some(current) => match self.interface.reconfigure(current, &config) {
-                        Ok(true) => CommandExecution::Applied,
+                        Ok(true) => match self.interface.unconfirmed_outputs() {
+                            [] => CommandExecution::Applied,
+                            failed => CommandExecution::AppliedWithUnknownOutputs(failed.to_vec()),
+                        },
                         Ok(false) => match config.open() {
                             Ok(new) => {
                                 self.interface = new;
@@ -1158,8 +1198,9 @@ impl<'a> RunState<'a> {
                         Err(e) => CommandExecution::Failed(replacement_open_failed(&e)),
                     },
                 };
+                self.lines_poll_at = self.lines_poll_at.map(|_| Instant::now());
                 match &execution {
-                    CommandExecution::Applied => {
+                    CommandExecution::Applied | CommandExecution::AppliedWithUnknownOutputs(_) => {
                         self.lines_poll_at = lines_poll_start(Some(&config), Instant::now());
                         self.current_config = Some(config);
                         // A fresh interface deserves an immediate attempt:
@@ -1230,6 +1271,7 @@ impl<'a> RunState<'a> {
             }
             TalkerCommand::SetOutput { id, line, high } => {
                 let level = if high { "high" } else { "low" };
+                self.lines_poll_at = self.lines_poll_at.map(|_| Instant::now());
                 let execution = match self.interface.set_output(line, high) {
                     Ok(()) => {
                         tracing::info!(
@@ -1372,6 +1414,9 @@ impl<'a> RunState<'a> {
             .is_some_and(|ep| ep.handle_needs_recovery);
         let mut reopen_withheld = false;
         if !backoff_withheld && needs_recovery {
+            if self.commands.stop_requested() {
+                return;
+            }
             reopen_withheld = self.prepare_retry();
         }
         if backoff_withheld || reopen_withheld {
@@ -1469,6 +1514,9 @@ impl<'a> RunState<'a> {
 
         let send_started = Instant::now();
         let commands = &mut self.commands;
+        if commands.stop_requested() {
+            return false;
+        }
         let send_result = self
             .interface
             .send_until(&payload, &mut || commands.stop_requested());
@@ -1758,6 +1806,7 @@ fn run_loop(
     let started_mono = Instant::now();
     schedule.arm_at(started_mono, started_at);
     let RunnerObserver {
+        stop,
         control_tx,
         status_tx,
         notify,
@@ -1774,10 +1823,13 @@ fn run_loop(
         &status_tx,
         &notify,
         policy,
-        CommandProbe::new(cmd_rx.clone()),
+        CommandProbe::new(cmd_rx.clone(), stop.clone()),
     );
 
     let end_reason = 'run: loop {
+        if stop.as_ref().is_some_and(|flag| flag.reason().is_some()) {
+            break RunEndReason::StopCommand;
+        }
         // Commands a long send read first (TI-3), in the order they came,
         // then the Stop it saw, if any.
         while let Some(cmd) = run.commands.held.pop_front() {
@@ -3982,6 +4034,47 @@ mod tests {
     }
 
     #[test]
+    fn t4_send_probe_sees_stop_before_cli_broadcast() {
+        let (_tx, rx) = crossbeam_channel::bounded(1);
+        let stop = wiredata_stop::StopFlag::default();
+        let mut probe = CommandProbe::new(rx, Some(stop.clone()));
+        assert!(!probe.stop_requested());
+        stop.request(wiredata_stop::StopRequest::Terminate);
+        assert!(probe.stop_requested());
+        assert_eq!(probe.ended, Some(RunEndReason::StopCommand));
+    }
+
+    #[test]
+    fn t1_a_withdrawn_open_never_touches_the_port() {
+        for explicit in [true, false] {
+            let (cfg, _holder) = held_local_port();
+            let schedule = Schedule::compile(&[msg("AB", 100)], Instant::now()).unwrap();
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            if explicit {
+                tx.send(TalkerCommand::Stop).unwrap();
+            }
+            drop(tx);
+            let (status, events) = crossbeam_channel::bounded(16);
+            let who = RunnerIdentity {
+                id: ChannelId::mint(),
+                label: "test".into(),
+                run_id: RunId::mint(),
+            };
+            open_retrying_and_run(
+                who,
+                cfg,
+                schedule,
+                rx,
+                RunnerObserver::new(status, ObserverPolicy::sampled()),
+            );
+            assert!(
+                events.try_iter().next().is_none(),
+                "even an unsuccessful bind is an open attempt"
+            );
+        }
+    }
+
+    #[test]
     fn stop_ends_a_channel_still_waiting_to_open() {
         let (cfg, _holder) = held_local_port();
         let schedule = Schedule::compile(&[msg("AB", 100)], Instant::now()).unwrap();
@@ -4105,8 +4198,8 @@ mod tests {
             self.set.lock().unwrap().push((line, high));
             let mut lines = self.lines.lock().unwrap();
             match line {
-                OutputLine::Rts => lines.rts = high,
-                OutputLine::Dtr => lines.dtr = high,
+                OutputLine::Rts => lines.rts = Some(high),
+                OutputLine::Dtr => lines.dtr = Some(high),
             }
             Ok(())
         }
@@ -4186,7 +4279,7 @@ mod tests {
             completion(&handle, CommandTarget::Output(OutputLine::Dtr)),
             CommandExecution::Applied
         );
-        wait_for_lines(&handle, |l| l.dtr);
+        wait_for_lines(&handle, |l| l.dtr == Some(true));
         assert_eq!(*set.lock().unwrap(), [(OutputLine::Dtr, true)]);
         assert_eq!(
             reopens.load(std::sync::atomic::Ordering::SeqCst),
@@ -4194,6 +4287,43 @@ mod tests {
             "setting a line never reopens the port"
         );
 
+        handle.cmd_tx.send(TalkerCommand::Stop).unwrap();
+        join_within(handle, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn t5_partial_interface_success_is_acknowledged() {
+        struct Partial;
+        impl Interface for Partial {
+            fn send(&mut self, _: &[u8]) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn reconfigure(
+                &mut self,
+                _: &InterfaceConfig,
+                _: &InterfaceConfig,
+            ) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+            fn unconfirmed_outputs(&self) -> &[(OutputLine, String)] {
+                static ERROR: std::sync::LazyLock<Vec<(OutputLine, String)>> =
+                    std::sync::LazyLock::new(|| vec![(OutputLine::Dtr, "busy".into())]);
+                &ERROR
+            }
+        }
+        let config = InterfaceConfig::Serial(SerialConfig::new("COM9"));
+        let handle = spawn_interface_runner(Box::new(Partial), Some(config.clone()));
+        handle
+            .cmd_tx
+            .send(TalkerCommand::UpdateInterface {
+                id: CommandId::mint(),
+                config,
+            })
+            .unwrap();
+        assert_eq!(
+            completion(&handle, CommandTarget::Interface),
+            CommandExecution::AppliedWithUnknownOutputs(vec![(OutputLine::Dtr, "busy".into())])
+        );
         handle.cmd_tx.send(TalkerCommand::Stop).unwrap();
         join_within(handle, Duration::from_secs(2));
     }
@@ -4225,7 +4355,9 @@ mod tests {
             CommandExecution::Failed(message) => {
                 assert!(message.contains("no control lines"), "{message}");
             }
-            CommandExecution::Applied => panic!("a UDP channel has no RTS"),
+            CommandExecution::Applied | CommandExecution::AppliedWithUnknownOutputs(_) => {
+                panic!("a UDP channel has no RTS")
+            }
         }
         let deadline = Instant::now() + Duration::from_millis(300);
         while Instant::now() < deadline {

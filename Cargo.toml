@@ -63,7 +63,7 @@ clap = { version = "4", features = ["derive"] }
 
 # ── Signal handling ───────────────────────────────────────────────────────────
 # `termination` adds SIGTERM and SIGHUP on Unix (talker ADR-060).
-ctrlc = { version = "3", features = ["termination"] }
+signal-hook-registry = "1"
 
 # ── Inter-thread communication ────────────────────────────────────────────────
 crossbeam-channel = "0.5"

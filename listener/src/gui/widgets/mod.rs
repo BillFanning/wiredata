@@ -209,8 +209,8 @@ pub(super) fn apply_serial_settings(serial: &mut SerialConfig, settings: &shared
 /// The transport's control lines as the shared lines show them.
 pub(super) fn control_lines(lines: SerialControlLines) -> shared::ControlLines {
     shared::ControlLines {
-        rts: lines.rts,
-        dtr: lines.dtr,
+        rts: Some(lines.rts),
+        dtr: Some(lines.dtr),
         cts: lines.cts,
         dsr: lines.dsr,
         dcd: lines.dcd,
@@ -1335,7 +1335,7 @@ mod tests {
         let shared = control_lines(lines);
         assert_eq!(
             (shared.rts, shared.dtr, shared.cts, shared.dsr, shared.dcd, shared.ri),
-            (true, false, true, false, true, false)
+            (Some(true), Some(false), true, false, true, false)
         );
         let flipped = control_lines(SerialControlLines {
             rts: false,
@@ -1354,7 +1354,7 @@ mod tests {
                 flipped.dcd,
                 flipped.ri
             ),
-            (false, true, false, true, false, true)
+            (Some(false), Some(true), false, true, false, true)
         );
     }
 

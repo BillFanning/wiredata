@@ -17,10 +17,8 @@
 //!
 //! - With the `tokio` feature, [`listen`] gives one async stream of every
 //!   request, Ctrl-C and SIGTERM included (listener).
-//! - Without it, [`on_windows_stop`] calls a function for Ctrl-C, Ctrl-Break,
-//!   console close, logoff and shutdown on Windows, and needs no async runtime
-//!   (talker, ADR-002). On Unix it installs nothing; the application keeps its
-//!   own signal handling there.
+//! - [`StopFlag::install`] records the first request before a synchronous
+//!   application starts its workers, without requiring an async runtime.
 //!
 //! What each request means for the application — its graceful stop, its time
 //! limits, what it prints — stays in the application.
@@ -36,6 +34,57 @@ use std::time::Duration;
 mod stream;
 #[cfg(feature = "tokio")]
 pub use stream::{listen, StopRequests};
+
+/// First stop request, shared with startup, admission and running workers.
+#[derive(Debug, Clone, Default)]
+pub struct StopFlag(Arc<std::sync::atomic::AtomicU8>);
+
+impl StopFlag {
+    /// Record the first request. This must stay signal-safe on Unix.
+    pub fn request(&self, reason: StopRequest) {
+        use std::sync::atomic::Ordering;
+        let _ = self
+            .0
+            .compare_exchange(0, reason as u8 + 1, Ordering::Release, Ordering::Relaxed);
+    }
+
+    pub fn reason(&self) -> Option<StopRequest> {
+        use StopRequest::*;
+        let code = self.0.load(std::sync::atomic::Ordering::Acquire);
+        [
+            Interrupt,
+            Break,
+            Terminate,
+            Hangup,
+            ConsoleClose,
+            Logoff,
+            Shutdown,
+        ]
+        .into_iter()
+        .find(|r| *r as u8 + 1 == code)
+    }
+
+    /// Keep the returned hold alive through final log and console delivery.
+    pub fn install(&self) -> std::io::Result<StopHold> {
+        let flag = self.clone();
+        let hold = on_windows_stop(move |r| flag.request(r))?;
+        #[cfg(unix)]
+        let mut hold = hold;
+        #[cfg(unix)]
+        for (signal, reason) in [
+            (libc::SIGINT, StopRequest::Interrupt),
+            (libc::SIGTERM, StopRequest::Terminate),
+            (libc::SIGHUP, StopRequest::Hangup),
+        ] {
+            let flag = self.clone();
+            // SAFETY: the handler performs only one lock-free atomic operation.
+            let id =
+                unsafe { signal_hook_registry::register(signal, move || flag.request(reason)) }?;
+            hold.signals.push(id);
+        }
+        Ok(hold)
+    }
+}
 
 /// A request from the operating system to stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +159,8 @@ impl Finished {
 /// last file is flushed — since Windows may end the process straight away.
 /// Dropping it finishes too, and stops the requests it registered.
 pub struct StopHold {
+    #[cfg(unix)]
+    signals: Vec<signal_hook_registry::SigId>,
     finished: Arc<Finished>,
     #[cfg(windows)]
     console: Option<u64>,
@@ -130,6 +181,10 @@ impl StopHold {
 impl Drop for StopHold {
     fn drop(&mut self) {
         self.finish();
+        #[cfg(unix)]
+        for id in self.signals.drain(..) {
+            signal_hook_registry::unregister(id);
+        }
         #[cfg(windows)]
         if let Some(id) = self.console.take() {
             console::unregister(id);
@@ -149,6 +204,8 @@ pub fn on_session_end(
     #[cfg(not(windows))]
     let _ = on_request;
     Ok(StopHold {
+        #[cfg(unix)]
+        signals: Vec::new(),
         finished,
         #[cfg(windows)]
         console: None,
@@ -180,6 +237,8 @@ pub fn on_windows_stop(
     {
         let _ = on_request;
         Ok(StopHold {
+            #[cfg(unix)]
+            signals: Vec::new(),
             finished: Arc::new(Finished::default()),
         })
     }

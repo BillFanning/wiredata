@@ -94,8 +94,10 @@ pub struct SerialSettings {
 /// The six control lines, as last read or set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ControlLines {
-    pub rts: bool,
-    pub dtr: bool,
+    /// None when not confirmed by the driver, or managed by flow control.
+    pub rts: Option<bool>,
+    /// None when not confirmed by the driver.
+    pub dtr: Option<bool>,
     pub cts: bool,
     pub dsr: bool,
     pub dcd: bool,
@@ -302,21 +304,24 @@ pub fn flow_and_lines(
                 ui.label(label).on_hover_text(hover);
             }
             None => {
-                if ui
-                    .radio(lines.rts, "RTS")
-                    .on_hover(&output_line_hover("RTS (Request To Send)", lines.rts))
-                    .clicked()
-                {
-                    click = Some(LineClick::Rts(!lines.rts));
-                }
+                click = output_button(
+                    ui,
+                    "RTS",
+                    "RTS (Request To Send)",
+                    lines.rts,
+                    live.is_some(),
+                )
+                .map(LineClick::Rts);
             }
         }
-        if ui
-            .radio(lines.dtr, "DTR")
-            .on_hover(&output_line_hover("DTR (Data Terminal Ready)", lines.dtr))
-            .clicked()
-        {
-            click = Some(LineClick::Dtr(!lines.dtr));
+        if let Some(high) = output_button(
+            ui,
+            "DTR",
+            "DTR (Data Terminal Ready)",
+            lines.dtr,
+            live.is_some(),
+        ) {
+            click = Some(LineClick::Dtr(high));
         }
         ui.separator();
         for (name, long_name, high) in [
@@ -613,6 +618,30 @@ fn rts_by_flow_text(by_flow: RtsByFlow) -> (&'static str, &'static str) {
              sender, so it is not set from here and its level is not shown.",
         ),
     }
+}
+
+fn output_button(
+    ui: &mut egui::Ui,
+    name: &str,
+    long: &str,
+    level: Option<bool>,
+    available: bool,
+) -> Option<bool> {
+    if available && level.is_none() {
+        ui.label(format!("{name} unknown"));
+        if ui.small_button(format!("{name} low")).clicked() {
+            return Some(false);
+        }
+        if ui.small_button(format!("{name} high")).clicked() {
+            return Some(true);
+        }
+        return None;
+    }
+    let high = level.unwrap_or(false);
+    ui.radio(high, name)
+        .on_hover(&output_line_hover(long, high))
+        .clicked()
+        .then_some(!high)
 }
 
 /// The hover of an output line's button: what the line is, its level now, and

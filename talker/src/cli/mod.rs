@@ -232,6 +232,114 @@ fn retry_words() -> (String, String) {
     )
 }
 
+enum Admission<T> {
+    Ready(Vec<T>),
+    Stopped(bool),
+}
+
+const STOP_POLL: Duration = Duration::from_millis(20);
+
+// Keep both acquisition and rollback off the coordinator: a device driver
+// can block in either. No channel transmits until every open succeeds.
+fn admit_all<C: Send + 'static, T: Send + 'static>(
+    configs: Vec<C>,
+    stop: &wiredata_stop::StopFlag,
+    limit: Duration,
+    mut open: impl FnMut(C) -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<Admission<T>> {
+    if stop.reason().is_some() {
+        return Ok(Admission::Stopped(false));
+    }
+    let flag = stop.clone();
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    std::thread::Builder::new()
+        .name("talker admission".into())
+        .spawn(move || {
+            let result = (|| {
+                let mut ports = Vec::new();
+                for config in configs {
+                    if flag.reason().is_some() {
+                        return Ok(Admission::Stopped(false));
+                    }
+                    ports.push(open(config)?);
+                    if flag.reason().is_some() {
+                        return Ok(Admission::Stopped(false));
+                    }
+                }
+                Ok(Admission::Ready(ports))
+            })();
+            let _ = tx.send(result);
+        })?;
+    let mut deadline = None;
+    loop {
+        if stop.reason().is_some()
+            && Instant::now() >= *deadline.get_or_insert_with(|| Instant::now() + limit)
+        {
+            return Ok(Admission::Stopped(true));
+        }
+        match rx.recv_timeout(STOP_POLL) {
+            Ok(_) if stop.reason().is_some() => return Ok(Admission::Stopped(false)),
+            Ok(result) => return result,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(_) => anyhow::bail!("interface admission worker stopped unexpectedly"),
+        }
+    }
+}
+
+// Control and status use independent queues. Each CLI channel ID belongs
+// to one run. Only the status lane carries ordered send evidence.
+#[derive(Default)]
+enum RunHealth {
+    #[default]
+    Opening,
+    Open,
+    Sending,
+    Final,
+}
+enum HealthEvent<'a> {
+    OpenFailed(&'a str),
+    Opened,
+    Send(Option<&'a str>),
+    Final(Option<&'a str>),
+}
+impl RunHealth {
+    fn apply(
+        &mut self,
+        health: &mut HealthWatch<ChannelId>,
+        id: ChannelId,
+        event: HealthEvent<'_>,
+        open_retry: &str,
+        send_retry: &str,
+        now: Instant,
+    ) -> Option<String> {
+        if matches!(self, Self::Final) {
+            return None;
+        }
+        match event {
+            HealthEvent::OpenFailed(reason) if matches!(self, Self::Opening) => {
+                health.down(id, reason, open_retry, now)
+            }
+            HealthEvent::Opened if matches!(self, Self::Opening) => {
+                *self = Self::Open;
+                health.up(id, now)
+            }
+            HealthEvent::Send(error) | HealthEvent::Final(error) => {
+                if matches!(self, Self::Opening) && error.is_some() {
+                    // An attempted send proves that the interface did open.
+                    health.up(id, now);
+                }
+                *self = if matches!(event, HealthEvent::Final(_)) {
+                    Self::Final
+                } else {
+                    Self::Sending
+                };
+                reconcile_send_health(health, id, error, send_retry, now)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Run the profile until a stop request, and return the exit code (ADR-060):
 /// 0 healthy or every outage recovered, 2 nothing can start, 3 degraded, 4 the
 /// stop did not finish in time. An internal error is the `Err`, which `main`
@@ -279,7 +387,7 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
 
     tracing::info!("profile {:?} loaded", profile.name);
     if profile.channels.is_empty() {
-        console.err_line("ERROR: the profile has no channels");
+        console.finish_err("ERROR: the profile has no channels".into());
         return Ok(EXIT_CANNOT_START);
     }
 
@@ -290,9 +398,13 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
     let runs = match prepare_runs(profile.channels) {
         Ok(runs) => runs,
         Err(problems) => {
-            for problem in problems {
-                console.err_line(format_args!("ERROR: {problem}"));
-            }
+            console.finish_err(
+                problems
+                    .into_iter()
+                    .map(|e| format!("ERROR: {e}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
             return Ok(EXIT_CANNOT_START);
         }
     };
@@ -318,24 +430,40 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
         prepared.push((who, name, channel.interface, schedule));
     }
 
-    // With `--require-all`, every channel opens now or nothing runs; an open
-    // failure drops the handles already opened before any thread starts.
+    let stop = wiredata_stop::StopFlag::default();
+    let stop_hold = stop.install().context("installing stop handlers")?;
     let mut opened = if args.require_all {
-        let mut opened = Vec::new();
-        for (who, _, config, _) in &prepared {
-            match config.open() {
-                Ok(interface) => opened.push(interface),
-                Err(err) => {
-                    console.err_line(format_args!(
-                        "ERROR: channel {} did not open: {err:#} — stopping, because \
-                         --require-all is set",
-                        who.label
-                    ));
-                    return Ok(EXIT_CANNOT_START);
+        let configs = prepared
+            .iter()
+            .map(|(who, _, cfg, _)| (who.label.clone(), cfg.clone()))
+            .collect();
+        match admit_all(configs, &stop, STOP_LIMIT, |(label, cfg)| {
+            cfg.open()
+                .with_context(|| format!("channel {label} did not open"))
+        }) {
+            Ok(Admission::Ready(ports)) => Some(ports.into_iter()),
+            Ok(Admission::Stopped(incomplete)) => {
+                if let Some(reason) = stop.reason() {
+                    tracing::info!("stopping ({reason}) during startup");
                 }
+                console.finish_err(
+                    if incomplete {
+                        "WARNING: startup did not stop in time"
+                    } else {
+                        "stopped during startup"
+                    }
+                    .to_owned(),
+                );
+                let _ = log.shutdown(LOG_STOP_LIMIT);
+                return Ok(exit_status(incomplete, false));
+            }
+            Err(err) => {
+                console.finish_err(format!(
+                    "ERROR: {err:#} — stopping, because --require-all is set"
+                ));
+                return Ok(EXIT_CANNOT_START);
             }
         }
-        Some(opened.into_iter())
     } else {
         None
     };
@@ -360,25 +488,31 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
     };
     let mut health = HealthWatch::new("not retrying, so it stays down");
     let (open_retry, send_retry) = retry_words();
+    let mut progress = HashMap::<ChannelId, RunHealth>::new();
     let mut cmd_txs = Vec::new();
     let mut handles = Vec::new();
     // Echo tags stay positional ("ch0:", as before): map each stable id back
     // to the channel's position in the profile.
     let mut echo_index: HashMap<ChannelId, usize> = HashMap::new();
     for (i, (who, name, config, schedule)) in prepared.into_iter().enumerate() {
+        if stop.reason().is_some() {
+            break;
+        }
         let (cmd_tx, cmd_rx) = crossbeam_channel::bounded(8);
         cmd_txs.push(cmd_tx);
         echo_index.insert(who.id, i);
         health.add(who.id, &name, true);
         // No notify callback: the main thread waits on the channels anyway.
-        let observer =
-            runner::RunnerObserver::new(status_tx.clone(), policy).with_control(control_tx.clone());
+        let observer = runner::RunnerObserver::new(status_tx.clone(), policy)
+            .with_control(control_tx.clone())
+            .with_stop(stop.clone());
         // Each thread is kept with its channel's id, so a thread that ends
         // by panicking is named in the health lines and the summary (TG-5).
         let id = who.id;
         let thread = std::thread::Builder::new().name(format!("talker channel {}", i + 1));
         let spawned = match opened.as_mut().and_then(Iterator::next) {
             Some(interface) => {
+                progress.insert(id, RunHealth::Open);
                 health.up(id, Instant::now());
                 thread.spawn(move || {
                     runner::run(who, interface, Some(config), schedule, cmd_rx, observer);
@@ -393,32 +527,7 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
     drop(status_tx); // only the runners hold senders now
     drop(control_tx);
 
-    // Every OS stop request gets the same graceful stop (ADR-060). On Unix,
-    // Ctrl-C, SIGTERM and SIGHUP come through `ctrlc`. On Windows,
-    // `wiredata-stop` handles the console events — it holds a console close
-    // until the stop finishes, which `ctrlc` does not — and logoff and
-    // shutdown, which never reach a console handler here. The handler never
-    // blocks: a full command queue already holds a Stop, or belongs to a
-    // runner that is stuck, which the stop limit covers.
-    let (stop_tx, stop_rx) = crossbeam_channel::bounded::<wiredata_stop::StopRequest>(8);
-    let stop = {
-        let cmd_txs = cmd_txs.clone();
-        move |request: wiredata_stop::StopRequest| {
-            let _ = stop_tx.try_send(request);
-            for tx in &cmd_txs {
-                let _ = tx.try_send(TalkerCommand::Stop);
-            }
-        }
-    };
-    #[cfg(not(windows))]
-    {
-        let stop = stop.clone();
-        ctrlc::set_handler(move || stop(wiredata_stop::StopRequest::Interrupt))
-            .context("installing the stop handler")?;
-    }
-    let windows_stop =
-        wiredata_stop::on_windows_stop(stop).context("listening for Windows stop requests")?;
-
+    let stop_poll = crossbeam_channel::tick(STOP_POLL);
     tracing::info!("{} channel(s) starting — Ctrl+C to stop", handles.len());
 
     // Run until every runner has dropped its status sender (all stopped), or
@@ -446,9 +555,30 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
         }
     };
     loop {
+        if let (Some(request), None) = (stop.reason(), stopping_since) {
+            stopping_since = Some(Instant::now());
+            tracing::info!("stopping ({request})…");
+            for tx in &cmd_txs {
+                let _ = tx.try_send(TalkerCommand::Stop);
+            }
+        }
+        if stopping_since.is_some_and(|since| since.elapsed() >= STOP_LIMIT) {
+            stop_incomplete = true;
+            break;
+        }
         crossbeam_channel::select! {
             recv(status_rx) -> status => {
-                let Ok(status) = status else { break };
+                let Ok(status) = status else {
+                    // A runner can observe the shared request before the CLI wakes.
+                    if stopping_since.is_none() && stop.reason().is_some() {
+                        continue;
+                    }
+                    if handles.iter().any(|(_, handle)| !handle.is_finished()) {
+                        std::thread::sleep(STOP_POLL);
+                        continue;
+                    }
+                    break
+                };
                 let now = Instant::now();
                 match status {
                     TalkerStatus::SendSample { channel, payload, .. } => {
@@ -459,20 +589,18 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
                     TalkerStatus::OpenFailed {
                         channel, message, ..
                     } => {
-                        say(health.down(channel, &message, &open_retry, now));
+                        say(progress.entry(channel).or_default().apply(&mut health,channel,HealthEvent::OpenFailed(&message),&open_retry,&send_retry,now));
                     }
                     TalkerStatus::SendFailed { channel, message } => {
-                        say(health.down(channel, &message, &send_retry, now));
+                        say(progress.entry(channel).or_default().apply(&mut health,channel,HealthEvent::Send(Some(&message)),&open_retry,&send_retry,now));
                     }
-                    TalkerStatus::SendRecovered { channel, .. } => say(health.up(channel, now)),
-                    TalkerStatus::Counters { channel, totals, active_send_error, .. } => {
-                        say(reconcile_send_health(
-                            &mut health,
-                            channel,
-                            active_send_error.as_ref().map(|error| error.message.as_str()),
-                            &send_retry,
-                            now,
-                        ));
+                    TalkerStatus::SendRecovered { channel, .. } => say(progress.entry(channel).or_default().apply(&mut health,channel,HealthEvent::Send(None),&open_retry,&send_retry,now)),
+                    TalkerStatus::Counters { channel, totals, active_send_error, final_snapshot,.. } => {
+                        let state=progress.entry(channel).or_default();
+                        if matches!(state,RunHealth::Final) {continue;}
+                        let error=active_send_error.as_ref().map(|e|e.message.as_str());
+                        let event=if final_snapshot {HealthEvent::Final(error)} else {HealthEvent::Send(error)};
+                        say(state.apply(&mut health,channel,event,&open_retry,&send_retry,now));
                         finals.insert(
                             channel,
                             FinalCounts {
@@ -489,20 +617,15 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
             }
             recv(control_rx) -> control => {
                 if let Ok(runner::RunnerControlStatus::InterfaceOpened { channel, .. }) = control {
-                    say(health.up(channel, Instant::now()));
+                    say(progress.entry(channel).or_default().apply(&mut health,channel,HealthEvent::Opened,&open_retry,&send_retry,Instant::now()));
                 }
             }
-            recv(stop_rx) -> request => {
-                if let (Ok(request), None) = (request, stopping_since) {
-                    tracing::info!("stopping ({request})…");
-                    stopping_since = Some(Instant::now());
-                }
-            }
+            recv(stop_poll) -> _ => {}
             recv(ticker) -> _ => {
                 // A runner ends only when told to stop; one that ended before
                 // any stop failed, and its channel is down for the rest of the
                 // run (TG-5).
-                if stopping_since.is_none() {
+                if stopping_since.is_none() && stop.reason().is_none() {
                     for (id, handle) in &handles {
                         if handle.is_finished() {
                             say(health.down(*id, RUNNER_ENDED, NOT_RESTARTED, Instant::now()));
@@ -513,18 +636,11 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
                     console.err_line(line);
                 }
                 report_lost_output(&console);
-                if stopping_since.is_some_and(|since| since.elapsed() >= STOP_LIMIT) {
-                    stop_incomplete = true;
-                    break;
-                }
             }
         }
     }
 
-    // The closing lines are collected here and printed only after the log
-    // queue is written out. Log lines reach the console from the queue's own
-    // thread (ADR-064), so lines printed directly while it still held some
-    // came out interleaved with them, splitting the summary mid-line.
+    // Send one closing batch while the file log can still record a delivery failure.
     let mut closing = Vec::new();
     if let Some(out) = echo_out.take() {
         closing.extend(out.finish());
@@ -570,19 +686,17 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
         ));
     }
     let status = exit_status(stop_incomplete, health.degraded());
-    // A stream lost since the last tick is said while the log can still
-    // take it.
+    // Keep the file log available until diagnostic delivery is known.
     report_lost_output(&console);
-    // Writes out what the log queue holds. A held Windows logoff or shutdown
-    // goes ahead only after this and the closing lines: Windows may end the
-    // process straight away.
+    let summary = closing.join("\n");
+    if !console.finish_err(summary.clone()) {
+        tracing::warn!("undelivered shutdown report: {summary}");
+    }
+    report_lost_output(&console);
     if let Some(warning) = log.shutdown(LOG_STOP_LIMIT).and_then(log_stop_warning) {
-        closing.push(warning);
+        console.finish_err(warning);
     }
-    for line in closing {
-        console.err_line(line);
-    }
-    windows_stop.finish();
+    stop_hold.finish();
     Ok(status)
 }
 
@@ -1096,6 +1210,98 @@ mod tests {
         });
         let text = prepare(udp_profile("127.0.0.1:9", message)).unwrap_err();
         assert!(text.contains("larger than one UDP datagram"), "{text}");
+    }
+
+    #[test]
+    fn t4_stop_before_and_between_opens_prevents_more_admission() {
+        use wiredata_stop::{StopFlag, StopRequest};
+        for before in [true, false] {
+            let flag = StopFlag::default();
+            if before {
+                flag.request(StopRequest::Terminate);
+            }
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = calls.clone();
+            let stop = flag.clone();
+            let result = admit_all(vec![1, 2], &flag, Duration::from_secs(1), move |n| {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                stop.request(StopRequest::Terminate);
+                stop.request(StopRequest::Interrupt);
+                Ok(n)
+            })
+            .unwrap();
+            assert!(matches!(result, Admission::Stopped(false)));
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::Relaxed),
+                usize::from(!before)
+            );
+            assert_eq!(flag.reason(), Some(StopRequest::Terminate));
+        }
+    }
+
+    #[test]
+    fn t4_blocked_admission_is_bounded() {
+        let flag = wiredata_stop::StopFlag::default();
+        let stop = flag.clone();
+        let (release, wait) = crossbeam_channel::bounded::<()>(1);
+        let start = Instant::now();
+        let result = admit_all(vec![1, 2], &flag, Duration::from_millis(50), move |n| {
+            stop.request(wiredata_stop::StopRequest::Hangup);
+            let _ = wait.recv_timeout(Duration::from_secs(4));
+            Ok(n)
+        })
+        .unwrap();
+        let _ = release.send(());
+        assert!(matches!(result, Admission::Stopped(true)));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn t2_late_open_cannot_erase_final_health() {
+        use HealthEvent::*;
+        for early in [true, false] {
+            for failed in [true, false] {
+                let mut watch = HealthWatch::new("not retrying");
+                let id = ChannelId::mint();
+                watch.add(id, "GPS", true);
+                let mut state = RunHealth::default();
+                let mut apply = |event| {
+                    state.apply(&mut watch, id, event, "opening", "sending", Instant::now())
+                };
+                if early {
+                    apply(Opened);
+                }
+                apply(Send(Some("unplugged")));
+                if !early {
+                    assert!(apply(Opened).is_none());
+                }
+                apply(Final(failed.then_some("unplugged")));
+                for stale in [Opened, OpenFailed("busy"), Send(None), Final(None)] {
+                    assert!(apply(stale).is_none());
+                }
+                assert_eq!(
+                    exit_status(false, watch.degraded()),
+                    if failed { 3 } else { 0 }
+                );
+                assert_eq!(exit_status(true, watch.degraded()), 4);
+                assert_eq!(
+                    watch.summary(Instant::now())[0].1.contains("unplugged"),
+                    failed
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn t2_older_open_failure_cannot_undo_success() {
+        let (mut health, id, _) = watched();
+        let mut state = RunHealth::default();
+        for event in [HealthEvent::Opened, HealthEvent::OpenFailed("busy")] {
+            assert!(state
+                .apply(&mut health, id, event, "opening", "sending", Instant::now())
+                .is_none());
+        }
+        assert!(!health.degraded());
     }
 
     fn watched() -> (HealthWatch<ChannelId>, ChannelId, String) {

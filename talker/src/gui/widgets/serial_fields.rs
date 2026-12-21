@@ -154,8 +154,8 @@ mod tests {
     #[test]
     fn the_control_lines_map_field_for_field() {
         let lines = control_lines(ControlLines {
-            rts: true,
-            dtr: false,
+            rts: Some(true),
+            dtr: Some(false),
             cts: true,
             dsr: false,
             dcd: true,
@@ -163,11 +163,11 @@ mod tests {
         });
         assert_eq!(
             (lines.rts, lines.dtr, lines.cts, lines.dsr, lines.dcd, lines.ri),
-            (true, false, true, false, true, false)
+            (Some(true), Some(false), true, false, true, false)
         );
         let flipped = control_lines(ControlLines {
-            rts: false,
-            dtr: true,
+            rts: Some(false),
+            dtr: Some(true),
             cts: false,
             dsr: true,
             dcd: false,
@@ -182,7 +182,7 @@ mod tests {
                 flipped.dcd,
                 flipped.ri
             ),
-            (false, true, false, true, false, true)
+            (Some(false), Some(true), false, true, false, true)
         );
     }
 
@@ -193,7 +193,7 @@ mod tests {
     #[test]
     fn the_lines_are_live_only_while_the_channel_runs_with_a_reading() {
         let reading = ControlLines {
-            rts: true,
+            rts: Some(true),
             cts: true,
             ..ControlLines::default()
         };
