@@ -742,6 +742,7 @@ struct ManagedChannel {
     /// each run's final snapshot; the *next start* is what resets the readout.
     retained: RetainedTelemetry,
     /// Start anchors for the currently running Channel, if one opened successfully.
+    resume_destinations: Vec<(std::path::PathBuf, uuid::Uuid)>,
     active_run: Option<ActiveRun>,
     /// The identity of the run last landed, which an automatic reconnect
     /// takes over from (see `admit_open`).
@@ -907,6 +908,8 @@ pub enum OrchestratorError {
     // The id is kept in the variant (callers may want it) but left out of the user-
     // facing message: it's a raw UUID, and the GUI already attaches the error to the
     // right channel (by name) — see `Driver::push_channel_error`.
+    #[error("recording destination changed before automatic start: {0}")]
+    DestinationChanged(String),
     #[error("unknown channel")]
     UnknownChannel(ChannelId),
     #[error("the channel has no running display to pause or resume")]
@@ -1091,6 +1094,7 @@ impl Listener {
                 repeated_start_fault: None,
                 start_fault_log: None,
                 retained: RetainedTelemetry::default(),
+                resume_destinations: Vec::new(),
                 active_run: None,
                 run_id: None,
                 last_run_summary: None,
@@ -1543,6 +1547,17 @@ impl Listener {
             .ok_or(OrchestratorError::NoRunningDisplay(channel))
     }
 
+    /// Keep the checked Resume destinations through device open and reconnect.
+    pub(crate) fn pin_resume_destinations(
+        &mut self,
+        id: ChannelId,
+        pins: Vec<(std::path::PathBuf, uuid::Uuid)>,
+    ) {
+        if let Some(channel) = self.channels.get_mut(&id) {
+            channel.resume_destinations = pins;
+        }
+    }
+
     /// Start a Channel (§10.1): Stopped → Starting → Running, opening the
     /// interface. A resource failure takes Starting → Faulted (§8.2, §71).
     /// The three phases run back to back; a caller that must keep serving
@@ -1695,6 +1710,11 @@ impl Listener {
         let settlements = Arc::clone(&self.settlements);
         #[cfg(test)]
         let (delay, hold) = (self.open_delay, self.open_hold.clone());
+        let pins = self
+            .channels
+            .get(&id)
+            .map(|c| c.resume_destinations.clone())
+            .unwrap_or_default();
         let accepted = config.clone();
         #[expect(
             clippy::disallowed_methods,
@@ -1735,7 +1755,31 @@ impl Listener {
                 }
             }
             let (opened, reservation) = match reservation {
-                Ok(run) => (open_interface(prepared, &run).await, Some(run)),
+                Ok(run) => {
+                    let mut prepared = prepared;
+                    if !pins.is_empty() {
+                        use crate::record::{physical, segments::read_marker};
+                        let keep = physical::Keep::for_run(&run, Lane::Raw, None);
+                        let check = physical::run(&keep, move |keep| {
+                            for (folder, expected) in pins {
+                                if read_marker(&folder)? != expected
+                                    || !keep.run().pin_destination(&folder, expected)
+                                {
+                                    return Err(std::io::Error::other(
+                                        folder.display().to_string(),
+                                    )
+                                    .into());
+                                }
+                            }
+                            Ok(())
+                        })
+                        .await;
+                        if let Err(e) = check {
+                            prepared = Err(OrchestratorError::DestinationChanged(e.to_string()));
+                        }
+                    }
+                    (open_interface(prepared, &run).await, Some(run))
+                }
                 Err(refusal) => (Err(refusal), None),
             };
             let opened = OpenedStart {

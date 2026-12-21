@@ -86,7 +86,7 @@ const OVERFLOW_DETAIL: &str = "the recording queue filled faster than the disk d
 /// Why a segment is being opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenKind {
-    /// The first file of an enable; the overwrite policy applies (§55).
+    /// First file of an enable. Later enables in a run continue the recording (§55).
     First,
     /// A new rotation period began (§59).
     Rotation,

@@ -305,6 +305,8 @@ impl WorkPool {
             _units: reserved,
             claim,
             lanes: Default::default(),
+            recording_families: Default::default(),
+            recording_dirs: Default::default(),
         })))
     }
 
@@ -406,6 +408,8 @@ pub struct RunReservation {
     _units: OwnedSemaphorePermit,
     claim: Claim,
     lanes: [LaneSlot; 4],
+    recording_dirs: Mutex<std::collections::HashMap<std::path::PathBuf, uuid::Uuid>>,
+    recording_families: Mutex<std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>>,
 }
 
 /// A shared hold on a [`RunReservation`]. Cheap to clone.
@@ -413,6 +417,46 @@ pub struct RunReservation {
 pub struct Run(Arc<RunReservation>);
 
 impl Run {
+    pub(crate) fn destination_id(&self, folder: &std::path::Path) -> Option<uuid::Uuid> {
+        self.0
+            .recording_dirs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(folder)
+            .copied()
+    }
+    pub(crate) fn pin_destination(&self, folder: &std::path::Path, id: uuid::Uuid) -> bool {
+        *self
+            .0
+            .recording_dirs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(folder.to_owned())
+            .or_insert(id)
+            == id
+    }
+    /// Apply destructive and exclusive first-open policies only until this
+    /// run has actually opened a segment of the recording family.
+    pub(crate) fn last_segment(&self, key: &std::path::Path) -> Option<std::path::PathBuf> {
+        self.0
+            .recording_families
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .cloned()
+    }
+    pub(crate) fn note_recording_start(
+        &self,
+        key: std::path::PathBuf,
+        segment: std::path::PathBuf,
+    ) {
+        self.0
+            .recording_families
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key, segment);
+    }
+
     fn slot(&self, lane: Lane) -> &LaneSlot {
         &self.0.lanes[lane.index()]
     }

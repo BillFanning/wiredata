@@ -1056,7 +1056,7 @@ enum MatchCondition {
 }
 ```
 
-`BytePattern` scans the live stream and matches **across receive-chunk boundaries**, however many reads a pattern spans: the runtime retains the newest bytes of the stream (the longest enabled pattern minus one byte, which may span several short reads) and scans them joined to each new chunk, reporting matches once. A match that only completes because of that carry — its first byte lay in an earlier chunk — is a **boundary split**: it is recovered (not lost), its firing anchors on the match's true start offset, and it is **measured** so an operator can see read boundaries splitting their patterns. Every boundary split increments a monotonic `match_boundary_saves` counter exposed in the Channel's stats and snapshot (*how often*). The first split of a run also records an event Diagnostic naming *where* (the stream offset) and *why* (the chunk-boundary split); later splits in that run are counted but not noted, so a pattern that straddles reads constantly cannot flood the log. `Idle` uses the per-Channel activity monitor (§166): it waits on the earliest exact monotonic deadline, fires once when the stream has been quiet for `timeout`, and re-arms when data resumes. The wait is an ordinary deadline wait on every platform, so on Windows a rule can fire up to about 16 ms late (ADR-030, amended). New data or cancellation abandons the pending wait without recording a firing. (The former `DecodedField` and `MessageSize` conditions are removed with the decoder/message infrastructure.)
+`BytePattern` scans the live stream and matches **across receive-chunk boundaries**, however many reads a pattern spans: the runtime retains the newest bytes of the stream (the longest enabled pattern minus one byte, which may span several short reads) and scans them joined to each new chunk, reporting matches once. A match that only completes because of that carry — its first byte lay in an earlier chunk — is a **boundary split**: it is recovered (not lost), its firing anchors on the match's true start offset, and it is **measured** so an operator can see read boundaries splitting their patterns. Every boundary split increments a monotonic `match_boundary_saves` counter exposed in the Channel's stats and snapshot (*how often*). The first split of a run also records an event Diagnostic naming *where* (the stream offset) and *why* (the chunk-boundary split); later splits in that run are counted but not noted, so a pattern that straddles reads constantly cannot flood the log. `Idle` uses the per-Channel activity monitor (§166): it waits on the earliest exact monotonic deadline, fires once when the stream has been quiet for `timeout`, and re-arms when data resumes. The wait is an ordinary deadline wait on every platform, so on Windows a rule can fire up to about 16 ms late (ADR-030, amended). An arrival before the deadline cancels that wait. At or after the deadline, Idle fires before the queued arrival is processed. The arrival timestamp determines the ordering even under backlog. (The former `DecodedField` and `MessageSize` conditions are removed with the decoder/message infrastructure.)
 
 `AnyByte` fires on any one byte from its set, once at the **first byte of each unbroken run** of set bytes, so a burst of line noise fires once (ADR-084). Each firing is a one-byte match at that byte, so a Timestamp, a Begin or a Stop is placed at it. Whether the previous read ended inside a run is kept, so a run that crosses reads fires once and the firings depend only on the stream. A set can never split across reads, so it has no boundary splits. An empty set is refused (§71), and a set lists at most 256 entries, one per byte value. As a Record trigger, an `AnyByte` Stop is refused with a Begin pattern that holds a set byte before its last byte, since a run starts inside that pattern (ADR-064); an `AnyByte` Begin has no inside and never conflicts.
 
@@ -1297,8 +1297,10 @@ Recording captures only data received while recording is Enabled. On enable:
 - The destination file is validated against the configured `OverwritePolicy`
   (§79). If the file exists and the policy forbids overwrite, enabling **fails**:
   recording remains Faulted and an error is surfaced. No existing file is
-  clobbered (§121). The policy governs the first file of an enable only; every
-  later file in that run is a new segment (§59).
+  clobbered (§121). The policy applies until the first successful open for
+  this destination in a Channel run. Subsequent Begin operations continue
+  that recording, including after a rule Stop. A new run applies the policy
+  again. Rotation, cap and recovery use new segments (§59).
 - The first successful start writes a `.wiredata-destination` marker file in the
   recording folder (§59), which recovery later checks.
 - The destination must not already be in use by another recording (§121, ADR-014).
@@ -1321,6 +1323,10 @@ One short gate commits admission, byte accounts, gap episodes and operation
 completion together. File work runs in the recorder task; the receive task
 only offers items through a bounded, non-blocking handoff.
 
+- **Retiring recordings.** A Begin waits only for a conflicting predecessor.
+  One batch of recording actions shares a cancellable two-second wait budget.
+  The destination lock still controls admission. A lost finalizer means both
+  incomplete recording evidence and incomplete finalization.
 - **First opening.** Items may queue while the first file opens. Overflow closes
   admission immediately and preserves the accepted prefix. Every retry remains
   a First attempt until a file has successfully opened, including preparation
@@ -1492,7 +1498,7 @@ generates a new file at the start of each period.
 
 - `<start-time>` is the period's start in **local time** (the operator's wall
   clock), at the **least resolution the period needs**: `Daily` → `YYYY-MM-DD`;
-  `Hourly` → `YYYY-MM-DD_HH`. (Local rather than UTC so filenames match the clock
+  `Hourly` → `YYYY-MM-DD_hHH`. (Local rather than UTC so filenames match the clock
   the operator reads; the DST edge — a repeated/skipped local hour at the change — is
   accepted and harmless to the byte stream.)
 - `<ext>` identifies the file's contents:
@@ -1500,7 +1506,7 @@ generates a new file at the start of each period.
   - **`.disp`** — Display Recording (rendered text, §54).
   - **`.log`** — diagnostic/event log only (§114); not a Channel recording.
 
-Example (Hourly, channel "GPS"): `GPS_2026-06-03_08.raw`.
+Example (Hourly, channel "GPS"): `GPS_2026-06-03_h08.raw`.
 
 **Rotation boundary.** At each period boundary Listener finalizes the current file
 (flush + close, §56) and opens the next. A rotation is a clean **file boundary, not
@@ -1514,13 +1520,18 @@ writing the current file, and no rotation reopens an earlier file.
 write that would exceed it, and never splits a received chunk, so every file
 stays within its cap and every sidecar offset lands on a chunk.
 
-**Segments.** A file continues as numbered segments: `GPS_2026-06-03_08.raw`,
-then `GPS_2026-06-03_08_2.raw`, `_3` and so on; a single-file destination
+**Segments.** A file continues as numbered segments: `GPS_2026-06-03_h08.raw`,
+then `GPS_2026-06-03_h08_2.raw`, `_3` and so on; a single-file destination
 `run.raw` continues as `run_2.raw`. A new segment starts at the size cap and at
 every recovery from a gap (§56.1).
 
 - Names are allocated under the destination lock (§121) by scanning what exists.
-- A numbered segment is always created new, never overwritten or appended.
+- Daily segments after the first use `_part0002`, `_part0003` and so on.
+  Legacy suffixes `_10` through `_23` can mean either an hour or a daily
+  segment. Refuse ambiguous selection until the operator separates the
+  histories, keeping each file and index together. Refuse number overflow.
+- Recovery and rotation create fresh segments. A later Begin in the same
+  period can append to this run's previous segment if under the cap.
 - Numbering restarts each period.
 - A `.raw.idx` takes its name from its `.raw`, and a segment number is taken
   if either exists.
@@ -1530,10 +1541,12 @@ every recovery from a gap (§56.1).
 **Destination identity.** The first start of a recording creates its folder
 when it is missing: the destination's folder for a single file, the
 destination itself when it rotates (ADR-113). The first successful start
-writes a `.wiredata-destination` marker file in the recording folder. Recovery
-never creates that folder, and resumes only when the folder exists and holds
-the marker. (On Linux an unplugged drive can leave its empty mount-point directory
-on the system disk; without the marker, recording does not resume there.)
+writes a `.wiredata-destination` marker with a unique identifier in the
+recording folder. Recovery must match the identifier pinned for this run
+and verify ownership of the current lock file. Recovery never creates a
+missing directory or marker. A normal first open upgrades a legacy marker.
+Automatic Resume requires the upgraded marker. Preserve the marker on the
+original medium and never copy it to a replacement disk (ADR-117).
 
 **Channel-name constraints.** Because the channel name appears in filenames,
 `ChannelName` is validated **filesystem-safe** at configuration time (§71):
@@ -1659,7 +1672,10 @@ registers it. One profile at a time can be registered, in application state
 rather than in the profile.
 
 - On launch, if the registered profile has moved or is invalid, or a recording
-  destination lacks its marker (§59), nothing starts and the GUI says why.
+  destination lacks a valid marker (§59), nothing starts and the GUI says why.
+  This covers normalized startup destinations and enabled Begin rules for
+  Raw, Display and Both, including Idle. Check identities again after the
+  countdown, before opening the interface and when opening recordings.
 - Otherwise a 10-second "Resuming <profile> in 10 s — Cancel" countdown runs
   before any port opens.
 - The GUI then loads the profile, starts every Channel, begins each recording
@@ -1926,7 +1942,7 @@ struct RawRecordingConfig {            // §53 — the verbatim byte stream (.ra
 struct DisplayRecordingConfig {        // §54 — the rendered view output (.disp)
     enabled: bool,
     destination: Option<PathBuf>,
-    overwrite_policy: OverwritePolicy, // first file of an enable only (§55)
+    overwrite_policy: OverwritePolicy, // first successful open per destination per run (§55)
     file_rotation: FileRotationPolicy, // §59; default None
     size_cap: Option<u64>,             // §59, as for Raw
     mark_gaps: bool,                   // §54; default true — a ‹GAP …› line

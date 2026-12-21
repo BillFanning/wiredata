@@ -50,8 +50,8 @@ pub enum FileRotationPolicy {
 
 /// What to do when the destination file already exists (§80.1). Enforced when
 /// recording is enabled (§55, §121); `Refuse` is the default and never clobbers.
-/// It governs the first file of an enable only: every later file is a new
-/// numbered segment (§59).
+/// It governs the first successful open per destination and Channel run.
+/// Later Begin operations continue the recording (§59).
 ///
 /// Defined here (record owns file lifecycle, §128); referenced by the profile
 /// schema (`config::schema`).

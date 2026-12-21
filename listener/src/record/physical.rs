@@ -103,6 +103,46 @@ struct KeepInner {
 pub(crate) struct Keep(Arc<KeepInner>);
 
 impl Keep {
+    pub(super) fn owns_lock(&self, path: &Path) -> std::io::Result<bool> {
+        let Some(handle) = &self.0._lock else {
+            return Ok(false);
+        };
+        let old = handle.file();
+        let current = std::fs::File::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (a, b) = (old.metadata()?, current.metadata()?);
+            Ok(a.dev() == b.dev() && a.ino() == b.ino())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            };
+            let key = |f: &std::fs::File| -> std::io::Result<_> {
+                let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+                // SAFETY: f remains open and the output storage fits the requested structure.
+                if unsafe { GetFileInformationByHandle(f.as_raw_handle(), info.as_mut_ptr()) } == 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // SAFETY: the system call initialized the output on success.
+                let i = unsafe { info.assume_init() };
+                Ok((i.dwVolumeSerialNumber, i.nFileIndexHigh, i.nFileIndexLow))
+            };
+            Ok(key(old)? == key(&current)?)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(false)
+        }
+    }
+    pub(crate) fn run(&self) -> &Run {
+        &self.0.run
+    }
+
     /// What a recorder of `run` keeps, its calls taking `lane`. Build it on
     /// the blocking thread that opened `lock`, so the lock is a [`Handle`]
     /// before anything can drop it.

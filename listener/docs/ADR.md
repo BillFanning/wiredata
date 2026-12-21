@@ -4224,6 +4224,42 @@ bounds for that run, channel, stream and segment boundary. Historical
 diagnostic text cannot waive missing records. Partial manifests and
 incomplete continuity evidence prevent a pass.
 
+## ADR-117 — Recording continuity across triggers and destination changes
+
+**Decision.** Name new hourly files with `_hHH` and daily continuations
+with `_partNNNN`. Continue unambiguous legacy files. Refuse ambiguous
+history without renaming it. Apply Overwrite and Refuse on the first
+successful open per family per Channel run. Remember the file selected
+by that run so a later Begin cannot jump to an older, higher segment.
+
+The destination marker contains a UUID. Pin it on first use and verify
+the current allocation lock by file identity on subsequent opens. A changed
+destination stays in a gap until the expected one returns. A fresh manually
+started run can authorize a new folder. Resume checks startup and rule
+destinations before the countdown and again after it. The driver checks
+before interface admission to hardware and the recorder checks at each open.
+The marker identifies a folder by convention. Copying it to another disk
+duplicates its identity. A new launch takes its initial reference from
+the valid markers present at its first check.
+
+**Compatibility.** Before enabling unattended Resume on an older installation,
+start a recording normally on each intended destination to upgrade its marker.
+No profile schema changes are required.
+
+## ADR-118 — Arrival order and recording completion evidence
+
+**Decision.** Compare queued arrivals with Idle deadlines using monotonic
+arrival time. Idle wins a tie. Keep annotations for the bytes still in the
+matcher carry so a split Display Begin recovers its marks exactly once.
+A batch of recording actions shares one cancellable wait for conflicting
+retirements. A lost retirement result leaves the Channel close incomplete,
+even after the last recorder has left the active set.
+
+Both soak runners require a fresh output location, a successful generator,
+a completed tagged manifest and channel summaries with complete evidence
+in every mode. Raw verifies sequence coverage. Display checks file presence
+and nonempty output. Rendering equivalence requires the partition tests.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_

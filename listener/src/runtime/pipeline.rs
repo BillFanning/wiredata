@@ -405,6 +405,8 @@ pub struct ChannelPipeline {
     /// they could still start a match that places something before it
     /// (§50.2, ADR-102).
     release: Release,
+    // Only annotations whose bytes remain in the cross-read matcher carry.
+    released_marks: Vec<Anchor>,
     /// Whether this read lets go of every held byte: it fired a Pause.
     release_now: bool,
     /// The view offset the next read's first byte gets, counting bytes still
@@ -425,6 +427,9 @@ pub struct ChannelPipeline {
     /// drain first, so a new file never opens while its predecessor is still
     /// closing and a channel stop still reports every outcome (§56.1).
     retiring: JoinSet<RetiredRecording>,
+    closing_files: Vec<(PathBuf, tokio::task::AbortHandle)>,
+    retirement_deadline: Option<tokio::time::Instant>,
+    cancellation: CancellationToken,
     /// Set when [`finish`](Self::finish) gave up at the stop grace: the end of
     /// a recording may be missing, though the task itself ended.
     finalization_abandoned: bool,
@@ -510,6 +515,7 @@ struct HeldRead {
     /// The stream just before the read, ending at `offset`: the start of a
     /// trigger that began in an earlier read.
     before: Vec<u8>,
+    prior_marks: Vec<Anchor>,
     /// The pieces released with the read, with their Mark annotations, for
     /// the Display recording: bytes an earlier read held come first
     /// (ADR-102), each piece with its own read's arrival time.
@@ -644,11 +650,15 @@ impl ChannelPipeline {
             pending_record_controls: Vec::new(),
             held_read: None,
             release: Release::default(),
+            released_marks: Vec::new(),
             release_now: false,
             view_assigned: 0,
             view_marks: VecDeque::new(),
             match_limit_noted: false,
             retiring: JoinSet::new(),
+            closing_files: Vec::new(),
+            retirement_deadline: None,
+            cancellation: CancellationToken::new(),
             finalization_abandoned: false,
             incomplete_recording_evidence: false,
             created_at: Instant::now(),
@@ -1014,6 +1024,11 @@ impl ChannelPipeline {
             marks,
             keep,
         );
+        let prior_marks = if hold_display {
+            self.released_marks.clone()
+        } else {
+            Vec::new()
+        };
         let released = self.deliver(released, !hold_display);
 
         if hold_raw || hold_display {
@@ -1035,6 +1050,7 @@ impl ChannelPipeline {
                 data: Arc::clone(&data),
                 offset: chunk_offset,
                 before,
+                prior_marks,
                 released,
                 raw: hold_raw,
                 display: hold_display,
@@ -1550,6 +1566,12 @@ impl ChannelPipeline {
         if self.pending_record_controls.is_empty() {
             return;
         }
+        self.retirement_deadline = Some(tokio::time::Instant::now() + RETIRE_WAIT);
+        self.apply_record_batch().await;
+        self.retirement_deadline = None;
+    }
+
+    async fn apply_record_batch(&mut self) {
         let pending = std::mem::take(&mut self.pending_record_controls);
         let Some(read) = self.held_read.take() else {
             // `Idle` firings: between reads, in the order they fired.
@@ -1720,7 +1742,7 @@ impl ChannelPipeline {
         if lo < first.0 {
             let end = hi.min(first.0);
             let bytes = &joined[from..(end - base) as usize];
-            self.record_display_bytes(bytes, &[], lo, first.1);
+            self.record_display_bytes(bytes, &read.prior_marks, lo, first.1);
         }
         for r in &read.released {
             let start = lo.max(r.piece.offset);
@@ -1872,7 +1894,10 @@ impl ChannelPipeline {
         }
         // The policy check above precedes the bounded retirement wait, so
         // repeated automatic Begin never waits on a stuck predecessor.
-        self.land_retiring_before_begin().await;
+        let key = self.raw.settings.as_ref().map(|s| s.plan().lock_path());
+        if !self.land_retiring_before_begin(key).await {
+            return;
+        }
         if let Some(recorder) = self.take_raw_recorder() {
             let finalized = recorder.finalize().await;
             self.note_recording_stop(RecordingTap::Raw, finalized, false);
@@ -1917,10 +1942,14 @@ impl ChannelPipeline {
                 clippy::disallowed_methods,
                 reason = "the retiring set is joined at the end of the run, and each result noted"
             )]
-            self.retiring.spawn(async move {
+            let retiring = self.retiring.spawn(async move {
                 let finalized = recorder.finalize().await;
                 (RecordingTap::Raw, finalized, true, generation, seen)
             });
+            if let Some(settings) = &self.raw.settings {
+                self.closing_files
+                    .push((settings.plan().lock_path(), retiring));
+            }
         }
     }
 
@@ -1950,6 +1979,8 @@ impl ChannelPipeline {
             // A panicked finalize task cannot report which tap it served;
             // don't let it pass as a clean stop silently (§56.1).
             Err(err) => {
+                self.incomplete_recording_evidence = true;
+                self.finalization_abandoned = true;
                 self.diagnostics.record(Diagnostic::error(format!(
                     "a recording finalize task failed: {err} — the file's tail may be lost"
                 )));
@@ -1962,6 +1993,7 @@ impl ChannelPipeline {
     /// guarantees a pass even on a quiet stream, so an outcome's note lands
     /// within one tick without reception ever waiting on a file close.
     pub fn reap_retired_recordings(&mut self) {
+        self.closing_files.retain(|(_, job)| !job.is_finished());
         while let Some(retired) = self.retiring.try_join_next() {
             self.note_retired_recording(retired);
         }
@@ -1973,10 +2005,27 @@ impl ChannelPipeline {
     /// must not hold up the receive loop either (§100). If one is still
     /// closing when the wait ends, the new recording meets its destination
     /// lock and reports that it could not begin (§55, §121).
-    async fn land_retiring_before_begin(&mut self) {
-        // `JoinSet::join_next` is cancel-safe, so a timed-out wait loses no
-        // outcome: the rest are reaped on later passes.
-        let _ = tokio::time::timeout(RETIRE_WAIT, self.drain_retiring()).await;
+    async fn land_retiring_before_begin(&mut self, key: Option<PathBuf>) -> bool {
+        let deadline = self
+            .retirement_deadline
+            .unwrap_or_else(|| tokio::time::Instant::now() + RETIRE_WAIT);
+        self.reap_retired_recordings();
+        while self
+            .closing_files
+            .iter()
+            .any(|(path, job)| Some(path) == key.as_ref() && !job.is_finished())
+        {
+            tokio::select! {
+                biased;
+                () = self.cancellation.cancelled() => return false,
+                () = tokio::time::sleep_until(deadline) => break,
+                joined = self.retiring.join_next() => match joined {
+                    Some(outcome) => self.note_retired_recording(outcome),
+                    None => break,
+                }
+            }
+        }
+        !self.cancellation.is_cancelled()
     }
 
     /// Await every in-flight retirement and report each outcome. Runs, bounded,
@@ -2082,7 +2131,10 @@ impl ChannelPipeline {
         if !self.begin_allowed(RecordingTap::Display, origin) {
             return;
         }
-        self.land_retiring_before_begin().await;
+        let key = self.display.settings.as_ref().map(|s| s.plan().lock_path());
+        if !self.land_retiring_before_begin(key).await {
+            return;
+        }
         if let Some(rec) = self.take_display_recorder() {
             let end = self.stream_pos_now();
             let finalized = finalize_view_recorder(self.channel_id, rec, end).await;
@@ -2125,10 +2177,14 @@ impl ChannelPipeline {
                 clippy::disallowed_methods,
                 reason = "the retiring set is joined at the end of the run, and each result noted"
             )]
-            self.retiring.spawn(async move {
+            let retiring = self.retiring.spawn(async move {
                 let finalized = finalize_view_recorder(channel_id, rec, end).await;
                 (RecordingTap::Display, finalized, true, generation, seen)
             });
+            if let Some(settings) = &self.display.settings {
+                self.closing_files
+                    .push((settings.plan().lock_path(), retiring));
+            }
         }
     }
 
@@ -2698,6 +2754,16 @@ impl ChannelPipeline {
     /// read's arrival time (§59). Returns the pieces when `record` is not
     /// set, for a read the Display recording takes later.
     fn deliver(&mut self, released: Vec<Released>, record: bool) -> Vec<Released> {
+        let (base, carry) = self.match_rules.carry();
+        let within = |a: &Anchor| (base..base + carry.len() as u64).contains(&a.offset);
+        self.released_marks.retain(within);
+        self.released_marks.extend(
+            released
+                .iter()
+                .flat_map(|r| r.marks.iter())
+                .filter(|a| within(a))
+                .cloned(),
+        );
         for Released { piece, marks } in &released {
             if let Some(view) = piece.view {
                 debug_assert_eq!(view, self.stream_end_offset(), "view bytes in order");
@@ -3014,6 +3080,7 @@ pub async fn run_channel(
     mut pipeline: ChannelPipeline,
     cancel: CancellationToken,
 ) -> ChannelPipeline {
+    pipeline.cancellation = cancel.clone();
     let mut requests_open = true;
     let mut notices_open = true;
     let mut ingest_open = true;
@@ -3086,7 +3153,8 @@ pub async fn run_channel(
             _ = recorder_check.tick() => pipeline.poll_recorders(),
             // A held byte is shown at the latest by its time limit (ADR-102).
             () = wait_for_idle_deadline(release_deadline) => pipeline.release_held(),
-            () = wait_for_idle_deadline(idle_deadline) => {
+            () = wait_for_idle_deadline(idle_deadline), if ingest.is_empty() => {
+                if !ingest.is_empty() { continue; }
                 pipeline.evaluate_idle_rules(Instant::now());
                 pipeline.apply_pending_records().await;
                 // Recorders report from their own tasks; on a quiet stream a
@@ -3099,6 +3167,12 @@ pub async fn run_channel(
                     // recv is the backlog still waiting — +1 for the item just taken is
                     // the depth at arrival. Tracks a high-water mark a 5 Hz poll misses.
                     pipeline.record_ingest_depth(ingest.len() + 1, ingest.max_capacity());
+                    // Process any genuine silence up to this arrival. At
+                    // equality Idle precedes the first byte of the new episode.
+                    if pipeline.match_rules.has_idle_rule() {
+                        pipeline.evaluate_idle_rules(data.received_at.monotonic);
+                        pipeline.apply_pending_records().await;
+                    }
                     pipeline.ingest(data);
                     // A `Record` action may have been queued by a rule (§50.2).
                     pipeline.apply_pending_records().await;
@@ -3998,6 +4072,34 @@ mod tests {
         p.finish().await;
         assert_eq!(p.recording_faults.down_at_stop(), [false, false]);
         let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    #[tokio::test]
+    async fn p1_idle_obeys_queued_arrival_time() {
+        for (gap, expected) in [(499, 0), (500, 1), (501, 1)] {
+            let cid = ChannelId::new();
+            let mut p =
+                pipeline(cid, PipelineCapacities::default()).with_match_rules(&[MatchRule {
+                    name: "quiet".into(),
+                    condition: MatchCondition::Idle { timeout_ms: 500 },
+                    actions: vec![],
+                    enabled: true,
+                }]);
+            let start = Instant::now() - Duration::from_millis(550);
+            p.created_at = start;
+            let mut first = bytes_chunk(cid, b"A");
+            first.received_at.monotonic = start;
+            p.ingest(first);
+            let mut next = bytes_chunk(cid, b"B");
+            next.received_at.monotonic = start + Duration::from_millis(gap);
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            tx.send(next).await.unwrap();
+            drop(tx);
+            let (_, req) = tokio::sync::mpsc::channel(1);
+            let (_, notice) = tokio::sync::mpsc::channel(1);
+            let mut p = run_channel(rx, req, notice, p, CancellationToken::new()).await;
+            assert_eq!(p.snapshot().matches.len(), expected, "gap {gap}");
+        }
     }
 
     #[tokio::test]
@@ -5619,6 +5721,152 @@ mod tests {
             .collect();
         let _ = std::fs::remove_dir_all(&folder);
         assert_eq!(texts, ["XY$Gzz"], "{files:?}");
+    }
+
+    #[tokio::test]
+    async fn p1_repeated_begin_keeps_all_spans() {
+        for mode in [
+            OverwritePolicy::Overwrite,
+            OverwritePolicy::Refuse,
+            OverwritePolicy::AppendIfExists,
+        ] {
+            let cid = ChannelId::new();
+            let path = temp_path("spans");
+            let mut settings = raw_settings(&path);
+            settings.overwrite = mode;
+            let mut p = pipeline(cid, PipelineCapacities::default())
+                .with_match_rules(&[
+                    byte_rule("begin", b"ABC", begin(RecordTarget::Both)),
+                    byte_rule(
+                        "stop",
+                        b"X",
+                        vec![MatchAction::Record {
+                            target: RecordTarget::Both,
+                            control: RecordControl::Stop,
+                        }],
+                    ),
+                ])
+                .with_recording_settings(settings)
+                .with_display_recording_settings(DisplayRecordingSettings {
+                    destination: path.with_extension("disp"),
+                    channel_name: "spans".into(),
+                    overwrite: mode,
+                    file_rotation: FileRotationPolicy::None,
+                    queue_budget: DEFAULT_QUEUE_BUDGET,
+                    size_cap: DEFAULT_SIZE_CAP,
+                    extra: DisplayExtra {
+                        renderer: DisplayView::default(),
+                        mark_gaps: false,
+                    },
+                });
+            for data in [b"ABC1X", b"ABC2X", b"ABC3X"] {
+                p.ingest(bytes_chunk(cid, data));
+                p.apply_pending_records().await;
+            }
+            p.finish().await;
+            assert_eq!(std::fs::read(&path).unwrap(), b"ABC1XABC2XABC3X");
+            assert_eq!(
+                std::fs::read(path.with_extension("disp")).unwrap(),
+                b"ABC1XABC2XABC3X"
+            );
+            std::fs::remove_file(path.with_extension("disp")).unwrap();
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn p1_unrelated_retirement_does_not_delay_raw() {
+        let mut p = pipeline(ChannelId::new(), PipelineCapacities::default());
+        p.retiring.spawn(std::future::pending());
+        let path = temp_path("independent");
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            p.set_recording(true, Some(raw_settings(&path))),
+        )
+        .await
+        .unwrap();
+        p.retiring.abort_all();
+        p.finish().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn p1_retirement_wait_has_one_cancellable_budget() {
+        let mut p = pipeline(ChannelId::new(), PipelineCapacities::default());
+        let key = PathBuf::from("busy.raw.lock");
+        let job = p.retiring.spawn(std::future::pending());
+        p.closing_files.push((key.clone(), job));
+        let start = tokio::time::Instant::now();
+        p.retirement_deadline = Some(start + RETIRE_WAIT);
+        for _ in 0..20 {
+            assert!(p.land_retiring_before_begin(Some(key.clone())).await);
+        }
+        assert!(start.elapsed() <= RETIRE_WAIT + Duration::from_millis(5));
+        p.cancellation.cancel();
+        assert!(!p.land_retiring_before_begin(Some(key)).await);
+        p.retiring.abort_all();
+    }
+
+    #[tokio::test]
+    async fn p1_lost_retirement_is_incomplete() {
+        let mut p = pipeline(ChannelId::new(), PipelineCapacities::default());
+        p.retiring
+            .spawn(async { panic!("injected retirement failure") });
+        p.finish().await;
+        assert!(p.stats().incomplete_recording_evidence);
+        assert!(p.finalization_abandoned());
+    }
+
+    #[tokio::test]
+    async fn p1_display_begin_keeps_prior_marks() {
+        for mask in 0..8 {
+            let cid = ChannelId::new();
+            let path = temp_path("mark-split");
+            let mut p = pipeline(cid, PipelineCapacities::default())
+                .with_match_rules(&[
+                    byte_rule("begin", b"ABC", begin(RecordTarget::Display)),
+                    byte_rule(
+                        "mark",
+                        b"A",
+                        vec![MatchAction::Mark {
+                            timestamp: Some(crate::config::MarkTimestamp {
+                                position: MarkPosition::After,
+                                style: Default::default(),
+                                format: crate::core::TimestampConfig::default(),
+                                separator: "!".into(),
+                            }),
+                        }],
+                    ),
+                ])
+                .with_display_recording_settings(DisplayRecordingSettings {
+                    destination: path.clone(),
+                    channel_name: "annotations".into(),
+                    overwrite: OverwritePolicy::Refuse,
+                    file_rotation: FileRotationPolicy::None,
+                    queue_budget: DEFAULT_QUEUE_BUDGET,
+                    size_cap: DEFAULT_SIZE_CAP,
+                    extra: DisplayExtra {
+                        renderer: DisplayView::default(),
+                        mark_gaps: false,
+                    },
+                });
+            let mut start = 0;
+            for end in 1..=4 {
+                if end < 4 && mask & (1 << (end - 1)) == 0 {
+                    continue;
+                }
+                p.ingest(bytes_chunk(cid, &b"ABC1"[start..end]));
+                start = end;
+                p.apply_pending_records().await;
+            }
+            p.finish().await;
+            let output = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                output.starts_with('A') && output.ends_with("!BC1"),
+                "{output}"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[tokio::test]

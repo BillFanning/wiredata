@@ -42,14 +42,17 @@ while getopts "c:r:s:m:D:d:o:p:b:B:x:" opt; do
 done
 case $record in raw | display | both) ;; *) echo "-m is raw, display or both" >&2; exit 2 ;; esac
 
-mkdir -p "$out" && out=$(cd "$out" && pwd)
+mkdir -p "$out" && out=$(cd "$out" && pwd) || exit 2
+(set -C; : >"$out/.soak-run") && [ ! -e "$out/gen.txt" ] || { echo "Use a fresh run directory" >&2; exit 2; }
 bin=$(cd "$bin" && pwd)
 [ -n "$destinations" ] || destinations="$out/rec"
 IFS=, read -r -a dests <<<"$destinations"
 for i in "${!dests[@]}"; do
-    mkdir -p "${dests[$i]}" && dests[i]=$(cd "${dests[$i]}" && pwd)
+    mkdir -p "${dests[$i]}" && dests[i]=$(cd "${dests[$i]}" && pwd) || exit 2
+    if compgen -G "${dests[$i]}/soak[0-9]*_*.raw*" >/dev/null || compgen -G "${dests[$i]}/soak[0-9]*_*.disp*" >/dev/null; then echo "Use a fresh recording directory" >&2; exit 2; fi
 done
 [ "$display_channels" -ge 0 ] || display_channels=$channels
+(( channels > 0 )) && { [[ $record == raw ]] || (( display_channels > 0 && display_channels <= channels )); } || exit 2
 logs="${XDG_DATA_HOME:-$HOME/.local/share}/listener/logs"
 name_of() { printf 'soak%02d' "$1"; }
 
@@ -111,6 +114,7 @@ while kill -0 "$gen_pid" 2>/dev/null; do
     sleep 10
 done
 wait "$gen_pid"
+gen_code=$?
 sleep 2
 
 kill -TERM "$listener_pid"
@@ -133,6 +137,8 @@ check() { # check <status> <description>
     if [ "$1" = 0 ]; then results+=("PASS  $2"); else results+=("FAIL  $2"); failed=1; fi
 }
 
+"$bin/soak-verify" --check-run "$out/gen.txt" "$gen_code" "$channels" "$out/listener.out"
+check $? "generator, final manifest and summary"
 [ "$listener_code" = 0 ]
 check $? "listener exit code 0"
 

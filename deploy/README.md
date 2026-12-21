@@ -61,12 +61,13 @@ manages. Leave them in place.
 
 | File | What it is |
 |---|---|
-| `GPS_2026-10-01_08.raw`, then `…_2.raw`, `…_3.raw` | A Raw recording. A new numbered segment starts at the size cap and after a gap. |
-| `GPS_2026-10-01_08.raw.idx` | Its timestamp index, when the timestamp sidecar is on. |
-| `GPS_2026-10-01_08.disp` | A Display recording. |
+| `GPS_2026-10-01_part0002.raw` | Daily continuation. If a legacy suffix such as `_12` is ambiguous, separate the histories with their indexes before recording. |
+| `GPS_2026-10-01_h08.raw`, then `…_2.raw`, `…_3.raw` | A Raw recording. A new numbered segment starts at the size cap and after a gap. |
+| `GPS_2026-10-01_h08.raw.idx` | Its timestamp index, when the timestamp sidecar is on. |
+| `GPS_2026-10-01_h08.disp` | A Display recording. |
 | `GPS.raw.lock`, `GPS.disp.lock`, `<segment>.lock`, `<segment>.idx.lock` | The lock that stops two recordings writing the same files, from this listener or another. Empty, and left behind when recording stops. That is expected: deleting a lock file while another program holds it would let two recorders in at once. Delete one only when no listener is running. |
 | `<file>.wiredata-replace` | Pending overwrite or cleanup. Stop Listener and preserve this directory, the data and its index for recovery. Inspect both generations before clearing it. |
-| `.wiredata-destination` | The marker that makes this folder a recording destination. After a gap, recording resumes only in a folder that has it, so an empty mount point of an unplugged drive is never written to. |
+| `.wiredata-destination` | Identifies a recording folder by UUID. Keep it on its original disk. Start a recording normally on each older destination before using automatic Resume. |
 
 ## Exit codes
 

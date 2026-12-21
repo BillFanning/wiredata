@@ -36,7 +36,7 @@ pub enum RecordError {
     /// point on the system disk.
     #[error(
         "the recording folder '{0}' is missing or is not the one recording began in \
-         (no .wiredata-destination marker) — waiting for it to return"
+         (missing or changed .wiredata-destination marker) — waiting for it to return"
     )]
     DestinationMissing(String),
     /// A first open failed inside a folder that Windows' Controlled folder

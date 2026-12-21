@@ -513,24 +513,30 @@ async fn run_blocking<T: Send + 'static>(
         .map_err(|err| format!("the file work did not finish: {err}"))
 }
 
+type ResumePins = std::collections::BTreeMap<String, Vec<(std::path::PathBuf, uuid::Uuid)>>;
+type ResumeResult = Result<(Profile, Vec<String>, ResumePins), String>;
+
 /// Whether a registered profile can resume (ADR-045). It must still be where it
 /// was registered, load, and have only valid channels; and every folder a
-/// channel records to when it starts must carry its destination marker
+/// channel can record to automatically must carry its destination marker
 /// (ADR-043) — without it the folder may be on a different disk, such as an
 /// empty mount point whose drive is not plugged in. Only reads files.
-pub(crate) fn resume_check(path: &std::path::Path) -> Result<(Profile, Vec<String>), String> {
+pub(crate) fn resume_check(path: &std::path::Path) -> ResumeResult {
     if !path.is_file() {
         return Err(format!("{} is no longer there", path.display()));
     }
     let (profile, warnings) = Profile::load_with_warnings(path)
         .map_err(|err| format!("{} does not load: {err}", path.display()))?;
-    let invalid: Vec<String> = profile
-        .validate()
-        .into_iter()
-        .filter_map(|(name, result)| {
-            result
-                .err()
-                .map(|errors| format!("\"{name}\": {}", describe_channel_errors(&errors)))
+    let checked = profile.clone().check_channels();
+    let invalid: Vec<String> = checked
+        .iter()
+        .filter_map(|result| result.as_ref().err())
+        .map(|skipped| {
+            format!(
+                "\"{}\": {}",
+                skipped.name,
+                describe_channel_errors(&skipped.errors)
+            )
         })
         .collect();
     if !invalid.is_empty() {
@@ -540,35 +546,57 @@ pub(crate) fn resume_check(path: &std::path::Path) -> Result<(Profile, Vec<Strin
             invalid.join("\n")
         ));
     }
-    for channel in &profile.channels {
+    use crate::config::{MatchAction, RecordControl, RecordTarget};
+    let mut pins = ResumePins::new();
+    for checked in checked.into_iter().flatten() {
+        let channel = checked.get();
         let raw = &channel.raw_recording;
         let display = &channel.display_recording;
-        for (destination, rotation) in [
+        let armed = |tap| {
+            channel
+                .match_rules
+                .iter()
+                .filter(|rule| rule.enabled)
+                .flat_map(|rule| &rule.actions)
+                .any(|action| {
+                    matches!(action,
+                    MatchAction::Record {target, control: RecordControl::Begin}
+                    if *target == tap || *target == RecordTarget::Both)
+                })
+        };
+        for (needed, destination, rotation) in [
             (
-                raw.destination.as_ref().filter(|_| raw.enabled),
+                raw.enabled || armed(RecordTarget::Raw),
+                &raw.destination,
                 raw.file_rotation,
             ),
             (
-                display.destination.as_ref().filter(|_| display.enabled),
+                display.enabled || armed(RecordTarget::Display),
+                &display.destination,
                 display.file_rotation,
             ),
         ] {
-            let Some(destination) = destination else {
+            if !needed {
                 continue;
-            };
-            let folder = crate::record::recording_folder(destination, rotation);
-            if !folder.join(crate::record::DESTINATION_MARKER).is_file() {
-                return Err(format!(
-                    "channel \"{}\" records to {}, which has no {} marker: it may be a \
-                     different disk, or nothing has been recorded there yet",
+            }
+            let dest = destination
+                .as_ref()
+                .ok_or_else(|| format!("{} has no recording destination", channel.name.as_str()))?;
+            let folder = crate::record::recording_folder(dest, rotation);
+            let id = crate::record::segments::read_marker(&folder).map_err(|e| {
+                format!(
+                    "channel {} records to {}, which has no {} marker with a valid identity: {e}",
                     channel.name.as_str(),
                     folder.display(),
                     crate::record::DESTINATION_MARKER
-                ));
-            }
+                )
+            })?;
+            pins.entry(channel.name.as_str().to_owned())
+                .or_default()
+                .push((folder, id));
         }
     }
-    Ok((profile, warnings))
+    Ok((profile, warnings, pins))
 }
 
 /// A one-line, human-readable description of a channel's interface and endpoint,
@@ -840,11 +868,11 @@ enum ProfileDone {
     Loaded(LoadedProfile),
     Checked {
         path: std::path::PathBuf,
-        result: Result<String, String>,
+        result: Result<(String, ResumePins), String>,
     },
     ResumeRead {
         path: std::path::PathBuf,
-        result: LoadedProfile,
+        result: ResumeResult,
     },
 }
 
@@ -918,7 +946,7 @@ impl ProfileWork {
                 })
                 .await
                 .and_then(|checked| checked)
-                .map(|(profile, _)| profile.name);
+                .map(|(profile, _, pins)| (profile.name, pins));
                 ProfileDone::Checked { path, result }
             }
             Self::Resume { path } => {
@@ -993,7 +1021,7 @@ enum WorkspaceStep {
         profile: Box<Profile>,
         /// What loading the file had to give up (see `Profile::load_with_warnings`).
         warnings: Vec<String>,
-        start: bool,
+        pins: Option<ResumePins>,
     },
     /// Announce a resume, after the runtime events of its starts.
     Resumed(String),
@@ -1048,6 +1076,7 @@ pub struct Driver {
     done_rx: mpsc::UnboundedReceiver<StepDone>,
     /// Profile file work waiting its turn behind the piece running now, each
     /// with the command it belongs to.
+    checked_pins: Option<ResumePins>,
     profile_work: VecDeque<(ProfileTurn, Option<Outcome>)>,
     /// A piece of profile file work is running off the loop. It is not a
     /// Channel step: Shutdown does not wait for it.
@@ -1100,6 +1129,7 @@ impl Driver {
             owner: None,
             done_tx,
             done_rx,
+            checked_pins: None,
             profile_work: VecDeque::new(),
             profile_running: false,
             profile_owner: None,
@@ -1703,18 +1733,34 @@ impl Driver {
                 }
             },
             ProfileDone::Loaded(result) => match result {
-                Ok((profile, warnings)) => self.replace_workspace(profile, warnings, false, None),
+                Ok((profile, warnings)) => self.replace_workspace(profile, warnings, None, None),
                 Err(err) => {
                     self.push(UiUpdate::ProfileError(format!("load failed: {err}")));
                 }
             },
             ProfileDone::Checked { path, result } => {
-                self.push(UiUpdate::ResumeChecked(path, result));
+                self.checked_pins = None;
+                let name = result.map(|(name, pins)| {
+                    self.checked_pins = Some(pins);
+                    name
+                });
+                self.push(UiUpdate::ResumeChecked(path, name));
             }
             ProfileDone::ResumeRead { path, result } => match result {
-                Ok((profile, warnings)) => {
+                Ok((profile, warnings, pins)) => {
+                    if self
+                        .checked_pins
+                        .take()
+                        .is_some_and(|checked| checked != pins)
+                    {
+                        self.push(UiUpdate::ResumeChecked(
+                            path,
+                            Err("Recording destinations changed during countdown".into()),
+                        ));
+                        return;
+                    }
                     let name = profile.name.clone();
-                    self.replace_workspace(profile, warnings, true, Some(name));
+                    self.replace_workspace(profile, warnings, Some(pins), Some(name));
                 }
                 Err(why) => {
                     self.push(UiUpdate::ResumeChecked(path, Err(why)));
@@ -1729,7 +1775,7 @@ impl Driver {
         &mut self,
         profile: Profile,
         warnings: Vec<String>,
-        start: bool,
+        pins: Option<ResumePins>,
         resumed: Option<String>,
     ) {
         self.supersede_queued_loads();
@@ -1738,7 +1784,7 @@ impl Driver {
         self.queue_workspace(WorkspaceStep::Load {
             profile: Box::new(profile),
             warnings,
-            start,
+            pins,
         });
         if let Some(name) = resumed {
             self.queue_workspace(WorkspaceStep::Resumed(name));
@@ -1785,12 +1831,19 @@ impl Driver {
             WorkspaceStep::Load {
                 profile,
                 warnings,
-                start,
+                pins,
             } => {
                 let added = self.register_profile(*profile, &warnings);
                 self.saved = self.saving_form();
-                if start {
+                if let Some(pins) = pins {
                     for id in added {
+                        if let Some(expected) = self
+                            .listener
+                            .config(id)
+                            .and_then(|c| pins.get(c.name.as_str()))
+                        {
+                            self.listener.pin_resume_destinations(id, expected.clone());
+                        }
                         self.queue(id, [Step::Start { report: true }]);
                     }
                 }
@@ -4335,6 +4388,52 @@ mod tests {
     }
 
     #[test]
+    fn p1_resume_checks_armed_destination() {
+        use crate::config::{MatchAction, MatchCondition, MatchRule, RecordControl, RecordTarget};
+        let folder = temp_profile_path().with_extension("absent");
+        let path = resume_profile(&folder);
+        let (mut profile, _) = Profile::load_with_warnings(&path).unwrap();
+        let c = &mut profile.channels[0];
+        c.raw_recording.enabled = false;
+        c.match_rules.push(MatchRule {
+            name: "arm".into(),
+            enabled: true,
+            condition: MatchCondition::Idle { timeout_ms: 500 },
+            actions: vec![MatchAction::Record {
+                target: RecordTarget::Raw,
+                control: RecordControl::Begin,
+            }],
+        });
+        profile.save(&path).unwrap();
+        assert!(resume_check(&path).unwrap_err().contains("marker"));
+        assert!(!folder.exists());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn p1_changed_destination_prevents_device_open() {
+        let dir = temp_profile_path().with_extension("recheck");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = resume_profile(&dir);
+        crate::record::segments::marker_id(&dir, true).unwrap();
+        let (profile, _, pins) = resume_check(&path).unwrap();
+        let mut listener = Listener::with_default_capacities();
+        let config = profile.check_channels().pop().unwrap().unwrap();
+        let expected = pins[config.get().name.as_str()].clone();
+        let id = listener.add_channel(config);
+        listener.pin_resume_destinations(id, expected);
+        std::fs::remove_file(dir.join(crate::record::DESTINATION_MARKER)).unwrap();
+        crate::record::segments::marker_id(&dir, true).unwrap();
+        assert_ne!(pins, resume_check(&path).unwrap().2);
+        assert!(matches!(
+            listener.start(id).await,
+            Err(crate::runtime::listener::OrchestratorError::DestinationChanged(_))
+        ));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_profile_resumes_only_where_its_recordings_went_before() {
         // ADR-045: a missing profile, or a recording folder without its marker —
         // perhaps a mount point whose drive is not there — means nothing starts.
@@ -4347,7 +4446,7 @@ mod tests {
         );
 
         std::fs::create_dir_all(&recordings).unwrap();
-        std::fs::write(recordings.join(crate::record::DESTINATION_MARKER), "").unwrap();
+        crate::record::segments::marker_id(&recordings, true).unwrap();
         assert_eq!(resume_check(&path).unwrap().0.name, "Logging");
 
         let _ = std::fs::remove_file(&path);
@@ -4392,7 +4491,7 @@ mod tests {
         }
         let recordings = temp_profile_path().with_extension("rec");
         std::fs::create_dir_all(&recordings).unwrap();
-        std::fs::write(recordings.join(crate::record::DESTINATION_MARKER), "").unwrap();
+        crate::record::segments::marker_id(&recordings, true).unwrap();
         let path = resume_profile(&recordings);
 
         let (cmd_tx, cmd_rx) = command_lanes(16);

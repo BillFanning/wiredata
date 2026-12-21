@@ -226,7 +226,55 @@ fn run(args: &Args) -> Result<bool, String> {
     Ok(all_passed)
 }
 
+fn check_run(path: &Path, status: i32, count: usize, log: &str) -> Result<(), String> {
+    if status != 0
+        || count == 0
+        || count > 65536
+        || !log.lines().any(|s| s.trim() == "summary:")
+        || log.contains("incomplete_recording_evidence=true")
+    {
+        return Err("generator failed or Listener summary missing or incomplete".into());
+    }
+    let summaries: std::collections::HashSet<_> = log
+        .lines()
+        .skip_while(|line| line.trim() != "summary:")
+        .filter_map(|line| line.trim_start().strip_prefix('[')?.split_once("] "))
+        .filter_map(|(name, detail)| (!detail.trim().is_empty()).then_some(name))
+        .collect();
+    if !(0..count).all(|n| summaries.contains(format!("soak{n:02}").as_str())) {
+        return Err("missing Listener channel summary".into());
+    }
+    let m = read_manifest(path)?;
+    if m.run.is_none()
+        || m.streams.len() != count
+        || !(0..count).all(|n| matches!(m.streams.get(&(n as u16)), Some((0, _))))
+    {
+        return Err("missing run identity or incomplete generated streams".into());
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
+    let argv: Vec<_> = std::env::args().skip(1).collect();
+    if let [flag, path, status, count, log] = argv.as_slice() {
+        if flag == "--check-run" {
+            let result = std::fs::read_to_string(log)
+                .map_err(|e| e.to_string())
+                .and_then(|text| {
+                    check_run(
+                        Path::new(path),
+                        status.parse().unwrap_or(-1),
+                        count.parse().unwrap_or(0),
+                        &text,
+                    )
+                });
+            if let Err(e) = result {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
+        }
+    }
     let args = match parse() {
         Ok(args) => args,
         Err(why) => {
@@ -247,6 +295,37 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p1_runner_requires_complete_current_evidence() {
+        let path = std::env::temp_dir().join(format!("wiredata-manifest-{}", std::process::id()));
+        std::fs::write(&path, "run 42 complete\nstream 0 first 0 last 9\n").unwrap();
+        for (status, count, log, ok) in [
+            (0, 1, "summary:\n  [soak00] ran throughout", true),
+            (0, 1, "summary:", false),
+            (0, 1, "summary:\n  [soak01] ran throughout", false),
+            (
+                0,
+                1,
+                "summary:\n  [soak00] incomplete_recording_evidence=true",
+                false,
+            ),
+            (1, 1, "summary:\n  [soak00] ran throughout", false),
+            (0, 2, "summary:", false),
+            (0, 1, "summary: incomplete_recording_evidence=true", false),
+            (0, 1, "", false),
+        ] {
+            assert_eq!(check_run(&path, status, count, log).is_ok(), ok);
+        }
+        for bad in [
+            "stream 0 first 0 last 9",
+            "run 42 partial\nstream 0 first 0 last 9",
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(check_run(&path, 0, 1, "summary:\n  [soak00] ran throughout").is_err());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn p0_recovery_requires_current_identity() {

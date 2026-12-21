@@ -33,7 +33,10 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
+if ($Channels -lt 1 -or ($Record -ne "Raw" -and ($DisplayChannels -eq 0 -or $DisplayChannels -gt $Channels))) { throw "Invalid channel count" }
 New-Item -ItemType Directory -Force $Out | Out-Null
+New-Item -ItemType File -Path (Join-Path $Out ".soak-run") | Out-Null
+if (Test-Path "$Out/gen.txt") { throw "Use a fresh run directory" }
 $Out = (Resolve-Path $Out).Path
 if ($Destination.Count -eq 0) { $Destination = @(Join-Path $Out "rec") }
 # Through `pwsh -File`, "C:\soak,E:\soak" arrives as one string.
@@ -41,6 +44,9 @@ $Destination = @($Destination | ForEach-Object { $_ -split ',' } | Where-Object 
 foreach ($d in $Destination) { New-Item -ItemType Directory -Force $d | Out-Null }
 # Absolute, since listener resolves a relative one from its own directory.
 $Destination = @($Destination | ForEach-Object { (Resolve-Path $_).Path })
+foreach ($d in $Destination) {
+    if (Get-ChildItem -LiteralPath $d -File | Where-Object { $_.Name -match '^soak[0-9]+_.*[.](raw|disp)([.]idx)?$' }) { throw "Use a fresh recording directory" }
+}
 $Bin = (Resolve-Path $Bin).Path
 if ($DisplayChannels -lt 0) { $DisplayChannels = $Channels }
 $names = 0..($Channels - 1) | ForEach-Object { "soak{0:D2}" -f $_ }
@@ -114,6 +120,8 @@ if (-not $listener.WaitForExit(30000)) {
 
 # ── Check ─────────────────────────────────────────────────────────────────────
 $checks = [ordered]@{}
+& "$Bin/soak-verify.exe" --check-run "$Out/gen.txt" $gen.ExitCode $Channels "$Out/listener.out"
+$checks["generator, final manifest and summary"] = ($LASTEXITCODE -eq 0)
 $checks["listener exit code 0"] = ($listenerCode -eq 0)
 $checks["complete recording continuity evidence"] = -not (Select-String -LiteralPath "$Out/listener.out" -SimpleMatch "incomplete_recording_evidence=true" -Quiet)
 

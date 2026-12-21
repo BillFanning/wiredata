@@ -1,10 +1,10 @@
 //! Where a recording's files go and what they are called (listener ADR-043,
 //! spec §59): the file-backed [`SegmentSource`]s.
 //!
-//! A recording is a series of **segments**. The first file of an enable follows
+//! A recording is a series of **segments**. The first open per run follows
 //! the overwrite policy (§55). Every later file — a new rotation period, the
 //! size cap, recovery after a gap — is a new numbered segment, always created
-//! new: `GPS_2026-06-03_08.raw`, then `GPS_2026-06-03_08_2.raw`, `_3`; a
+//! new: `GPS_2026-06-03_h08.raw`, then `GPS_2026-06-03_h08_2.raw`, `_3`; a
 //! single-file destination `run.raw` continues as `run_2.raw`. Numbering restarts
 //! each period, and numbers are allocated under one lock the recording holds for
 //! its whole life (§121), by scanning what exists.
@@ -34,6 +34,49 @@ pub const DESTINATION_MARKER: &str = ".wiredata-destination";
 const MARKER_TEXT: &str = "This folder holds wiredata recordings. Listener resumes a \
 recording here after a fault only while this file is present, so it never writes \
 to a different disk that happens to appear at the same path.\n";
+
+/// A legacy marker can be upgraded only by an attended first open.
+/// Serialize creation and upgrades across channels sharing a directory.
+pub(crate) fn marker_id(folder: &Path, initialize: bool) -> std::io::Result<uuid::Uuid> {
+    use std::io::{Read, Write};
+    let path = folder.join(DESTINATION_MARKER);
+    physical::check_leaf(&path)?;
+    let mut file = std::fs::File::options()
+        .read(true)
+        .write(initialize)
+        .create(initialize)
+        .truncate(false)
+        .open(&path)?;
+    if initialize {
+        file.lock()?;
+    } else {
+        file.lock_shared()?;
+    }
+    if file.metadata()?.len() > 1024 {
+        return Err(std::io::Error::other("oversized recording marker"));
+    }
+    let mut contents = String::new();
+    (&mut file).take(1024).read_to_string(&mut contents)?;
+    if initialize && (contents == MARKER_TEXT || contents.is_empty()) {
+        let id = uuid::Uuid::new_v4();
+        if contents.is_empty() {
+            file.write_all(MARKER_TEXT.as_bytes())?;
+        }
+        writeln!(file, "destination={id}")?;
+        return Ok(id);
+    }
+    contents
+        .strip_prefix(MARKER_TEXT)
+        .and_then(|s| s.strip_prefix("destination="))
+        .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok())
+        .ok_or_else(|| std::io::Error::other(
+            "invalid or legacy recording marker. Start recording manually to initialize a legacy marker"
+        ))
+}
+
+pub(crate) fn read_marker(folder: &Path) -> std::io::Result<uuid::Uuid> {
+    marker_id(folder, false)
+}
 
 /// Where a recording's segments go and how they are named (§59).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,7 +113,7 @@ impl SegmentPlan {
     }
 
     /// The allocation lock the recording holds for its whole life (§121).
-    fn lock_path(&self) -> PathBuf {
+    pub(crate) fn lock_path(&self) -> PathBuf {
         match self.rotation {
             FileRotationPolicy::None => {
                 let mut name = self.destination.as_os_str().to_owned();
@@ -148,7 +191,7 @@ impl SegmentPlan {
             FileRotationPolicy::Hourly | FileRotationPolicy::Daily => name
                 .strip_suffix(self.ext.as_str())
                 .and_then(|rest| rest.strip_prefix(&format!("{}_", self.channel)))
-                .is_some_and(is_period_and_segment),
+                .is_some_and(|rest| is_period_and_segment(rest, self.rotation)),
         }
     }
 
@@ -194,10 +237,9 @@ fn within(path: &Path, root: &Path) -> bool {
     path.len() >= root.len() && path[..root.len()] == root[..]
 }
 
-/// A period key and optional segment number: `YYYY-MM-DD`, then at most two
-/// `_<digits>` groups (an hour, a segment number). The date's fixed shape is what
-/// keeps channel `GPS_2`'s files out of channel `GPS`'s.
-fn is_period_and_segment(rest: &str) -> bool {
+/// Match a date and only the suffixes belonging to this rotation policy.
+/// A two-digit legacy hour cannot be counted as a daily segment.
+fn is_period_and_segment(rest: &str, rotation: FileRotationPolicy) -> bool {
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     let mut parts = rest.split('_');
     let date: Vec<&str> = parts.next().unwrap_or_default().split('-').collect();
@@ -207,7 +249,18 @@ fn is_period_and_segment(rest: &str) -> bool {
             .zip([4, 2, 2])
             .all(|(part, len)| part.len() == len && digits(part));
     let tail: Vec<&str> = parts.collect();
-    date_ok && tail.len() <= 2 && tail.iter().all(|part| digits(part))
+    let hour = |s: &str| s.len() == 2 && s.parse::<u8>().is_ok_and(|n| n < 24);
+    date_ok
+        && match (rotation, tail.as_slice()) {
+            (FileRotationPolicy::Daily, []) => true,
+            (FileRotationPolicy::Daily, [n]) => {
+                n.strip_prefix("part").is_some_and(digits) || (digits(n) && !hour(n))
+            }
+            (FileRotationPolicy::Hourly, [h]) | (FileRotationPolicy::Hourly, [h, _]) => {
+                hour(h.strip_prefix('h').unwrap_or(h)) && tail.get(1).is_none_or(|n| digits(n))
+            }
+            _ => false,
+        }
 }
 
 /// Segment `n`'s path: `n == 1` is the base itself; later segments add `_n`
@@ -254,11 +307,12 @@ fn existing_numbers(base: &Path) -> std::io::Result<Vec<u32>> {
         }
         name.strip_prefix(&prefix)
             .and_then(|rest| rest.strip_suffix(ext.as_str()))
+            .filter(|digits| !digits.starts_with(['0', '+']))
             .and_then(|digits| digits.parse::<u32>().ok())
             .filter(|n| *n >= 2)
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+    for entry in entries {
+        let name = entry?.file_name().to_string_lossy().into_owned();
         // The name as a segment first, so a recording whose own name ends
         // in `.idx` is not taken for an index; then as a segment's index.
         if let Some(n) = number(&name).or_else(|| name.strip_suffix(".idx").and_then(number)) {
@@ -313,8 +367,10 @@ impl Planner {
             }
         };
         // A first open makes a missing folder for either kind of recording
-        // (ADR-113); only recovery refuses to.
-        if first {
+        // (ADR-113). Recovery and a pinned Resume require the original folder.
+        let expected = unlocked.run().destination_id(&folder);
+        let initialize = first && expected.is_none();
+        if initialize {
             if self.plan.rotation == FileRotationPolicy::None {
                 std::fs::create_dir_all(&folder)
                     .map_err(|error| retry(GapReason::DestinationMissing, hinted(error.into())))?;
@@ -327,6 +383,24 @@ impl Planner {
         } else if !folder.is_dir() || !folder.join(DESTINATION_MARKER).is_file() {
             return Err(missing());
         }
+        let id = marker_id(&folder, initialize).map_err(|e| {
+            if initialize {
+                retry(GapReason::OpenFailed, hinted(e.into()))
+            } else {
+                missing()
+            }
+        })?;
+        if !unlocked.run().pin_destination(&folder, id) {
+            return Err(missing());
+        }
+        let key = self.plan.lock_path();
+        if self
+            .lock
+            .as_ref()
+            .is_some_and(|k| !k.owns_lock(&key).unwrap_or(false))
+        {
+            self.lock = None;
+        }
         if self.lock.is_none() {
             let lock = lock_file(&self.plan.lock_path()).map_err(|error| match error {
                 RecordError::DestinationInUse if first => OpenError::Terminal(error),
@@ -335,37 +409,106 @@ impl Planner {
             self.lock = Some(unlocked.locked(lock));
         }
         let keep = self.lock.clone().unwrap_or_else(|| unlocked.clone());
-        let marker = folder.join(DESTINATION_MARKER);
-        if !marker.is_file() {
-            std::fs::write(&marker, MARKER_TEXT)
-                .map_err(|error| retry(GapReason::OpenFailed, hinted(error.into())))?;
+        if read_marker(&folder).ok() != Some(id) {
+            return Err(missing());
         }
-        let base = self.plan.base(request.period.as_deref());
-        let numbers =
-            existing_numbers(&base).map_err(|error| retry(GapReason::OpenFailed, error.into()))?;
-        let highest = numbers.iter().copied().max();
-        let next = |n: Option<u32>| match n {
-            None => (base.clone(), OverwritePolicy::Refuse),
-            Some(n) => (numbered(&base, n + 1), OverwritePolicy::Refuse),
+        let mut base = self.plan.base(request.period.as_deref());
+        let daily = self.plan.rotation == FileRotationPolicy::Daily;
+        let ambiguous = || {
+            OpenError::Terminal(std::io::Error::other("ambiguous legacy recording: move the data and index together to a separate folder before continuing").into())
         };
-        let (path, mode) = match (request.kind, self.plan.overwrite) {
+        let scan = |path: &Path| {
+            existing_numbers(path).map_err(|error| retry(GapReason::OpenFailed, error.into()))
+        };
+        if self.plan.rotation == FileRotationPolicy::Hourly {
+            if let Some((date, hour)) = request.period.as_deref().and_then(|p| p.split_once('_')) {
+                let tagged = self.plan.base(Some(&format!("{date}_h{hour}")));
+                if scan(&base)?.is_empty() {
+                    base = tagged;
+                } else if hour >= "10" || !scan(&tagged)?.is_empty() {
+                    return Err(ambiguous());
+                }
+            }
+        }
+        let mut numbers = scan(&base)?;
+        let part = |n| {
+            let (stem, ext) = split_name(&base);
+            base.with_file_name(format!("{stem}_part{n:04}{ext}"))
+        };
+        let mut legacy = None;
+        if daily {
+            if numbers.iter().any(|n| (10..=23).contains(n)) {
+                return Err(ambiguous());
+            }
+            legacy = numbers.iter().copied().max();
+            let prefix = format!("{}_part", split_name(&base).0);
+            for entry in
+                std::fs::read_dir(&folder).map_err(|e| retry(GapReason::OpenFailed, e.into()))?
+            {
+                let name = entry
+                    .map_err(|e| retry(GapReason::OpenFailed, e.into()))?
+                    .file_name();
+                let name = name.to_string_lossy();
+                if let Some(n) = name
+                    .strip_suffix(".idx")
+                    .unwrap_or(&name)
+                    .strip_prefix(&prefix)
+                    .and_then(|s| s.strip_suffix(&self.plan.ext))
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    if n >= 2 {
+                        if legacy == Some(n) {
+                            return Err(ambiguous());
+                        }
+                        numbers.push(n);
+                    }
+                }
+            }
+        }
+        let current_path = |n| {
+            if daily && n > 1 && legacy != Some(n) {
+                part(n)
+            } else {
+                numbered(&base, n)
+            }
+        };
+        let highest = numbers.iter().copied().max();
+        let next = |n: Option<u32>| -> Result<_, OpenError> {
+            let n = n.unwrap_or(0).checked_add(1).ok_or_else(|| {
+                OpenError::Terminal(std::io::Error::other("segment number exhausted").into())
+            })?;
+            Ok((current_path(n), OverwritePolicy::Refuse))
+        };
+        let previous = unlocked.run().last_segment(&self.plan.lock_path());
+        // Overwrite can leave higher-numbered history from an earlier run.
+        // Continue our own file when it still belongs to the selected period.
+        let append_to = previous
+            .as_ref()
+            .and_then(|path| numbers.iter().copied().find(|&n| current_path(n) == *path))
+            .or(highest);
+        let policy = if previous.is_some() {
+            OverwritePolicy::AppendIfExists
+        } else {
+            self.plan.overwrite
+        };
+        let (path, mode) = match (request.kind, policy) {
             (OpenKind::First, OverwritePolicy::Refuse) => (base.clone(), OverwritePolicy::Refuse),
             (OpenKind::First, OverwritePolicy::Overwrite) => {
                 (base.clone(), OverwritePolicy::Overwrite)
             }
-            (OpenKind::First, OverwritePolicy::AppendIfExists) => match highest {
+            (OpenKind::First, OverwritePolicy::AppendIfExists) => match append_to {
                 None => (base.clone(), OverwritePolicy::AppendIfExists),
                 Some(n) => {
-                    let current = numbered(&base, n);
+                    let current = current_path(n);
                     let len = std::fs::metadata(&current).map(|m| m.len()).unwrap_or(0);
                     if self.plan.size_cap.is_none_or(|cap| len < cap) {
                         (current, OverwritePolicy::AppendIfExists)
                     } else {
-                        next(Some(n))
+                        next(highest)?
                     }
                 }
             },
-            _ => next(highest),
+            _ => next(highest)?,
         };
         // A fixed destination can name another plan's selected segment or index.
         let mut keep = keep;
@@ -470,7 +613,10 @@ impl SegmentSource<Arc<ReceivedData>> for RawSegments {
         let (path, mode, keep) =
             prepare(&mut self.planner, &self.plan, &request, &self.lane).await?;
         match RawFileRecorder::open(&path, mode, self.timestamps, &keep).await {
-            Ok(recorder) => Ok(Box::new(recorder)),
+            Ok(recorder) => {
+                keep.run().note_recording_start(self.plan.lock_path(), path);
+                Ok(Box::new(recorder))
+            }
             Err(error) => Err(Planner::open_failed(request.kind, mode, error)),
         }
     }
@@ -528,7 +674,10 @@ impl SegmentSource<RenderedOutput> for DisplaySegments {
         let (path, mode, keep) =
             prepare(&mut self.planner, &self.plan, &request, &self.lane).await?;
         match DisplayFileRecorder::open(&path, mode, &keep).await {
-            Ok(recorder) => Ok(Box::new(recorder.with_gap_marks(self.mark_gaps))),
+            Ok(recorder) => {
+                keep.run().note_recording_start(self.plan.lock_path(), path);
+                Ok(Box::new(recorder.with_gap_marks(self.mark_gaps)))
+            }
             Err(error) => Err(Planner::open_failed(request.kind, mode, error)),
         }
     }
@@ -638,6 +787,101 @@ mod tests {
         names
     }
 
+    #[tokio::test]
+    async fn p1_rotation_families_do_not_share_segments() {
+        let dir = temp_dir("families");
+        std::fs::create_dir_all(&dir).unwrap();
+        let daily = plan(&dir, FileRotationPolicy::Daily);
+        let hourly = plan(&dir, FileRotationPolicy::Hourly);
+        let req = |p: &str| OpenRequest {
+            kind: OpenKind::First,
+            period: Some(p.to_string()),
+        };
+        for h in ["02", "09", "10", "12", "23"] {
+            let period = format!("2099-06-03_{h}");
+            let mut source = RawSegments::new(hourly.clone(), false, &physical::test_run());
+            let mut file = source.open(req(&period)).await.unwrap();
+            let path = file.path().unwrap().to_owned();
+            file.finalize().await.unwrap();
+            drop(file);
+            source.release().await;
+            assert!(!daily.is_recording_file(path.file_name().unwrap().to_str().unwrap()));
+        }
+        let mut source = RawSegments::new(daily.clone(), false, &physical::test_run());
+        let file = source.open(req("2099-06-03")).await.unwrap();
+        assert_eq!(file.path().unwrap(), dir.join("GPS_2099-06-03.raw"));
+        drop(file);
+        source.release().await;
+        let mut daily_cap = daily.clone();
+        daily_cap.size_cap = Some(1);
+        std::fs::write(dir.join("GPS_2099-06-03.raw"), b"A").unwrap();
+        let mut capped = RawSegments::new(daily_cap, false, &physical::test_run());
+        let file = capped.open(req("2099-06-03")).await.unwrap();
+        assert_eq!(
+            file.path().unwrap(),
+            dir.join("GPS_2099-06-03_part0002.raw")
+        );
+        drop(file);
+        capped.release().await;
+        std::fs::write(dir.join("GPS_2099-06-05_4294967295.raw"), b"A").unwrap();
+        assert!(capped.open(req("2099-06-05")).await.is_err());
+        capped.release().await;
+        std::fs::write(dir.join("GPS_2099-06-04_12.raw"), b"old").unwrap();
+        assert!(source.open(req("2099-06-04")).await.is_err());
+        source.release().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn p1_overwrite_continues_own_segment_only() {
+        let dir = temp_dir("continued");
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("gps.raw");
+        let old = dir.join("gps_2.raw");
+        std::fs::write(&old, b"history").unwrap();
+        let mut plan = plan(&base, FileRotationPolicy::None);
+        plan.overwrite = OverwritePolicy::Overwrite;
+        let run = physical::test_run();
+        for _ in 0..2 {
+            let mut source = RawSegments::new(plan.clone(), false, &run);
+            let mut writer = source
+                .open(OpenRequest {
+                    kind: OpenKind::First,
+                    period: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(writer.path(), Some(base.as_path()));
+            writer.finalize().await.unwrap();
+            drop(writer);
+            source.release().await;
+        }
+        assert_eq!(std::fs::read(old).unwrap(), b"history");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn p1_recovery_rejects_replaced_marker() {
+        let dir = temp_dir("replaced");
+        let mut source = RawSegments::new(
+            plan(&dir.join("gps.raw"), FileRotationPolicy::None),
+            false,
+            &physical::test_run(),
+        );
+        let req = |kind| OpenRequest { kind, period: None };
+        drop(source.open(req(OpenKind::First)).await.unwrap());
+        let original = std::fs::read(dir.join(DESTINATION_MARKER)).unwrap();
+        std::fs::remove_file(dir.join(DESTINATION_MARKER)).unwrap();
+        marker_id(&dir, true).unwrap();
+        let result = source.open(req(OpenKind::Recovery)).await;
+        assert!(result.is_err());
+        assert!(!dir.join("gps_2.raw").exists());
+        std::fs::write(dir.join(DESTINATION_MARKER), original).unwrap();
+        drop(source.open(req(OpenKind::Recovery)).await.unwrap());
+        source.release().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn p0_hard_link_cannot_bypass_selected_lock() {
         let dir = temp_dir("links");
@@ -654,7 +898,7 @@ mod tests {
     #[tokio::test]
     async fn p0_selected_segment_and_index_have_one_owner() {
         let dir = temp_dir("owners");
-        let file = dir.join("GPS_2099-06-03_08.raw");
+        let file = dir.join("GPS_2099-06-03_h08.raw");
         let rotating = plan(&dir, FileRotationPolicy::Hourly);
         let hourly = OpenRequest {
             kind: OpenKind::First,
@@ -872,11 +1116,11 @@ mod tests {
         assert!(recording.finalize().await.fault.is_none());
 
         assert_eq!(
-            std::fs::read(dir.join("GPS_2099-06-03_08.raw")).unwrap(),
+            std::fs::read(dir.join("GPS_2099-06-03_h08.raw")).unwrap(),
             b"AB"
         );
         assert_eq!(
-            std::fs::read(dir.join("GPS_2099-06-03_09.raw")).unwrap(),
+            std::fs::read(dir.join("GPS_2099-06-03_h09.raw")).unwrap(),
             b"C"
         );
         let names = names(&dir);
@@ -910,10 +1154,10 @@ mod tests {
         }
         assert!(recording.finalize().await.fault.is_none());
         assert_eq!(
-            std::fs::read(dir.join("GPS_2099-01-01_10.raw")).unwrap(),
+            std::fs::read(dir.join("GPS_2099-01-01_h10.raw")).unwrap(),
             b"AB"
         );
-        assert!(!dir.join("GPS_2099-01-01_09.raw").exists());
+        assert!(!dir.join("GPS_2099-01-01_h09.raw").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1088,7 +1332,7 @@ mod tests {
             })
         ));
 
-        std::fs::write(dir.join(DESTINATION_MARKER), MARKER_TEXT).unwrap(); // the drive is back
+        marker_id(&dir, true).unwrap(); // the drive is back
         let (path, mode, _) = planner.prepare(&recovery, &Keep::for_test()).unwrap();
         assert_eq!(path, dir.join("GPS_2026-06-03.raw"));
         assert_eq!(

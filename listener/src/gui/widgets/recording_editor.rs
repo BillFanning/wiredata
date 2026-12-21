@@ -106,7 +106,7 @@ fn recording_file_fields(
             }
         });
         ui.radio_value(overwrite_policy, OverwritePolicy::Overwrite, "Overwrite")
-            .on_hover_text("Replaces the existing file; its current contents are lost.");
+            .on_hover_text("Replaces the file once per channel run. Later Begin actions continue the recording.");
         ui.radio_value(overwrite_policy, OverwritePolicy::AppendIfExists, "Append")
             .on_hover(&APPEND_HOVER);
     });

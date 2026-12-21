@@ -63,7 +63,12 @@ folder holds:
 - `summary.txt`: the verdicts.
 - `verify.txt`: per Channel, records, files and gaps, or the first findings.
 - `memory.csv`: the memory samples.
-- `gen.txt`: what was sent.
+- `gen.txt`: what was sent. Each run needs a new output directory and
+  destinations free of earlier soak recordings. Both runners invoke
+  `soak-verify --check-run MANIFEST GENERATOR_EXIT CHANNELS LISTENER_STDOUT`
+  even for Display-only runs. A missing channel summary, failed generator,
+  incomplete evidence or partial manifest fails the run. Display checks for
+  nonempty output. Use the Listener split-trigger tests for text equivalence.
 - `listener.err`: the CLI's warnings and its end-of-run summary.
 - `profile.toml`: the profile it ran.
 
