@@ -35,9 +35,6 @@ again. Remove an item when it is done: the commit says what changed.
   terminal with Raw and Display recording in flight. Verify the event
   log names SIGHUP, recordings drain and indexes finalize. Repeat during
   startup and with another stop request while draining.
-- [ ] **Close the console window of a running CLI (ADR-123).** On Windows, with
-  a recording in flight: the recording finishes, the event log names the
-  request, and the exit code is Windows' own. Do the same with Talker.
 
 ## Recording
 
@@ -45,6 +42,11 @@ again. Remove an item when it is done: the commit says what changed.
   USB serial adapter while recording to a single file with Overwrite, plug it
   back in and check that the file holds what came before and after. Repeat with
   the recording on a drive that goes at the same time.
+- [ ] **Do not warn about free disk space before the folder exists (§56.2).**
+  The first recording into a new folder logs "could not check free disk space",
+  and about 5 s later that it can be checked again. Nothing is lost, but the
+  warning is false. The first `check_recording_disks` appears to run before the
+  recording has created its folder; confirm that before changing it.
 
 ## UDP modes
 
