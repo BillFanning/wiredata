@@ -23,25 +23,15 @@ again. Remove an item when it is done: the commit says what changed.
   `WM_ENDSESSION`, so the stop most likely came from the console's close; the
   event log did not yet record which request it was, and now does. Still to
   do: a port that is slow to open, and a run with no console window.
-- [ ] **Check Daily rotation across midnight on the Pi, by hand (§59).** The
-  2026-12-19 overnight run checked Hourly rotation across midnight; Daily was
-  not run. The Pi is kept set up for it, with the script from that night.
-  Expected: one file per Channel for each day, and the bytes of both add up
-  to what was sent.
-
-## Stop requests
-
-- [ ] **Verify graceful SIGHUP on the Pi (ADR-119).** Close the SSH
-  terminal with Raw and Display recording in flight. Verify the event
-  log names SIGHUP, recordings drain and indexes finalize. Repeat during
-  startup and with another stop request while draining.
 
 ## Recording
 
-- [ ] **Pull a real cable during a recording (ADR-121).** On the Pi, unplug a
-  USB serial adapter while recording to a single file with Overwrite, plug it
-  back in and check that the file holds what came before and after. Repeat with
-  the recording on a drive that goes at the same time.
+- [ ] **Write recordings to disk every few seconds (Appendix A).** A drive that
+  is pulled, or a power cut, loses whatever the system has not yet written. On
+  the Pi that was 59 s of a recording, and the logged gap did not include it.
+  Ask the system to write the data periodically, off the reception path, and
+  measure it on a slow drive. Needs a spec amendment: durability against power
+  loss is deferred there.
 - [ ] **Do not warn about free disk space before the folder exists (§56.2).**
   The first recording into a new folder logs "could not check free disk space",
   and about 5 s later that it can be checked again. Nothing is lost, but the
@@ -75,6 +65,10 @@ again. Remove an item when it is done: the commit says what changed.
 
 ## Reconnect
 
+- [ ] **Retry a returning device sooner (§9.1, ADR-072).** The wait doubles from
+  1 s to 30 s (`RETRY_MAX`), so an adapter plugged back in after 22 s waited 12 s
+  more. Choose a shorter longest wait, and decide whether a recording's reopen
+  (§56) keeps the same pace and whether Talker's `OPEN_RETRY_MAX` changes too.
 - [ ] **A give-up limit, only if asked for (ADR-072).** Reconnecting never
   stops by itself now. If someone needs a Channel to give up, add one key to
   `ReconnectPolicy` and one field to the editor.

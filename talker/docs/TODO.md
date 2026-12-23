@@ -13,10 +13,8 @@ found again. Remove an item when it is done: the commit says what changed.
 
 ## Release checks
 
-- [ ] On the Pi, verify the stop reason in the CLI log for SIGINT, SIGTERM
-  and SIGHUP during startup and sending. Check §3 exit codes with a slow open.
-- [ ] Exercise §4 serial output reporting on hardware, including a refused
-  line change, recovery, reopen and RTS/CTS flow control.
+- [ ] Check the §3 exit codes when a stop comes while a port is slow to open.
+  Needs a port that is slow: the FTDI adapters open at once.
 
 ## GUI
 
