@@ -29,10 +29,7 @@ Revision note (2026-12-22) — recordings that go on, and stops that finish:
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
 
-Earlier revisions are in [REVISIONS.md](REVISIONS.md). They live there rather
-than here for two reasons: a document's version number belongs only in its own
-header (AGENTS.md §2), and a reader opening a specification should reach §1
-without first crossing every change it has ever had.
+Earlier revisions are in git history.
 
 ---
 

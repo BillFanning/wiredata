@@ -5,7 +5,7 @@ Search this index for a topic or ADR number, then read that section and its
 referenced constraints. Update links when indexed headings change.
 
 [Working agreement](../../AGENTS.md) · [Commands](../../DEVELOPMENT.md) ·
-[Outstanding work](TODO.md) · [Revision archive](REVISIONS.md)
+[Outstanding work](TODO.md)
 
 ## Specification
 

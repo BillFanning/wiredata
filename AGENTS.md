@@ -22,16 +22,16 @@ do not guess and proceed.
 
 Start with the relevant crate, then read only the spec sections and ADRs needed
 for the task, including their referenced constraints. Search headings with
-`rg -n '^#{1,3} ' <file>` or use the linked indexes; do not load whole specs,
-ADR histories, revision archives or evidence folders by default.
+`rg -n '^#{1,3} ' <file>` or use the linked indexes; do not load whole specs
+or ADR histories by default.
 
 The three documented crates own their `docs/` folders:
 
-| Crate | Spec | Decisions | Tasks | Superseded revision notes |
-|-------|------|-----------|-------|---------------------------|
-| `talker` | [talker/docs/talker_specification.md](talker/docs/talker_specification.md) | [talker/docs/ADR.md](talker/docs/ADR.md) | [talker/docs/TODO.md](talker/docs/TODO.md) | [talker/docs/REVISIONS.md](talker/docs/REVISIONS.md) |
-| `nmea0183` | [nmea0183/docs/nmea0183_specification.md](nmea0183/docs/nmea0183_specification.md) | [nmea0183/docs/ADR.md](nmea0183/docs/ADR.md) | [nmea0183/docs/TODO.md](nmea0183/docs/TODO.md) | — |
-| `listener` | [listener/docs/listener_specification.md](listener/docs/listener_specification.md) | [listener/docs/ADR.md](listener/docs/ADR.md) | [listener/docs/TODO.md](listener/docs/TODO.md) | [listener/docs/REVISIONS.md](listener/docs/REVISIONS.md) |
+| Crate | Spec | Decisions | Tasks |
+|-------|------|-----------|-------|
+| `talker` | [talker/docs/talker_specification.md](talker/docs/talker_specification.md) | [talker/docs/ADR.md](talker/docs/ADR.md) | [talker/docs/TODO.md](talker/docs/TODO.md) |
+| `nmea0183` | [nmea0183/docs/nmea0183_specification.md](nmea0183/docs/nmea0183_specification.md) | [nmea0183/docs/ADR.md](nmea0183/docs/ADR.md) | [nmea0183/docs/TODO.md](nmea0183/docs/TODO.md) |
+| `listener` | [listener/docs/listener_specification.md](listener/docs/listener_specification.md) | [listener/docs/ADR.md](listener/docs/ADR.md) | [listener/docs/TODO.md](listener/docs/TODO.md) |
 
 - Linked contents: [Talker](talker/docs/INDEX.md), [Listener](listener/docs/INDEX.md).
   Update the corresponding index when adding or renaming an indexed heading.
@@ -52,8 +52,7 @@ For every versioned document:
   already carries a version, keep it in sync by renaming on each change.
 - **Get explicit user approval before changing any version number.**
 - Every version change needs a revision note at the top, labelled with a date,
-  not a version. Keep only the current note; move the previous one to the crate's
-  `REVISIONS.md`, newest first.
+  not a version. Keep only the current note; git history keeps the earlier ones.
 
 ### What goes where
 
@@ -66,15 +65,14 @@ A fact belongs in one place:
 | TODO | Work **outstanding**. A completed investigation belongs in the ADR it produced. |
 | Test | The **case**, and what the assertion does and does not prove. |
 | Commit message | The **debugging story**: what the old behaviour was, what failed, which review raised it. |
-| Evidence (`evidence/`) | A **review's record as it stood**: the defects it reconstructed and the commits that fixed them. ADRs cite its ids, so it is never edited to match later code. |
+| Evidence (`evidence/README.md`) | A **summary of a finished review** and the commit that holds its full record. ADRs cite its ids. |
 
 Rustdoc describes what exists; deleted code belongs in commits or ADRs.
 **Do not name test functions as evidence for current claims.** State the invariant;
 the test states the case.
 
 `cargo test -p talker --test docs` checks every `docs/` file, and this one, for
-backticked identifiers the source no longer contains. It does not check
-`evidence/`, which names code as it was when the record was made. Naming an identifier
+backticked identifiers the source no longer contains. Naming an identifier
 *because* it was removed is legitimate history; add it to that test's
 `REMOVED_ON_PURPOSE` list with a reason.
 
@@ -157,8 +155,8 @@ read that before changing what a crate owns.
   (listener ADR-085); change the script, not the output.
 - **`fuzz/`** — cargo-fuzz targets in their own workspace, run nightly; a crash
   becomes a regression test in its crate.
-- **`evidence/`** — review records kept as they stood (see "What goes where").
-  Each folder's README says where to start.
+- **`evidence/`** — a summary of the core redesign's review record, and the commit
+  that holds all of it (see "What goes where").
 
 ### Cross-crate rules
 

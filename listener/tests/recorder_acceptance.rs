@@ -1,9 +1,7 @@
-//! Core redesign step 3: the recorder's acceptance cases
-//! (`evidence/core_redesign_step3/`, its amendments first), as reconciled in
-//! the step 3 comparison (`evidence/step3_comparison_codex/`). They use only
-//! the recorder's public surface — [`start_recording`], the [`Recording`]
-//! handle, its reports and its [`Accounts`] — so they hold whatever its
-//! internals become.
+//! Core redesign step 3: the recorder's acceptance cases, as reconciled in the
+//! step 3 comparison (`evidence/README.md`). They use only the recorder's
+//! public surface — [`start_recording`], the [`Recording`] handle, its reports
+//! and its [`Accounts`] — so they hold whatever its internals become.
 //!
 //! The fixtures script the file below the recorder one operation at a time:
 //! an open, a gap line, a write, a flush, a finalize. Each can succeed, fail,

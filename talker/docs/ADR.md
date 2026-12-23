@@ -17,6 +17,9 @@ specific to the `nmea0183` library crate live in
 ADR numbers are shared across both files and never reused, so the cross-references
 below (e.g. "see ADR-009") remain valid.
 
+The full text of entries retired, merged or rewritten on 2026-11-14 is in git
+history: `git show 0203700:talker/docs/REVISIONS.md`, under Retired decisions.
+
 ---
 
 ## What belongs in an ADR
@@ -332,7 +335,7 @@ original illustrative list.
 
 ## ADR-012 — Binary field types
 
-**Retired 2026-11-14.** The typed binary fields were never built: spec v2.0 replaced them with Hex and the text formats, and no code holds this decision. Text in [REVISIONS.md](REVISIONS.md#retired-decisions).
+**Retired 2026-11-14.** The typed binary fields were never built: spec v2.0 replaced them with Hex and the text formats, and no code holds this decision.
 
 ---
 
@@ -340,7 +343,7 @@ original illustrative list.
 
 **Status:** Accepted. **Rewritten 2026-11-14** to state the current rule. The first
 design, a two-layer scheme with a migration module, and its 2026-05-22 and
-2026-09-30 updates are in [REVISIONS.md](REVISIONS.md#retired-decisions).
+2026-09-30 updates are in git history (see the top of this file).
 
 **Context:** Profile structs gain fields as `talker` evolves, and a user must not
 be silently harmed by loading a file written for a different schema. The first
@@ -997,7 +1000,7 @@ ADR-033 itself.
 
 ## ADR-034 — Explicit Precise mode uses bounded deadline-resolution windows
 
-**Merged into ADR-047 on 2026-11-14.** The bounded final-window wait stands; ADR-047 states it together with the schedule-derived selection that replaced this entry's per-channel Standard/Precise choice. Text in [REVISIONS.md](REVISIONS.md#retired-decisions).
+**Merged into ADR-047 on 2026-11-14.** The bounded final-window wait stands; ADR-047 states it together with the schedule-derived selection that replaced this entry's per-channel Standard/Precise choice.
 
 ## ADR-035 — Capacity preflight separates physical proof from measured estimates
 
@@ -1208,7 +1211,7 @@ ADR-027; the remaining scope and measurement decisions of both stand. No profile
 
 ## ADR-040 — Timer lifecycle is explicit; Precise windows stay bounded
 
-**Merged into ADR-047 on 2026-11-14.** The `TimerReconciler` lifecycle and the rejection of wider continuous holding are stated in ADR-047. Text in [REVISIONS.md](REVISIONS.md#retired-decisions).
+**Merged into ADR-047 on 2026-11-14.** The `TimerReconciler` lifecycle and the rejection of wider continuous holding are stated in ADR-047.
 
 ## ADR-041 — Diagnostics lead with decisions without hiding telemetry
 
@@ -1869,7 +1872,7 @@ colour alone is the bug.**
 
 ## ADR-050 — Four accents, and colour never carries a state alone
 
-**Merged into ADR-049 on 2026-11-14.** The four accents, the theme-owned emphasis and the rule that colour never carries a state alone are stated in ADR-049. Text in [REVISIONS.md](REVISIONS.md#retired-decisions).
+**Merged into ADR-049 on 2026-11-14.** The four accents, the theme-owned emphasis and the rule that colour never carries a state alone are stated in ADR-049.
 
 ---
 
@@ -2654,7 +2657,7 @@ alone answers the usual question. Listener's hovers follow the same format.
 
 ## ADR-066 — The diagnostics card has no status badge
 
-**Merged into ADR-041 on 2026-11-14.** The card has no status badge and no header row, and the Send outcomes line starts with ⚠ when any deduction is nonzero; ADR-041 states both. Text in [REVISIONS.md](REVISIONS.md#retired-decisions).
+**Merged into ADR-041 on 2026-11-14.** The card has no status badge and no header row, and the Send outcomes line starts with ⚠ when any deduction is nonzero; ADR-041 states both.
 
 ---
 

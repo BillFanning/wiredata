@@ -6817,7 +6817,7 @@ mod tests {
     }
 
     // ---- core redesign step 3: shared pipeline cases from the comparison
-    // (`evidence/step3_comparison_codex/`) that the native suite lacks.
+    // (`evidence/README.md`) that the native suite lacks.
 
     struct LateFinalize(Option<tokio::sync::oneshot::Receiver<()>>);
 

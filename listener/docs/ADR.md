@@ -14,6 +14,9 @@ and `talker`-level decisions live in [`talker/docs/ADR.md`](../../talker/docs/AD
 keeps its own ADR numbering (it is a separate crate), so Listener's ADR-001 is *not*
 the same as talker's ADR-001.
 
+The full text of entries retired, merged or rewritten on 2026-11-14 is in git
+history: `git show 0203700:listener/docs/REVISIONS.md`, under Retired decisions.
+
 ---
 
 ## ADR-001 — Concurrency model: Tokio hybrid
@@ -33,7 +36,7 @@ the same as talker's ADR-001.
 
 ## ADR-002 — Messages are immutable; decoders are read-only
 
-**Retired 2026-11-14.** Messages and decoders were removed by ADR-010; their surviving principles are spec §103 (received chunks are immutable and shared) and §5.4 and §5.5 (display and recording never alter received bytes). Text in [REVISIONS.md](REVISIONS.md#retired-decisions).
+**Retired 2026-11-14.** Messages and decoders were removed by ADR-010; their surviving principles are spec §103 (received chunks are immutable and shared) and §5.4 and §5.5 (display and recording never alter received bytes).
 
 ---
 
@@ -59,7 +62,7 @@ the same as talker's ADR-001.
 
 ## ADR-005 — Delimiter extraction emits a Message at every delimiter, including empty payloads
 
-**Retired 2026-11-14.** Delimiter extraction was removed by ADR-010, so there is nothing left to emit. Text in [REVISIONS.md](REVISIONS.md#retired-decisions).
+**Retired 2026-11-14.** Delimiter extraction was removed by ADR-010, so there is nothing left to emit.
 
 ## ADR-006 — Runtime observability & fault-state ownership
 
@@ -718,7 +721,7 @@ same statement, closing the pause ambiguity.
 
 ## ADR-024 — TCP Connection-Channel surfacing is deferred scope
 
-**Merged into ADR-047 on 2026-11-14.** Surfacing TCP connections was deferred scope, and the TCP code that made the question live is removed; ADR-047 holds both. Text in [REVISIONS.md](REVISIONS.md#retired-decisions).
+**Merged into ADR-047 on 2026-11-14.** Surfacing TCP connections was deferred scope, and the TCP code that made the question live is removed; ADR-047 holds both.
 
 ## ADR-025 — NMEA construction returns for presentation-only ZDA Marks
 
@@ -906,8 +909,8 @@ unchanged.
 ## ADR-030 — Idle rules wait on one ordinary deadline
 
 **Status:** Accepted 2026-07-19 (spec v2.2.1). Rewritten 2026-11-14 to the decision as
-amended on 2026-11-13. The first-made text, with its Windows precision window, is in
-[REVISIONS.md](REVISIONS.md#retired-decisions).
+amended on 2026-11-13. The first-made text, with its Windows precision window, is in git
+history (see the top of this file).
 
 **Context:** Idle rules were evaluated by a shared 250 ms maintenance tick, adding up to
 one tick of avoidable lateness before executor or OS wake jitter. Receiving data is
@@ -1366,15 +1369,15 @@ append test reported offsets `0, 0, 2` where the file holds `0, 5, 7`.
 
 ## ADR-040 — Fit-to-width resolves to whole bytes before rendering
 
-**Merged into ADR-038 on 2026-11-14.** The Hex layout rules this entry added or corrected are stated in ADR-038. Text in [REVISIONS.md](REVISIONS.md#retired-decisions).
+**Merged into ADR-038 on 2026-11-14.** The Hex layout rules this entry added or corrected are stated in ADR-038.
 
 ## ADR-041 — A Hex line is bounded by columns, not by cells
 
-**Merged into ADR-038 on 2026-11-14.** The Hex layout rules this entry added or corrected are stated in ADR-038. Text in [REVISIONS.md](REVISIONS.md#retired-decisions).
+**Merged into ADR-038 on 2026-11-14.** The Hex layout rules this entry added or corrected are stated in ADR-038.
 
 ## ADR-042 — In Hex, a Mark takes a row of its own
 
-**Merged into ADR-038 on 2026-11-14.** The Hex layout rules this entry added or corrected are stated in ADR-038. Text in [REVISIONS.md](REVISIONS.md#retired-decisions).
+**Merged into ADR-038 on 2026-11-14.** The Hex layout rules this entry added or corrected are stated in ADR-038.
 
 ## ADR-043 — A recording continues across faults as numbered segments with recorded gaps
 
@@ -2095,7 +2098,7 @@ multicast join interface is a separate, open question.
 
 ## ADR-057 — The Receive diagnostics card has no status badge
 
-**Merged into ADR-033 on 2026-11-14.** The card has no title and no status badge; ADR-033 states it. Text in [REVISIONS.md](REVISIONS.md#retired-decisions).
+**Merged into ADR-033 on 2026-11-14.** The card has no title and no status badge; ADR-033 states it.
 
 ## ADR-058 — A reconnect sequence ends only after 60 s up
 
@@ -2126,7 +2129,7 @@ faults is treated as recovered each time.
 
 ## ADR-059 — Display recordings mark their gaps; fault-finalization is gone
 
-**Merged into ADR-043 on 2026-11-14.** A Display Recording marks its gaps, and a stop always finalizes; ADR-043 states both. Text in [REVISIONS.md](REVISIONS.md#retired-decisions).
+**Merged into ADR-043 on 2026-11-14.** A Display Recording marks its gaps, and a stop always finalizes; ADR-043 states both.
 
 ## ADR-060 — One display view, in the profile as well as the runtime
 
@@ -3166,7 +3169,8 @@ that setting alone. Two removed keys in one section reset that section.
 ## ADR-088 — A channel is checked once, and one that cannot load is kept
 
 **Status:** Accepted 2026-11-30. Amends ADR-048. Step 1 of the core
-redesign, whose evidence is in `evidence/` at the workspace root.
+redesign, whose evidence is summarised in `evidence/README.md` at the
+workspace root.
 
 **Context:** A channel's configuration was validated in several places, each
 with its own subset: at profile load, by the limits, and again at Start. The
