@@ -176,6 +176,14 @@ impl StopHold {
     pub fn finish(&self) {
         self.finished.set();
     }
+
+    /// Finish, and go on taking requests until the process has ended. The last
+    /// call before returning from `main`: a Ctrl-C after the requests were
+    /// given up would end the process with Windows' code instead of its own.
+    pub fn finish_until_exit(self) {
+        self.finish();
+        std::mem::forget(self);
+    }
 }
 
 impl Drop for StopHold {
@@ -211,6 +219,21 @@ pub fn on_session_end(
         console: None,
         #[cfg(windows)]
         window,
+    })
+}
+
+/// Call `on_request` for every console stop request — Ctrl-C, Ctrl-Break and
+/// console close — until the returned [`StopHold`] is dropped.
+#[cfg(all(windows, feature = "tokio"))]
+fn on_console_stop(
+    on_request: impl Fn(StopRequest) + Send + Sync + 'static,
+) -> std::io::Result<StopHold> {
+    let finished = Arc::new(Finished::default());
+    let console = console::register(Arc::new(on_request), Arc::clone(&finished))?;
+    Ok(StopHold {
+        finished,
+        console: Some(console),
+        window: 0,
     })
 }
 

@@ -242,14 +242,11 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
     // A stream lost since the last tick is said while the event log can
     // still take it.
     report_lost_output(&console);
-    // Only once the event log is flushed may a Windows logoff or shutdown that
-    // is waiting on the stop go ahead: it may end the process straight away.
     // The wait is limited, so a log on a drive that stopped answering cannot
     // keep the process alive.
     let log_warning = event_log
         .shutdown(EVENT_LOG_STOP_LIMIT)
         .and_then(event_log_stop_warning);
-    stop_requests.finish();
     // Nothing is left for a slow console to hold up. Write out what is queued,
     // then the closing lines directly, so the summary cannot be among the
     // lines a full queue dropped.
@@ -270,6 +267,9 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
     if let Some(warning) = log_warning {
         print(Stream::Err, warning);
     }
+    // Only now may a Windows console close, logoff or shutdown that is waiting
+    // on the stop go ahead: it may end the process straight away.
+    stop_requests.finish_until_exit();
     Ok(end.code)
 }
 

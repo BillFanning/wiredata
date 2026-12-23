@@ -245,6 +245,12 @@ nobody watches the terminal:
   starting work. With `--require-all`, sending waits for every open to succeed.
   If startup is still blocked two seconds after Talker observes the request,
   it reports an incomplete stop (ADR-096).
+- **When Windows ends the process** (ADR-100). Closing the console window,
+  signing out or shutting down starts the graceful stop, but Windows then ends
+  the process itself. The exit code is Windows' own, 0xC000013A (-1073741510),
+  whatever the run's outcome was, and Windows may not wait for a slow stop. To
+  get the program's exit code and its summary, stop it with Ctrl-C or
+  Ctrl-Break. Pressing either again during the stop changes nothing.
 - **Exit codes:**
 
   | Code | Meaning |

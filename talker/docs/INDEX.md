@@ -123,4 +123,5 @@ read the decision and any later corrections before applying it.
 - [ADR-096 — Stopping, restarting and reporting channel state](ADR.md#adr-096--stopping-restarting-and-reporting-channel-state)
 - [ADR-97 — Echo delivery and profile operations](ADR.md#adr-97--echo-delivery-and-profile-operations)
 - [ADR-099 — Standard output echo belongs to the headless CLI](ADR.md#adr-099--standard-output-echo-belongs-to-the-headless-cli)
+- [ADR-100 — Stop requests are taken until the process has ended](ADR.md#adr-100--stop-requests-are-taken-until-the-process-has-ended)
 - [Open questions](ADR.md#open-questions)

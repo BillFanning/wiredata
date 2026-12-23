@@ -123,11 +123,17 @@ ADR-046:
   stream, naming it and the error. A lost standard output is also said on
   standard error. Listener learns of the loss only when it next writes to that
   stream, and the exit code does not change.
-- **Stop signals.** Ctrl-C, SIGTERM and terminal hangup (SIGHUP) on Unix, and console close, logoff and
-  shutdown on Windows all perform the graceful stop of §113. A stop request is
+- **Stop signals.** Ctrl-C, SIGTERM and terminal hangup (SIGHUP) on Unix, and
+  Ctrl-C, Ctrl-Break, console close, logoff and shutdown on Windows all perform the graceful stop of §113. A stop request is
   acted on even while a port is still opening: the open is left behind, and the
   other Channels stop gracefully (ADR-052). The event log (§118) records which
   request stopped the run.
+- **When Windows ends the process** (ADR-123). Closing the console window,
+  signing out or shutting down starts the graceful stop, but Windows then ends
+  the process itself. The exit code is Windows' own, 0xC000013A (-1073741510),
+  whatever the run's outcome was, and Windows may not wait for a slow stop. To
+  get the program's exit code and its summary, stop it with Ctrl-C or
+  Ctrl-Break. Pressing either again during the stop changes nothing.
 - **Transport health at stop** (ADR-119). Use the effective Channel states
   just before shutdown. An unfinished reconnect counts as down. A recovered
   Channel counts as up even if the next periodic check has not run.

@@ -691,7 +691,7 @@ pub fn run(args: Args) -> anyhow::Result<u8> {
     if let Some(warning) = log.shutdown(LOG_STOP_LIMIT).and_then(log_stop_warning) {
         console.finish_err(warning);
     }
-    stop_hold.finish();
+    stop_hold.finish_until_exit();
     Ok(status)
 }
 
