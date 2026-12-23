@@ -3848,7 +3848,7 @@ Exit 4 indicates an incomplete stop. A blocked output may lose diagnostics.
 Confirmation means the driver accepted a write. Physical levels require a
 separate measurement.
 
-## ADR-97 — Echo delivery and profile operations
+## ADR-097 — Echo delivery and profile operations
 
 **Status:** Accepted 2026-12-21.
 

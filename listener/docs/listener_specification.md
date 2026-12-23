@@ -1,20 +1,30 @@
-# Listener Specification v2.7.17
+# Listener Specification v2.7.18
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-12-20) — channels that can never start, and a single file's folder:
+Revision note (2026-12-22) — recordings that go on, and stops that finish:
 
-- **§3.1 Flags and profile Channels.** `--baud 0` is refused. A profile
-  Channel that passes its check but can never start is not loaded, like one
-  that fails its check: a UDP port of 0, no serial port, a baud rate of 0,
-  Mark or Space parity, or 1.5 stop bits. Before this, such a Channel listened
-  on a port nobody knew, or retried for the whole run (ADR-112).
-- **§59 A single file's folder.** The first start of a single-file recording
-  creates its missing folder, as a rotating recording's does. Recovery still
-  never creates one (ADR-113).
+- **§55, §59 One recording from Start to Start.** The overwrite policy applies
+  once after a user's Start. A later Begin and an automatic reconnect continue
+  the same recording, in the same folder. Before this, a reconnect under
+  Overwrite replaced what had been recorded (ADR-117, ADR-121).
+- **§59 File names.** Hourly files are named `_hHH`, and a day's further files
+  `_partNNNN`. A file from an older version never stops a recording
+  (ADR-117, ADR-122).
+- **§59, §70 Recording folders.** The marker identifies the folder, and
+  recovery, a reconnect and Resume accept only that folder (ADR-117).
+- **§55, §56.1, §57, §121 Failed writes and overwrites.** After a failed write
+  the data and its index are cut back together. An overwrite keeps the old
+  files until the new ones are ready. Each file in use has a lock (ADR-114).
+- **§3.1 Stops.** SIGHUP is a graceful stop. A repeated Ctrl-C cannot end a
+  stop early, and the exit code Windows gives when it ends the process is
+  described (ADR-119, ADR-123).
+- **§50.2, §50.3, §70, §91.2 Smaller changes.** Idle timing and markers, unconfirmed
+  RTS and DTR levels, Linemon port changes, overlapping profile operations and
+  the final count of dropped datagrams (ADR-115, ADR-119, ADR-120).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.

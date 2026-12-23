@@ -121,7 +121,7 @@ read the decision and any later corrections before applying it.
 - [ADR-094 — A library warning that says nothing is wrong is not logged](ADR.md#adr-094--a-library-warning-that-says-nothing-is-wrong-is-not-logged)
 - [ADR-095 — A message that would be malformed or empty is refused](ADR.md#adr-095--a-message-that-would-be-malformed-or-empty-is-refused)
 - [ADR-096 — Stopping, restarting and reporting channel state](ADR.md#adr-096--stopping-restarting-and-reporting-channel-state)
-- [ADR-97 — Echo delivery and profile operations](ADR.md#adr-97--echo-delivery-and-profile-operations)
+- [ADR-097 — Echo delivery and profile operations](ADR.md#adr-097--echo-delivery-and-profile-operations)
 - [ADR-099 — Standard output echo belongs to the headless CLI](ADR.md#adr-099--standard-output-echo-belongs-to-the-headless-cli)
 - [ADR-100 — Stop requests are taken until the process has ended](ADR.md#adr-100--stop-requests-are-taken-until-the-process-has-ended)
 - [Open questions](ADR.md#open-questions)

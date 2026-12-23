@@ -12,6 +12,17 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-20) — channels that can never start, and a single file's folder:
+
+- **§3.1 Flags and profile Channels.** `--baud 0` is refused. A profile
+  Channel that passes its check but can never start is not loaded, like one
+  that fails its check: a UDP port of 0, no serial port, a baud rate of 0,
+  Mark or Space parity, or 1.5 stop bits. Before this, such a Channel listened
+  on a port nobody knew, or retried for the whole run (ADR-112).
+- **§59 A single file's folder.** The first start of a single-file recording
+  creates its missing folder, as a rotating recording's does. Recovery still
+  never creates one (ADR-113).
+
 Revision note (2026-12-20) — data lost without a word:
 
 - **§56.1 A deleted recording file.** A recording whose file is deleted while

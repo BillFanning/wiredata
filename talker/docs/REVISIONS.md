@@ -13,6 +13,15 @@ the specification, the specification is right and this is history.
 
 ---
 
+Revision note (2026-12-20) — messages that would be malformed or empty:
+
+- **§6.1 Talker IDs and fields.** A custom talker ID must be two characters,
+  as this section already said; the code had accepted any length. A field
+  holding a character that frames a sentence is refused, as a talker ID or
+  sentence type holding one already was (ADR-095).
+- **§5.1 An empty message.** A message that would send no bytes is refused.
+  Before this, it sent 0-byte datagrams and counted them (ADR-095).
+
 Revision note (2026-12-18) — console output that goes away:
 
 - **Unattended Operation** — when writing to standard output or standard

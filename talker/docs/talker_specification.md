@@ -1,16 +1,21 @@
 # Talker — Program Specification
-**Version:** 2.6.21
+**Version:** 2.6.22
 **Language:** Rust
 **Target Platforms:** Windows, macOS, Linux
 
-Revision note (2026-12-20) — messages that would be malformed or empty:
+Revision note (2026-12-22) — stops, echo and settings the driver refuses:
 
-- **§6.1 Talker IDs and fields.** A custom talker ID must be two characters,
-  as this section already said; the code had accepted any length. A field
-  holding a character that frames a sentence is refused, as a talker ID or
-  sentence type holding one already was (ADR-095).
-- **§5.1 An empty message.** A message that would send no bytes is refused.
-  Before this, it sent 0-byte datagrams and counted them (ADR-095).
+- **Unattended Operation** — stop requests are taken from before the first
+  interface opens until the process has ended, SIGHUP included. A blocked
+  standard error cannot hold up a stop. The exit code Windows gives when it
+  ends the process is described (ADR-096, ADR-100).
+- **§3.1, §5.8 Echo.** Echo to standard output belongs to the CLI; its options
+  are refused with `--gui`. The summary separates lines written, refused and
+  unconfirmed (ADR-097, ADR-099).
+- **§4.2 Outputs.** An RTS or DTR level the driver did not accept is shown as
+  unknown until a write succeeds (ADR-096).
+- **GUI.** Only the newest restart waits for the previous run, and profile
+  files are read and written in the background (ADR-096, ADR-097).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
