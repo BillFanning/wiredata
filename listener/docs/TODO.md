@@ -91,9 +91,6 @@ again. Remove an item when it is done: the commit says what changed.
   stops by itself now. If someone needs a Channel to give up, add one key to
   `ReconnectPolicy` and one field to the editor.
 
-The retry questions shared with talker are in
-[`talker/docs/TODO.md`](../../talker/docs/TODO.md), under Retry and backoff.
-
 ## Soak
 
 - [ ] **Soak runs 1 and 2 (ADR-051).** The procedure and pass criteria are in

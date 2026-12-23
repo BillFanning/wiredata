@@ -122,6 +122,19 @@ Full specifications are in each program's `docs/` folder:
 [Listener](listener/docs/listener_specification.md),
 [NMEA 0183 library](nmea0183/docs/nmea0183_specification.md).
 
+## Contributing and navigation
+
+Start with [AGENTS.md](AGENTS.md) for the working agreement and crate map;
+[DEVELOPMENT.md](DEVELOPMENT.md) lists build, test and check commands.
+
+| Looking for | Start here |
+|-------------|------------|
+| Talker specifications and decisions | [Documentation index](talker/docs/INDEX.md) |
+| Listener and Linemon specifications and decisions | [Documentation index](listener/docs/INDEX.md) |
+| Outstanding work | [Talker and workspace](talker/docs/TODO.md), [Listener](listener/docs/TODO.md), [NMEA 0183](nmea0183/docs/TODO.md) |
+| Unattended operation | [Deployment guide](deploy/README.md) |
+| Long-running verification | [Soak runbook](wiredata-soak/README.md) |
+
 ## License
 
 You may use this project under either of these licenses, whichever you prefer:

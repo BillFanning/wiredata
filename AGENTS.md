@@ -1,10 +1,7 @@
 # AGENTS.md
 
-Working agreement and codebase guide for the **wiredata** workspace. Applies to all
-ten crates (`talker`, `nmea0183`, `listener`, `wiredata-ui`, `wiredata-timing`,
-`wiredata-telemetry`, `wiredata-log`, `wiredata-stop`, `wiredata-cli`,
-`wiredata-soak`) and to **any** contributor — human or coding agent (Claude Code, Codex, or otherwise). This is the tool-neutral source of truth; tool-specific files
-(e.g. `CLAUDE.md`) should import it rather than duplicate it.
+Shared working agreement for every contributor and all ten workspace crates.
+Tool-specific files such as `CLAUDE.md` import this file instead of duplicating it.
 
 ---
 
@@ -23,7 +20,12 @@ do not guess and proceed.
 
 ## 2. Where things live
 
-Each crate owns a `docs/` folder:
+Start with the relevant crate, then read only the spec sections and ADRs needed
+for the task, including their referenced constraints. Search headings with
+`rg -n '^#{1,3} ' <file>` or use the linked indexes; do not load whole specs,
+ADR histories, revision archives or evidence folders by default.
+
+The three documented crates own their `docs/` folders:
 
 | Crate | Spec | Decisions | Tasks | Superseded revision notes |
 |-------|------|-----------|-------|---------------------------|
@@ -31,14 +33,11 @@ Each crate owns a `docs/` folder:
 | `nmea0183` | [nmea0183/docs/nmea0183_specification.md](nmea0183/docs/nmea0183_specification.md) | [nmea0183/docs/ADR.md](nmea0183/docs/ADR.md) | [nmea0183/docs/TODO.md](nmea0183/docs/TODO.md) | — |
 | `listener` | [listener/docs/listener_specification.md](listener/docs/listener_specification.md) | [listener/docs/ADR.md](listener/docs/ADR.md) | [listener/docs/TODO.md](listener/docs/TODO.md) | [listener/docs/REVISIONS.md](listener/docs/REVISIONS.md) |
 
-- `wiredata-ui` (the shared GUI-chrome crate) has **no** `docs/` folder: it is internal
-  and small by design. Its decisions live in the app ADR series — talker ADR-016 and
-  listener ADR-019 — and any chrome change that alters both apps' look should reference
-  them.
-- `wiredata-timing`, `wiredata-telemetry`, `wiredata-log`, `wiredata-stop`,
-  `wiredata-cli` and `wiredata-soak` likewise have **no** `docs/` folders. Their
-  narrow scope is governed by the owning app ADRs (talker ADR-038/039/061 and
-  listener ADR-030/032/044/049/050/051).
+- Linked contents: [Talker](talker/docs/INDEX.md), [Listener](listener/docs/INDEX.md).
+  Update the corresponding index when adding or renaming an indexed heading.
+- Shared crates have no `docs/` folders; their scope belongs to the app ADRs
+  listed in §5. Chrome changes affecting both apps reference talker ADR-016 and
+  listener ADR-019.
 - Record any non-trivial design choice as a **new ADR entry** in the owning crate's
   `ADR.md` (talker and nmea0183 share one ADR number series; listener has its own).
 - Track concrete implementation reminders in the owning crate's `TODO.md`.
@@ -47,29 +46,18 @@ Each crate owns a `docs/` folder:
 
 ### Document versioning
 
-These rules apply to every versioned document across the workspace (specs, ADRs,
-TODOs, and any other versioned file):
+For every versioned document:
 
-- A document's version number lives **only at the top** of the document (its header) —
-  never repeated anywhere else in the body.
-- **Don't put version numbers in filenames.** Keep the version in the header only, so a
-  bump is a one-line edit with no rename or reference churn. Our specs follow this:
-  `talker_specification.md`, `nmea0183_specification.md`, `listener_specification.md`.
-  (If a filename ever does carry a version, the filename and the in-document version
-  must stay in sync — rename on every change.)
-- **Never change a version number without checking with the user first.** Get explicit
-  approval before any bump.
-- **Every version change ships with a revision note** at the top of the document,
-  summarizing what changed. Label it with a **date**, never a version — the version
-  is already in the header, and a body that repeats it breaks the rule above.
-- **Keep only the current revision note** in the document. When a bump supersedes the
-  previous note, move that note to the crate's `REVISIONS.md` (newest first). The
-  history is worth keeping and is not worth making every reader cross to reach §1.
+- Keep its version only in the header, never in the body or filename. If a filename
+  already carries a version, keep it in sync by renaming on each change.
+- **Get explicit user approval before changing any version number.**
+- Every version change needs a revision note at the top, labelled with a date,
+  not a version. Keep only the current note; move the previous one to the crate's
+  `REVISIONS.md`, newest first.
 
 ### What goes where
 
-A fact belongs in exactly one of these. When a reviewer says the same fix is
-explained in seven places, this is the rule that was not applied:
+A fact belongs in one place:
 
 | Document | States |
 |----------|--------|
@@ -80,21 +68,15 @@ explained in seven places, this is the rule that was not applied:
 | Commit message | The **debugging story**: what the old behaviour was, what failed, which review raised it. |
 | Evidence (`evidence/`) | A **review's record as it stood**: the defects it reconstructed and the commits that fixed them. ADRs cite its ids, so it is never edited to match later code. |
 
-Rustdoc describes what exists. It is not a memorial for deleted code — that is
-what the commit and, where a decision was involved, the ADR are for.
-
-**A document must not name a test function as evidence for a current claim.**
-State the invariant; the test states the case. A cited test name is the one part
-of a document guaranteed to rot — it breaks on a rename, and the document then
-asserts a guarantee that no longer exists.
+Rustdoc describes what exists; deleted code belongs in commits or ADRs.
+**Do not name test functions as evidence for current claims.** State the invariant;
+the test states the case.
 
 `cargo test -p talker --test docs` checks every `docs/` file, and this one, for
 backticked identifiers the source no longer contains. It does not check
 `evidence/`, which names code as it was when the record was made. Naming an identifier
 *because* it was removed is legitimate history; add it to that test's
-`REMOVED_ON_PURPOSE` list with a reason. The check found four wrong references
-on its first run, in documents that had just been reviewed twice — and a fifth
-in the paragraph you are reading.
+`REMOVED_ON_PURPOSE` list with a reason.
 
 ## 3. Scope & workflow discipline
 
@@ -106,50 +88,33 @@ in the paragraph you are reading.
 - Commits: imperative subject, explain *why* in the body; group related changes.
 - Never commit secrets; profiles and logs may contain real device data.
 
+### Context and cost management (Codex only)
+
+These are Codex working practices. They impose no requirements on other agents
+or contributors.
+
+- Work on one coherent task at a time. Start a fresh thread for unrelated work.
+- Follow section 2 for targeted reading. Search for symbols and callers first,
+  then read enough surrounding code to verify behavior across crate boundaries.
+- Run all required checks. Summarize results with exit status and counts, show
+  relevant diagnostics, and consult full logs when needed. Avoid pasting bulk
+  output, generated files or device data into the conversation.
+- Keep updates concise. On long reviews, checkpoint the baseline, scope covered,
+  findings with file references, checks run, open risks and next steps before
+  compaction or handoff. Resume from that record and recheck changed files.
+- Treat 220,000 active tokens as a compaction target. It is a local preference,
+  not a billing guarantee. Never reduce review coverage or skip tests to fit it.
+
 ---
 
 ## 4. Build and development commands
 
-```powershell
-# Build / test the entire workspace (the --workspace/--all-targets forms are
-# what CI runs; the bare forms miss test targets and sibling crates)
-cargo build --workspace --all-targets
-cargo build --release
-cargo test --workspace
-
-# Run a crate binary
-cargo run -p talker -- --gui
-cargo run -p talker -- --profile <name>
-cargo run -p listener
-
-# Test a single crate / a specific test
-cargo test -p nmea0183
-cargo test -p talker
-cargo test -p nmea0183 checksum::tests::xor_basic
-
-# Lint and format (run before finishing)
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt
-cargo fmt --all -- --check
-
-# Rustdoc — broken links and links to private items (CI denies warnings)
-$env:RUSTDOCFLAGS = "-D warnings"; cargo doc --workspace --no-deps
-
-# Verify nmea0183 optional serde feature compiles cleanly
-cargo build -p nmea0183
-cargo build -p nmea0183 --features serde
-
-# Dependency policy — licenses, advisories, banned/duplicate crates (deny.toml).
-# CI runs this as its own job, so a change that passes everything above can
-# still fail the push.
-cargo deny check
-```
-
-This is a menu, not a per-commit checklist: scope the gate to the crates a change
-actually touches. A single-crate change needs that crate's tests plus the workspace
-clippy and fmt checks; the `nmea0183` serde build only guards what `nmea0183` can
-break; the rustdoc check matters when doc comments change; `cargo deny check`
-matters when dependencies change.
+See [DEVELOPMENT.md](DEVELOPMENT.md) for build, run and check commands. Before
+finishing a change, run the affected crates' tests and workspace-wide
+`cargo clippy --workspace --all-targets -- -D warnings` and
+`cargo fmt --all -- --check`. Scope additional checks to the change: optional
+serde builds for `nmea0183`, rustdoc for doc comments, dependency policy for
+dependency changes. The command reference is a menu, not a per-commit checklist.
 
 MSRV is **1.99**, raised to current stable with each Rust release (talker ADR-008) —
 run `rustup update stable` if the build rejects your toolchain.
