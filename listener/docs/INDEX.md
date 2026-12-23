@@ -170,4 +170,5 @@ read the decision and any later corrections before applying it.
 - [ADR-118 — Arrival order and recording completion evidence](ADR.md#adr-118--arrival-order-and-recording-completion-evidence)
 - [ADR-119 — Listener shutdown and workspace ownership](ADR.md#adr-119--listener-shutdown-and-workspace-ownership)
 - [ADR-120 — Recording evidence and operator feedback](ADR.md#adr-120--recording-evidence-and-operator-feedback)
+- [ADR-121 — A reconnect continues the recording](ADR.md#adr-121--a-reconnect-continues-the-recording)
 - [Open questions](ADR.md#open-questions)

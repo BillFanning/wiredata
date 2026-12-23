@@ -4299,6 +4299,24 @@ A refused startup check or resume settles with instructions for the operator.
 A later workspace selection cancels pending startup intent. Late results
 cannot restart a cancelled countdown.
 
+## ADR-121 — A reconnect continues the recording
+
+**Status:** Accepted 2026-12-22. Corrects ADR-117.
+
+**Context.** ADR-117 applied Overwrite and Refuse, and pinned the destination
+folder, once per Channel run. An automatic reconnect is a new run. So after a
+dropped connection, Overwrite replaced what had been recorded before the drop,
+Refuse recorded nothing more, and a folder that had vanished with the port was
+made again, possibly on another disk.
+
+**Decision.** The newest file of each recording and the folders it trusts
+belong to the Channel from the user's Start until the next one. A reconnect
+hands them to the run that replaces the faulted one, however many attempts it
+takes.
+
+**Limits.** Nothing is kept across a Stop or between processes. Listener
+started again by a service manager is a new Start, and applies the policy.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_

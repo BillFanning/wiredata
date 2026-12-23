@@ -1306,9 +1306,13 @@ Recording captures only data received while recording is Enabled. On enable:
   (§79). If the file exists and the policy forbids overwrite, enabling **fails**:
   recording remains Faulted and an error is surfaced. No existing file is
   clobbered (§121). The policy applies until the first successful open for
-  this destination in a Channel run. Subsequent Begin operations continue
-  that recording, including after a rule Stop. A new run applies the policy
-  again. Rotation, cap and recovery use new segments (§59).
+  this destination since the user's Start. Subsequent Begin operations continue
+  that recording, including after a rule Stop, and so does an automatic
+  reconnect (ADR-121). The next Start applies the policy again. Rotation, cap
+  and recovery use new segments (§59).
+- After an automatic reconnect, recording resumes only in the folder it was
+  using. While that folder is missing, or another is in its place, recording
+  stays in a gap (§56.1). Only a Start can choose a new folder.
 - The first successful start writes a `.wiredata-destination` marker file in the
   recording folder (§59), which recovery later checks.
 - The destination must not already be in use by another recording (§121, ADR-014).
@@ -1958,7 +1962,7 @@ struct RawRecordingConfig {            // §53 — the verbatim byte stream (.ra
 struct DisplayRecordingConfig {        // §54 — the rendered view output (.disp)
     enabled: bool,
     destination: Option<PathBuf>,
-    overwrite_policy: OverwritePolicy, // first successful open per destination per run (§55)
+    overwrite_policy: OverwritePolicy, // first successful open per destination per Start (§55)
     file_rotation: FileRotationPolicy, // §59; default None
     size_cap: Option<u64>,             // §59, as for Raw
     mark_gaps: bool,                   // §54; default true — a ‹GAP …› line
