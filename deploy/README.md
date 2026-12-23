@@ -61,7 +61,7 @@ manages. Leave them in place.
 
 | File | What it is |
 |---|---|
-| `GPS_2026-10-01_part0002.raw` | Daily continuation. If a legacy suffix such as `_12` is ambiguous, separate the histories with their indexes before recording. |
+| `GPS_2026-10-01_part0002.raw` | A daily recording's second file, and so on. A file from an older version whose name is unclear, such as `…_12.raw`, is left as it is, and recording goes on in a new file. |
 | `GPS_2026-10-01_h08.raw`, then `…_2.raw`, `…_3.raw` | A Raw recording. A new numbered segment starts at the size cap and after a gap. |
 | `GPS_2026-10-01_h08.raw.idx` | Its timestamp index, when the timestamp sidecar is on. |
 | `GPS_2026-10-01_h08.disp` | A Display recording. |

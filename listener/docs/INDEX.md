@@ -171,4 +171,5 @@ read the decision and any later corrections before applying it.
 - [ADR-119 — Listener shutdown and workspace ownership](ADR.md#adr-119--listener-shutdown-and-workspace-ownership)
 - [ADR-120 — Recording evidence and operator feedback](ADR.md#adr-120--recording-evidence-and-operator-feedback)
 - [ADR-121 — A reconnect continues the recording](ADR.md#adr-121--a-reconnect-continues-the-recording)
+- [ADR-122 — An older version's files never stop a recording](ADR.md#adr-122--an-older-versions-files-never-stop-a-recording)
 - [Open questions](ADR.md#open-questions)

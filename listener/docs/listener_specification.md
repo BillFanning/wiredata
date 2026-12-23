@@ -1539,9 +1539,12 @@ every recovery from a gap (§56.1).
 
 - Names are allocated under the destination lock (§121) by scanning what exists.
 - Daily segments after the first use `_part0002`, `_part0003` and so on.
-  Legacy suffixes `_10` through `_23` can mean either an hour or a daily
-  segment. Refuse ambiguous selection until the operator separates the
-  histories, keeping each file and index together. Refuse number overflow.
+  Refuse number overflow.
+- A file from an older version never stops a recording (ADR-122). Its suffix
+  `_10` to `_23` can mean either an hour or a daily segment, so a file named
+  that way is left as it is, under every overwrite policy: an hourly recording
+  starts its `_hHH` file, and a daily one starts the next `_partNNNN` after it.
+  Any other older file is continued as before.
 - Recovery and rotation create fresh segments. A later Begin in the same
   period can append to this run's previous segment if under the cap.
 - Numbering restarts each period.

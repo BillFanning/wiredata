@@ -4317,6 +4317,23 @@ takes.
 **Limits.** Nothing is kept across a Stop or between processes. Listener
 started again by a service manager is a new Start, and applies the policy.
 
+## ADR-122 — An older version's files never stop a recording
+
+**Status:** Accepted 2026-12-22. Corrects ADR-117.
+
+**Context.** ADR-117 refused to record where an older file's name could mean
+either an hour or a daily segment. So an hourly recording upgraded and started
+again within the same hour, from 10:00 on, recorded nothing until someone moved
+the file.
+
+**Decision.** Leave such a file as it is and start a new one beside it: `_hHH`
+for an hour, or the next `_partNNNN` for a day. The new names cannot be
+mistaken, so nothing has to be decided about the old file. Older files whose
+names mean one thing only are continued, as before.
+
+**Limits.** The hour or day of the upgrade can be in two files. Overwrite does
+not replace a file left this way.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_
