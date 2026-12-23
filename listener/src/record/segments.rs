@@ -409,33 +409,28 @@ impl Planner {
         }
         let mut base = self.plan.base(request.period.as_deref());
         let daily = self.plan.rotation == FileRotationPolicy::Daily;
-        let ambiguous = || {
-            OpenError::Terminal(std::io::Error::other("ambiguous legacy recording: move the data and index together to a separate folder before continuing").into())
-        };
         let scan = |path: &Path| {
             existing_numbers(path).map_err(|error| retry(GapReason::OpenFailed, error.into()))
         };
         if self.plan.rotation == FileRotationPolicy::Hourly {
             if let Some((date, hour)) = request.period.as_deref().and_then(|p| p.split_once('_')) {
                 let tagged = self.plan.base(Some(&format!("{date}_h{hour}")));
-                if scan(&base)?.is_empty() {
+                // An older version's file is continued only when its name can
+                // mean nothing else: `_08` is an hour, but `_19` may be a day's
+                // 19th segment. Otherwise it is left as it is (ADR-122).
+                let ours = hour < "10" && !scan(&base)?.is_empty() && scan(&tagged)?.is_empty();
+                if !ours {
                     base = tagged;
-                } else if hour >= "10" || !scan(&tagged)?.is_empty() {
-                    return Err(ambiguous());
                 }
             }
         }
-        let mut numbers = scan(&base)?;
+        let numbered_files = scan(&base)?;
         let part = |n| {
             let (stem, ext) = split_name(&base);
             base.with_file_name(format!("{stem}_part{n:04}{ext}"))
         };
-        let mut legacy = None;
+        let mut parts = Vec::new();
         if daily {
-            if numbers.iter().any(|n| (10..=23).contains(n)) {
-                return Err(ambiguous());
-            }
-            legacy = numbers.iter().copied().max();
             let prefix = format!("{}_part", split_name(&base).0);
             for entry in
                 std::fs::read_dir(&folder).map_err(|e| retry(GapReason::OpenFailed, e.into()))?
@@ -452,16 +447,17 @@ impl Planner {
                     .and_then(|s| s.parse::<u32>().ok())
                 {
                     if n >= 2 {
-                        if legacy == Some(n) {
-                            return Err(ambiguous());
-                        }
-                        numbers.push(n);
+                        parts.push(n);
                     }
                 }
             }
         }
+        let numbers: Vec<u32> = numbered_files.iter().chain(&parts).copied().collect();
+        // A day's `_10` to `_23` from an older version may be an hour's file,
+        // so nothing is added to it: the next part goes after it (ADR-122).
+        let unclear = |n: u32| daily && (10..=23).contains(&n) && !parts.contains(&n);
         let current_path = |n| {
-            if daily && n > 1 && legacy != Some(n) {
+            if daily && n > 1 && (parts.contains(&n) || !numbered_files.contains(&n)) {
                 part(n)
             } else {
                 numbered(&base, n)
@@ -496,7 +492,7 @@ impl Planner {
                 Some(n) => {
                     let current = current_path(n);
                     let len = std::fs::metadata(&current).map(|m| m.len()).unwrap_or(0);
-                    if self.plan.size_cap.is_none_or(|cap| len < cap) {
+                    if !unclear(n) && self.plan.size_cap.is_none_or(|cap| len < cap) {
                         (current, OverwritePolicy::AppendIfExists)
                     } else {
                         next(highest)?
@@ -823,10 +819,69 @@ mod tests {
         std::fs::write(dir.join("GPS_2099-06-05_4294967295.raw"), b"A").unwrap();
         assert!(capped.open(req("2099-06-05")).await.is_err());
         capped.release().await;
-        std::fs::write(dir.join("GPS_2099-06-04_12.raw"), b"old").unwrap();
-        assert!(source.open(req("2099-06-04")).await.is_err());
-        source.release().await;
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// ADR-122: files an older version left never stop a recording. One whose
+    /// name can mean only one thing is continued; any other keeps its bytes,
+    /// and the recording goes in a new file, which the next start continues.
+    #[tokio::test]
+    async fn files_from_an_older_version_never_stop_a_recording() {
+        use FileRotationPolicy::{Daily, Hourly};
+        for (rotation, period, old, expected) in [
+            (Hourly, "2099-06-03_08", vec!["_08"], "_08"),
+            (Hourly, "2099-06-03_08", vec!["_08", "_08_2"], "_08_2"),
+            (Hourly, "2099-06-03_08", vec!["_08", "_h08"], "_h08"),
+            (Hourly, "2099-06-03_19", vec!["_19"], "_h19"),
+            (Hourly, "2099-06-03_19", vec!["_08", "_19", "_19_2"], "_h19"),
+            (Hourly, "2099-06-03_19", vec!["_19", "_h19"], "_h19"),
+            (Daily, "2099-06-03", vec!["", "_2", "_9"], "_9"),
+            (Daily, "2099-06-03", vec!["", "_2", "_12"], "_part0013"),
+            (Daily, "2099-06-03", vec!["_19"], "_part0020"),
+            (
+                Daily,
+                "2099-06-03",
+                vec!["", "_12", "_part0012"],
+                "_part0012",
+            ),
+            (
+                Daily,
+                "2099-06-03",
+                vec!["", "_3", "_part0003"],
+                "_part0003",
+            ),
+        ] {
+            let dir = temp_dir("older");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = |suffix: &str| dir.join(format!("GPS_2099-06-03{suffix}.raw"));
+            for suffix in &old {
+                std::fs::write(path(suffix), b"old").unwrap();
+            }
+            for start in ["A", "B"] {
+                let run = physical::test_run();
+                let mut source = RawSegments::new(plan(&dir, rotation), false, &run);
+                let mut file = source
+                    .open(OpenRequest {
+                        kind: OpenKind::First,
+                        period: Some(period.to_owned()),
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("{old:?} stopped start {start}"));
+                assert_eq!(file.path().unwrap(), path(expected), "{old:?}");
+                let (item, _) = chunk_at(start.as_bytes(), local(2099, 6, 3, 8, 0));
+                file.write(&item).await.unwrap();
+                file.finalize().await.unwrap();
+                drop(file);
+                source.release().await;
+            }
+            for suffix in &old {
+                let held = std::fs::read(path(suffix)).unwrap();
+                let added = if *suffix == expected { "oldAB" } else { "old" };
+                assert_eq!(String::from_utf8_lossy(&held), added, "{old:?} {suffix}");
+            }
+            assert!(std::fs::read(path(expected)).unwrap().ends_with(b"AB"));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]

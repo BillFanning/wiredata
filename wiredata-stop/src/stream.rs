@@ -6,12 +6,12 @@ use tokio::sync::mpsc;
 use super::{on_session_end, StopHold, StopRequest};
 
 /// The stream of stop requests. Dropping it, or calling
-/// [`finish`](Self::finish), tells a held Windows stop that the graceful stop
-/// is done.
+/// [`finish_until_exit`](Self::finish_until_exit), tells a held Windows stop
+/// that the graceful stop is done.
 pub struct StopRequests {
     requests: mpsc::UnboundedReceiver<StopRequest>,
     problems: Vec<String>,
-    hold: Option<StopHold>,
+    holds: Vec<StopHold>,
 }
 
 impl StopRequests {
@@ -26,12 +26,13 @@ impl StopRequests {
         &self.problems
     }
 
-    /// Say the graceful stop has finished, so a Windows logoff or shutdown
-    /// waiting on it can go ahead. Call it as late as possible — after the
-    /// last file is flushed — since Windows may end the process straight away.
-    pub fn finish(&self) {
-        if let Some(hold) = &self.hold {
-            hold.finish();
+    /// Say the graceful stop has finished, so a Windows console close, logoff
+    /// or shutdown waiting on it can go ahead, and ignore any request from now
+    /// until the process ends (see [`StopHold::finish_until_exit`]). Call it
+    /// last: Windows may end the process straight away.
+    pub fn finish_until_exit(self) {
+        for hold in self.holds {
+            hold.finish_until_exit();
         }
     }
 }
@@ -42,18 +43,17 @@ impl StopRequests {
 /// request that arrives straight afterwards is not missed. Call it inside a
 /// Tokio runtime.
 ///
-/// Tokio's console-close handler does not return, so Windows waits on a
-/// console close until the process exits or its own time limit passes.
+/// On Windows nothing here depends on that runtime: requests are taken for as
+/// long as the stream lives, through the runtime's shutdown and whatever the
+/// application writes after it.
 pub fn listen() -> StopRequests {
     let (tx, requests) = mpsc::unbounded_channel();
     let mut problems = Vec::new();
 
     // Each listener is made here, before `listen` returns, and its failure
-    // goes to `problems`. Each forwards every request it gets for as long as
-    // the stream lives (SH-1): Ctrl-C was registered only when its task first
-    // ran, after `listen` had returned, and its failure was dropped; and each
-    // forwarder ended after one request, which on Windows left a second
-    // Ctrl-C to the default handler, ending the process mid-stop.
+    // goes to `problems`, so the others still work. Each passes on every
+    // request for as long as it lives, not only the first of its kind (SH-1).
+    #[cfg(unix)]
     macro_rules! forward {
         ($request:expr, $listener:expr) => {
             match $listener {
@@ -87,29 +87,33 @@ pub fn listen() -> StopRequests {
         forward!(StopRequest::Hangup, signal(SignalKind::hangup()));
         forward!(StopRequest::Terminate, signal(SignalKind::terminate()));
     }
+    // Tokio's console listeners end with the runtime, which hands the next
+    // Ctrl-C to Windows' own handler, and that ends the process where it
+    // stands: with its closing lines still to print.
+    let mut holds = Vec::new();
     #[cfg(windows)]
     {
-        use tokio::signal::windows;
-        forward!(StopRequest::Interrupt, windows::ctrl_c());
-        forward!(StopRequest::Break, windows::ctrl_break());
-        forward!(StopRequest::ConsoleClose, windows::ctrl_close());
-    }
-
-    let session_tx = tx.clone();
-    let hold = match on_session_end(move |request| {
-        let _ = session_tx.send(request);
-    }) {
-        Ok(hold) => Some(hold),
-        Err(error) => {
-            problems.push(format!("cannot listen for logoff and shutdown ({error})"));
-            None
+        let tx = tx.clone();
+        match super::on_console_stop(move |request| {
+            let _ = tx.send(request);
+        }) {
+            Ok(hold) => holds.push(hold),
+            Err(error) => problems.push(format!(
+                "cannot listen for Ctrl-C, Ctrl-Break and console close ({error})"
+            )),
         }
-    };
+    }
+    match on_session_end(move |request| {
+        let _ = tx.send(request);
+    }) {
+        Ok(hold) => holds.push(hold),
+        Err(error) => problems.push(format!("cannot listen for logoff and shutdown ({error})")),
+    }
 
     StopRequests {
         requests,
         problems,
-        hold,
+        holds,
     }
 }
 
@@ -204,5 +208,90 @@ mod tests {
     async fn the_stream_registers_without_problems() {
         let requests = listen();
         assert!(requests.problems().is_empty(), "{:?}", requests.problems());
+    }
+
+    // A console event targets every process attached to a console. Only
+    // exercise a private child console and check its membership first.
+    #[cfg(windows)]
+    #[test]
+    fn interrupts_survive_runtime_shutdown_until_reporting_finishes() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{self, Command};
+        use std::time::Duration;
+        use windows_sys::Win32::System::Console::{
+            GenerateConsoleCtrlEvent, GetConsoleProcessList, SetConsoleCtrlHandler,
+            CTRL_BREAK_EVENT, CTRL_C_EVENT,
+        };
+
+        const CHILD: &str = "WIREDATA_STOP_PRIVATE_CONSOLE";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "stream::tests::interrupts_survive_runtime_shutdown_until_reporting_finishes",
+                ])
+                .env(CHILD, "1")
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW, private console
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "second interrupt ended the child: {status}"
+            );
+            return;
+        }
+
+        // A process inherits whether it ignores Ctrl-C, and some shells and
+        // test runners start theirs ignoring it.
+        // SAFETY: no handler is passed, only this process's own flag changes.
+        assert_ne!(unsafe { SetConsoleCtrlHandler(None, 0) }, 0);
+        let send = |event| {
+            let mut ids = [0; 2];
+            // SAFETY: ids has room for two process IDs. Group zero is safe
+            // here only because this child alone owns the console.
+            assert_eq!(unsafe { GetConsoleProcessList(ids.as_mut_ptr(), 2) }, 1);
+            assert_eq!(ids[0], process::id());
+            assert_ne!(unsafe { GenerateConsoleCtrlEvent(event, 0) }, 0);
+        };
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let rt = runtime();
+        let mut stops = rt.block_on(async { listen() });
+        assert!(stops.problems().is_empty(), "{:?}", stops.problems());
+        send(CTRL_BREAK_EVENT);
+        rt.block_on(async {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), stops.recv())
+                    .await
+                    .unwrap(),
+                Some(StopRequest::Break)
+            );
+        });
+        rt.shutdown_timeout(Duration::from_secs(1));
+
+        // Listener is now flushing its log and printing the closing lines.
+        // Send before starting any more tasks. A new runtime only observes
+        // delivery, it must not have to reinstall the console receivers.
+        send(CTRL_C_EVENT);
+        runtime().block_on(async {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), stops.recv())
+                    .await
+                    .unwrap(),
+                Some(StopRequest::Interrupt)
+            );
+            send(CTRL_BREAK_EVENT);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), stops.recv())
+                    .await
+                    .unwrap(),
+                Some(StopRequest::Break)
+            );
+        });
+        stops.finish_until_exit();
     }
 }

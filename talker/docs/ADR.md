@@ -3848,7 +3848,7 @@ Exit 4 indicates an incomplete stop. A blocked output may lose diagnostics.
 Confirmation means the driver accepted a write. Physical levels require a
 separate measurement.
 
-## ADR-97 — Echo delivery and profile operations
+## ADR-097 — Echo delivery and profile operations
 
 **Status:** Accepted 2026-12-21.
 
@@ -3876,6 +3876,18 @@ The implicit default format leaves a normal GUI launch valid.
 operator with an empty capture despite successful sends. Keeping the
 conflict at the launcher preserves headless formatting and logging behavior
 and leaves GUI sampling independent of stdout.
+
+## ADR-100 — Stop requests are taken until the process has ended
+
+**Status:** Accepted 2026-12-22. Amends ADR-096.
+
+**Decision.** Talker keeps its stop handler until the process has ended. Before,
+it gave the handler up just before exiting, so a repeated Ctrl-C in that moment
+ended the process with Windows' exit code instead of Talker's. Listener does the
+same (listener ADR-123).
+
+**Limits.** Windows ends the process itself after a console close, logoff or
+shutdown, and the exit code is then its own.
 
 ## Open questions
 

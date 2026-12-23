@@ -1,20 +1,30 @@
-# Listener Specification v2.7.17
+# Listener Specification v2.7.18
 
 Status: Draft (stream-only architecture; the Message infrastructure is removed)
 Audience: human reviewers, Rust implementers, and code-generation agents
 Primary implementation language: Rust
 Primary editor workflow: VS Code + rust-analyzer
 
-Revision note (2026-12-20) — channels that can never start, and a single file's folder:
+Revision note (2026-12-22) — recordings that go on, and stops that finish:
 
-- **§3.1 Flags and profile Channels.** `--baud 0` is refused. A profile
-  Channel that passes its check but can never start is not loaded, like one
-  that fails its check: a UDP port of 0, no serial port, a baud rate of 0,
-  Mark or Space parity, or 1.5 stop bits. Before this, such a Channel listened
-  on a port nobody knew, or retried for the whole run (ADR-112).
-- **§59 A single file's folder.** The first start of a single-file recording
-  creates its missing folder, as a rotating recording's does. Recovery still
-  never creates one (ADR-113).
+- **§55, §59 One recording from Start to Start.** The overwrite policy applies
+  once after a user's Start. A later Begin and an automatic reconnect continue
+  the same recording, in the same folder. Before this, a reconnect under
+  Overwrite replaced what had been recorded (ADR-117, ADR-121).
+- **§59 File names.** Hourly files are named `_hHH`, and a day's further files
+  `_partNNNN`. A file from an older version never stops a recording
+  (ADR-117, ADR-122).
+- **§59, §70 Recording folders.** The marker identifies the folder, and
+  recovery, a reconnect and Resume accept only that folder (ADR-117).
+- **§55, §56.1, §57, §121 Failed writes and overwrites.** After a failed write
+  the data and its index are cut back together. An overwrite keeps the old
+  files until the new ones are ready. Each file in use has a lock (ADR-114).
+- **§3.1 Stops.** SIGHUP is a graceful stop. A repeated Ctrl-C cannot end a
+  stop early, and the exit code Windows gives when it ends the process is
+  described (ADR-119, ADR-123).
+- **§50.2, §50.3, §70, §91.2 Smaller changes.** Idle timing and markers, unconfirmed
+  RTS and DTR levels, Linemon port changes, overlapping profile operations and
+  the final count of dropped datagrams (ADR-115, ADR-119, ADR-120).
 
 Where a requirement leads the implementation, [TODO.md](TODO.md) lists what is
 not yet built.
@@ -123,11 +133,17 @@ ADR-046:
   stream, naming it and the error. A lost standard output is also said on
   standard error. Listener learns of the loss only when it next writes to that
   stream, and the exit code does not change.
-- **Stop signals.** Ctrl-C, SIGTERM and terminal hangup (SIGHUP) on Unix, and console close, logoff and
-  shutdown on Windows all perform the graceful stop of §113. A stop request is
+- **Stop signals.** Ctrl-C, SIGTERM and terminal hangup (SIGHUP) on Unix, and
+  Ctrl-C, Ctrl-Break, console close, logoff and shutdown on Windows all perform the graceful stop of §113. A stop request is
   acted on even while a port is still opening: the open is left behind, and the
   other Channels stop gracefully (ADR-052). The event log (§118) records which
   request stopped the run.
+- **When Windows ends the process** (ADR-123). Closing the console window,
+  signing out or shutting down starts the graceful stop, but Windows then ends
+  the process itself. The exit code is Windows' own, 0xC000013A (-1073741510),
+  whatever the run's outcome was, and Windows may not wait for a slow stop. To
+  get the program's exit code and its summary, stop it with Ctrl-C or
+  Ctrl-Break. Pressing either again during the stop changes nothing.
 - **Transport health at stop** (ADR-119). Use the effective Channel states
   just before shutdown. An unfinished reconnect counts as down. A recovered
   Channel counts as up even if the next periodic check has not run.
@@ -1306,9 +1322,13 @@ Recording captures only data received while recording is Enabled. On enable:
   (§79). If the file exists and the policy forbids overwrite, enabling **fails**:
   recording remains Faulted and an error is surfaced. No existing file is
   clobbered (§121). The policy applies until the first successful open for
-  this destination in a Channel run. Subsequent Begin operations continue
-  that recording, including after a rule Stop. A new run applies the policy
-  again. Rotation, cap and recovery use new segments (§59).
+  this destination since the user's Start. Subsequent Begin operations continue
+  that recording, including after a rule Stop, and so does an automatic
+  reconnect (ADR-121). The next Start applies the policy again. Rotation, cap
+  and recovery use new segments (§59).
+- After an automatic reconnect, recording resumes only in the folder it was
+  using. While that folder is missing, or another is in its place, recording
+  stays in a gap (§56.1). Only a Start can choose a new folder.
 - The first successful start writes a `.wiredata-destination` marker file in the
   recording folder (§59), which recovery later checks.
 - The destination must not already be in use by another recording (§121, ADR-014).
@@ -1535,9 +1555,12 @@ every recovery from a gap (§56.1).
 
 - Names are allocated under the destination lock (§121) by scanning what exists.
 - Daily segments after the first use `_part0002`, `_part0003` and so on.
-  Legacy suffixes `_10` through `_23` can mean either an hour or a daily
-  segment. Refuse ambiguous selection until the operator separates the
-  histories, keeping each file and index together. Refuse number overflow.
+  Refuse number overflow.
+- A file from an older version never stops a recording (ADR-122). Its suffix
+  `_10` to `_23` can mean either an hour or a daily segment, so a file named
+  that way is left as it is, under every overwrite policy: an hourly recording
+  starts its `_hHH` file, and a daily one starts the next `_partNNNN` after it.
+  Any other older file is continued as before.
 - Recovery and rotation create fresh segments. A later Begin in the same
   period can append to this run's previous segment if under the cap.
 - Numbering restarts each period.
@@ -1958,7 +1981,7 @@ struct RawRecordingConfig {            // §53 — the verbatim byte stream (.ra
 struct DisplayRecordingConfig {        // §54 — the rendered view output (.disp)
     enabled: bool,
     destination: Option<PathBuf>,
-    overwrite_policy: OverwritePolicy, // first successful open per destination per run (§55)
+    overwrite_policy: OverwritePolicy, // first successful open per destination per Start (§55)
     file_rotation: FileRotationPolicy, // §59; default None
     size_cap: Option<u64>,             // §59, as for Raw
     mark_gaps: bool,                   // §54; default true — a ‹GAP …› line

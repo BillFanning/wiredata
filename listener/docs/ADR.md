@@ -4299,6 +4299,62 @@ A refused startup check or resume settles with instructions for the operator.
 A later workspace selection cancels pending startup intent. Late results
 cannot restart a cancelled countdown.
 
+## ADR-121 — A reconnect continues the recording
+
+**Status:** Accepted 2026-12-22. Corrects ADR-117.
+
+**Context.** ADR-117 applied Overwrite and Refuse, and pinned the destination
+folder, once per Channel run. An automatic reconnect is a new run. So after a
+dropped connection, Overwrite replaced what had been recorded before the drop,
+Refuse recorded nothing more, and a folder that had vanished with the port was
+made again, possibly on another disk.
+
+**Decision.** The newest file of each recording and the folders it trusts
+belong to the Channel from the user's Start until the next one. A reconnect
+hands them to the run that replaces the faulted one, however many attempts it
+takes.
+
+**Limits.** Nothing is kept across a Stop or between processes. Listener
+started again by a service manager is a new Start, and applies the policy.
+
+## ADR-122 — An older version's files never stop a recording
+
+**Status:** Accepted 2026-12-22. Corrects ADR-117.
+
+**Context.** ADR-117 refused to record where an older file's name could mean
+either an hour or a daily segment. So an hourly recording upgraded and started
+again within the same hour, from 10:00 on, recorded nothing until someone moved
+the file.
+
+**Decision.** Leave such a file as it is and start a new one beside it: `_hHH`
+for an hour, or the next `_partNNNN` for a day. The new names cannot be
+mistaken, so nothing has to be decided about the old file. Older files whose
+names mean one thing only are continued, as before.
+
+**Limits.** The hour or day of the upgrade can be in two files. Overwrite does
+not replace a file left this way.
+
+## ADR-123 — Stop requests are taken until the process has ended
+
+**Status:** Accepted 2026-12-22. Amends ADR-049.
+
+**Context.** On Windows the console requests came through Tokio, whose
+listeners end with the runtime. Listener ends its runtime before it writes the
+last of the event log and the summary. A second Ctrl-C in that time went to
+Windows' own handler, which ended the process at once, usually without the
+summary and with Windows' exit code. Recorded data was already written.
+
+**Decision.** On Windows, `wiredata_stop` takes console requests with its own
+handler, which needs no runtime, for Listener as it already did for Talker.
+Both programs keep it until the process has ended, so a repeated request is
+ignored. Listener releases a held console close, logoff or shutdown only after
+its closing lines.
+
+**Limits.** Windows ends the process itself after a console close, logoff or
+shutdown, so the exit code is then its own, and it may not wait for a slow stop.
+A run whose stop hangs is ended from Task Manager, not by a second Ctrl-C; the
+time limits on a stop (§113) make that rare.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_

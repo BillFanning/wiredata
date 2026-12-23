@@ -17,6 +17,8 @@
 //! The pool outlives the Channels, so removing one cannot drop what its
 //! stuck work still holds.
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -301,13 +303,14 @@ impl WorkPool {
                 outstanding: self.units_taken(),
             })?;
         let claim = Self::push_claim(&mut claims, instance, resource, pending);
-        Ok(Run(Arc::new(RunReservation {
-            _units: reserved,
-            claim,
-            lanes: Default::default(),
-            recording_families: Default::default(),
-            recording_dirs: Default::default(),
-        })))
+        Ok(Run(
+            Arc::new(RunReservation {
+                _units: reserved,
+                claim,
+                lanes: Default::default(),
+            }),
+            Arc::default(),
+        ))
     }
 
     /// The units runs hold now, whether or not anything still waits on them.
@@ -408,53 +411,48 @@ pub struct RunReservation {
     _units: OwnedSemaphorePermit,
     claim: Claim,
     lanes: [LaneSlot; 4],
-    recording_dirs: Mutex<std::collections::HashMap<std::path::PathBuf, uuid::Uuid>>,
-    recording_families: Mutex<std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>>,
+}
+
+/// What a Channel's recordings have used since the user's Start: the folders
+/// they trust, by marker, and the newest file of each. An automatic reconnect
+/// hands it to the run that replaces the faulted one, so the recording goes
+/// on instead of beginning again (ADR-121).
+#[derive(Default)]
+pub(crate) struct RecordingMemory {
+    folders: Mutex<HashMap<PathBuf, uuid::Uuid>>,
+    /// Keyed by the recording's lock path.
+    newest: Mutex<HashMap<PathBuf, PathBuf>>,
 }
 
 /// A shared hold on a [`RunReservation`]. Cheap to clone.
 #[derive(Clone)]
-pub struct Run(Arc<RunReservation>);
+pub struct Run(Arc<RunReservation>, Arc<RecordingMemory>);
 
 impl Run {
-    pub(crate) fn destination_id(&self, folder: &std::path::Path) -> Option<uuid::Uuid> {
-        self.0
-            .recording_dirs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(folder)
-            .copied()
+    /// This run, going on with the recordings `memory` describes.
+    pub(crate) fn with_recordings(self, memory: Arc<RecordingMemory>) -> Self {
+        Self(self.0, memory)
     }
-    pub(crate) fn pin_destination(&self, folder: &std::path::Path, id: uuid::Uuid) -> bool {
-        *self
-            .0
-            .recording_dirs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+
+    pub(crate) fn destination_id(&self, folder: &Path) -> Option<uuid::Uuid> {
+        lock_recover(&self.1.folders).get(folder).copied()
+    }
+
+    pub(crate) fn pin_destination(&self, folder: &Path, id: uuid::Uuid) -> bool {
+        *lock_recover(&self.1.folders)
             .entry(folder.to_owned())
             .or_insert(id)
             == id
     }
-    /// Apply destructive and exclusive first-open policies only until this
-    /// run has actually opened a segment of the recording family.
-    pub(crate) fn last_segment(&self, key: &std::path::Path) -> Option<std::path::PathBuf> {
-        self.0
-            .recording_families
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(key)
-            .cloned()
+
+    /// The newest file of the recording locked by `key`, if one has opened
+    /// since the user's Start. Overwrite and Refuse apply only until then.
+    pub(crate) fn last_segment(&self, key: &Path) -> Option<PathBuf> {
+        lock_recover(&self.1.newest).get(key).cloned()
     }
-    pub(crate) fn note_recording_start(
-        &self,
-        key: std::path::PathBuf,
-        segment: std::path::PathBuf,
-    ) {
-        self.0
-            .recording_families
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(key, segment);
+
+    pub(crate) fn note_recording_start(&self, key: PathBuf, segment: PathBuf) {
+        lock_recover(&self.1.newest).insert(key, segment);
     }
 
     fn slot(&self, lane: Lane) -> &LaneSlot {

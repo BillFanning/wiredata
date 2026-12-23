@@ -163,7 +163,7 @@ Only workspace tests call the parsers, so no application behaviour changes.
 
 ---
 
-## ADR-98 — AIS talker compatibility
+## ADR-098 — AIS talker compatibility
 
 **Status:** Accepted 2026-12-21.
 

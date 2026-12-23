@@ -35,30 +35,16 @@ again. Remove an item when it is done: the commit says what changed.
   terminal with Raw and Display recording in flight. Verify the event
   log names SIGHUP, recordings drain and indexes finalize. Repeat during
   startup and with another stop request while draining.
+- [ ] **Close the console window of a running CLI (ADR-123).** On Windows, with
+  a recording in flight: the recording finishes, the event log names the
+  request, and the exit code is Windows' own. Do the same with Talker.
 
 ## Recording
 
-- [ ] **Trim a torn tail after a failed write.** A live write failure (found
-  on the Pi on 2026-12-20 with a file-size limit standing in for a full disk)
-  leaves part of the last chunk in the `.raw`, and `.raw.idx` rows past the
-  end of the `.raw`. The event log says those bytes "were not recorded", yet
-  some are in the file. On the failure path (`failed` and `settle_failure` in
-  `record/controller.rs`), cut both files back to the confirmed length with
-  `set_len` before the next segment, as `repair_index` in `record/file.rs`
-  already does on reopen. If a cut can fail too, the line should say the
-  bytes "may be partly in the file".
-- [ ] **Rule-driven recording into a single file (§55, a decision to make).**
-  Found on 2026-12-19. Each Record rule `Begin` is a new enable, so:
-  - *Overwrite* empties the file at every trigger: 20 triggers keep only the
-    last span. Choose whether Overwrite applies once per run or at every
-    Begin.
-  - *Refuse* refuses every Begin after the first, with four console lines
-    each, one of which says "faulted while stopping" though it faulted at the
-    Begin. At 5 triggers a second that is 20 lines a second, the flood ADR-108
-    stopped for Notify.
-  - The summary counts each refused Begin twice: once at the Begin and again
-    when the rule's Stop finalizes the faulted recording
-    (`note_recording_stop_for` in `runtime/pipeline.rs`).
+- [ ] **Pull a real cable during a recording (ADR-121).** On the Pi, unplug a
+  USB serial adapter while recording to a single file with Overwrite, plug it
+  back in and check that the file holds what came before and after. Repeat with
+  the recording on a drive that goes at the same time.
 
 ## UDP modes
 
@@ -90,9 +76,6 @@ again. Remove an item when it is done: the commit says what changed.
 - [ ] **A give-up limit, only if asked for (ADR-072).** Reconnecting never
   stops by itself now. If someone needs a Channel to give up, add one key to
   `ReconnectPolicy` and one field to the editor.
-
-The retry questions shared with talker are in
-[`talker/docs/TODO.md`](../../talker/docs/TODO.md), under Retry and backoff.
 
 ## Soak
 

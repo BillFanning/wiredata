@@ -38,8 +38,8 @@ use super::channel::{
     MatchSetup, MonitoredChannel, RecordingFaultTally, TRANSPORT_NOTICES,
 };
 use super::lifecycle::{
-    new_instance, new_operation, ClaimWatch, Deadline, Holder, Lane, PendingClaim, Refusal,
-    Resource, Run, WorkPool, SERIAL_RUN_UNITS, UDP_RUN_UNITS,
+    new_instance, new_operation, ClaimWatch, Deadline, Holder, Lane, PendingClaim, RecordingMemory,
+    Refusal, Resource, Run, WorkPool, SERIAL_RUN_UNITS, UDP_RUN_UNITS,
 };
 use super::pipeline::{
     DisplayExtra, DisplayPause, DisplayRecordingSettings, PipelineCapacities, RawExtra,
@@ -742,8 +742,12 @@ struct ManagedChannel {
     /// stopped channel keeps reading its exact byte total at rest. Replaced by
     /// each run's final snapshot; the *next start* is what resets the readout.
     retained: RetainedTelemetry,
-    /// Start anchors for the currently running Channel, if one opened successfully.
+    /// The folders a Resume checked, by marker, for the next start to verify.
     resume_destinations: Vec<(std::path::PathBuf, uuid::Uuid)>,
+    /// What the recordings have used since the user's Start. Each Start
+    /// begins a new one; a reconnect keeps it (ADR-121).
+    recordings: Arc<RecordingMemory>,
+    /// Start anchors for the currently running Channel, if one opened successfully.
     active_run: Option<ActiveRun>,
     /// The identity of the run last landed, which an automatic reconnect
     /// takes over from (see `admit_open`).
@@ -1104,6 +1108,7 @@ impl Listener {
                 start_fault_log: None,
                 retained: RetainedTelemetry::default(),
                 resume_destinations: Vec::new(),
+                recordings: Arc::default(),
                 active_run: None,
                 run_id: None,
                 last_run_summary: None,
@@ -1694,6 +1699,13 @@ impl Listener {
             Admission::AfterDrain { pending, .. } => pending.watch(),
         };
         let pool = self.pool.clone();
+        let mut recordings = Arc::default();
+        if let Some(channel) = self.channels.get_mut(&id) {
+            if !reopen {
+                channel.recordings = Arc::default();
+            }
+            recordings = Arc::clone(&channel.recordings);
+        }
 
         // Note: a recording-destination collision (§121, ADR-014) is **not** checked
         // here — it must not fault the *channel* (reception is fine; only recording can't
@@ -1789,6 +1801,7 @@ impl Listener {
                     if withdrawn.load(Ordering::Acquire) {
                         return;
                     }
+                    let run = run.with_recordings(recordings);
                     let mut prepared = prepared;
                     if !pins.is_empty() {
                         use crate::record::{physical, segments::read_marker};
@@ -6068,6 +6081,166 @@ mod tests {
         let summary = listener.channels[&id].last_run_summary.clone().unwrap();
         assert_eq!(summary.run_id, first_run);
         assert_eq!(summary.end_reason, RunEndReason::TransportFault);
+    }
+
+    /// A Channel that recorded BEFORE under `folder`, dropped and reconnected.
+    async fn recorded_across_a_reconnect(
+        folder: &std::path::Path,
+        settings: crate::config::RawRecordingConfig,
+    ) -> (Listener, ChannelId, u16) {
+        let mut listener = Listener::with_default_capacities();
+        let port = free_port();
+        let mut config = named_udp("GPS");
+        if let InterfaceConfig::Udp(udp) = &mut config.interface {
+            udp.bind_address = "127.0.0.1".into();
+            udp.port = port;
+        }
+        config.reconnect = crate::config::ReconnectPolicy { enabled: true };
+        config.raw_recording = settings;
+        let id = listener.add_channel(checked(config));
+        listener.start(id).await.unwrap();
+        send_until_recorded(folder, port, b"BEFORE").await;
+        drop_and_reopen(&mut listener, id).await;
+        (listener, id, port)
+    }
+
+    fn free_port() -> u16 {
+        std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    async fn drop_and_reopen(listener: &mut Listener, id: ChannelId) {
+        listener.channels[&id]
+            .faulted
+            .store(true, Ordering::Relaxed);
+        let ticket = listener.begin_reconnect(id).unwrap();
+        listener.finish_start(ticket.open().await).unwrap();
+    }
+
+    /// Send `bytes` once, then wait until some `.raw` file in `folder` ends
+    /// with them.
+    async fn send_until_recorded(folder: &std::path::Path, port: u16, bytes: &[u8]) {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.send_to(bytes, ("127.0.0.1", port)).unwrap();
+        for _ in 0..500 {
+            if raw_files(folder)
+                .iter()
+                .any(|(_, held)| held.ends_with(bytes))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("not recorded: {:?}", raw_files(folder));
+    }
+
+    fn raw_files(folder: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "raw"))
+            .map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name, std::fs::read(entry.path()).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn recording_folder_for_test() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("wd-reconnect-{}", uuid::Uuid::new_v4()))
+    }
+
+    /// ADR-121: a reconnect is not a new recording, so no on-exists setting
+    /// loses what came before the drop or what comes after it. The user's own
+    /// Start is a new recording, and applies the setting again.
+    #[tokio::test]
+    async fn a_reconnect_continues_the_recording_under_every_overwrite_policy() {
+        use crate::record::OverwritePolicy;
+        for (policy, rotation) in [
+            (OverwritePolicy::Overwrite, FileRotationPolicy::None),
+            (OverwritePolicy::Refuse, FileRotationPolicy::None),
+            (OverwritePolicy::AppendIfExists, FileRotationPolicy::None),
+            (OverwritePolicy::Overwrite, FileRotationPolicy::Hourly),
+            (OverwritePolicy::Overwrite, FileRotationPolicy::Daily),
+        ] {
+            let folder = recording_folder_for_test();
+            let destination = match rotation {
+                FileRotationPolicy::None => folder.join("one.raw"),
+                _ => folder.clone(),
+            };
+            let settings = crate::config::RawRecordingConfig {
+                enabled: true,
+                destination: Some(destination),
+                overwrite_policy: policy,
+                file_rotation: rotation,
+                ..Default::default()
+            };
+            let (mut listener, id, port) = recorded_across_a_reconnect(&folder, settings).await;
+            send_until_recorded(&folder, port, b"AFTER").await;
+            // Dropping again continues the same recording.
+            drop_and_reopen(&mut listener, id).await;
+            send_until_recorded(&folder, port, b"AGAIN").await;
+            listener.stop(id).await.unwrap();
+            // Joined, as the hour can turn between the parts.
+            let held: Vec<u8> = raw_files(&folder)
+                .into_iter()
+                .flat_map(|(_, bytes)| bytes)
+                .collect();
+            assert_eq!(
+                String::from_utf8_lossy(&held),
+                "BEFOREAFTERAGAIN",
+                "{policy:?} {rotation:?}"
+            );
+
+            if policy == OverwritePolicy::Overwrite && rotation == FileRotationPolicy::None {
+                listener.start(id).await.unwrap();
+                send_until_recorded(&folder, port, b"NEW").await;
+                listener.stop(id).await.unwrap();
+                assert_eq!(raw_files(&folder), [("one.raw".into(), b"NEW".to_vec())]);
+            }
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
+    /// ADR-121: a drive that goes at the same moment as the port, as both can
+    /// on one USB hub, leaves an empty path. The reconnect must not record
+    /// there: only the user's Start may choose a new folder.
+    #[tokio::test]
+    async fn a_reconnect_waits_for_the_folder_it_was_recording_in() {
+        let folder = recording_folder_for_test();
+        let away = folder.with_extension("away");
+        let settings = crate::config::RawRecordingConfig {
+            enabled: true,
+            destination: Some(folder.join("one.raw")),
+            overwrite_policy: crate::record::OverwritePolicy::AppendIfExists,
+            file_rotation: FileRotationPolicy::None,
+            ..Default::default()
+        };
+        // Windows cannot rename a folder with files open in it, so the run is
+        // let go of first, as a vanished drive does.
+        let (mut listener, id, port) = recorded_across_a_reconnect(&folder, settings).await;
+        listener.channels[&id]
+            .faulted
+            .store(true, Ordering::Relaxed);
+        let handle = listener.channels.get_mut(&id).unwrap().handle.take();
+        drain_handle(handle).await;
+        std::fs::rename(&folder, &away).unwrap();
+        let ticket = listener.begin_reconnect(id).unwrap();
+        listener.finish_start(ticket.open().await).unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.send_to(b"LOST", ("127.0.0.1", port)).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!folder.exists(), "nothing was made in its place");
+        std::fs::rename(&away, &folder).unwrap();
+        listener.stop(id).await.unwrap();
+        assert_eq!(raw_files(&folder), [("one.raw".into(), b"BEFORE".to_vec())]);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// A command for the lifecycle model test.

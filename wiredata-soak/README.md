@@ -175,7 +175,7 @@ the failure unresolved. Free-text log messages never excuse loss. Legacy
 manifests support strict checks only. Save the generator exit status, logs,
 manifest and recordings in a fresh run directory.
 
-## Run 2:## Run 2: headroom (PLAN 7.5)
+## Run 2: headroom (PLAN 7.5)
 
 24 hours, 16 Channels × 1,000 datagrams a second, about 90 GB of Raw, with
 Display on one Channel, on Windows and then on Linux, to a local disk:
