@@ -99,7 +99,7 @@ crc = "3"
 jiff = "1"
 
 # ── Native file dialogs ───────────────────────────────────────────────────────
-rfd = "0.15"
+rfd = "0.17"
 
 # ── Unique identifiers (channel / display-view / config IDs) ──────────────────
 uuid = { version = "1", features = ["v4", "serde"] }
