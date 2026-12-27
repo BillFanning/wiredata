@@ -35,6 +35,9 @@ The three documented crates own their `docs/` folders:
 
 - Linked contents: [Talker](talker/docs/INDEX.md), [Listener](listener/docs/INDEX.md).
   Update the corresponding index when adding or renaming an indexed heading.
+- The one-page guides for people using the programs are `README.md` and the
+  workspace `docs/` folder. Keep each to a page, and update them when a change
+  makes one wrong.
 - Shared crates have no `docs/` folders; their scope belongs to the app ADRs
   listed in §5. Chrome changes affecting both apps reference talker ADR-016 and
   listener ADR-019.

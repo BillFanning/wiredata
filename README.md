@@ -1,143 +1,119 @@
 # wiredata
 
-Tools for testing devices that talk over serial ports and UDP.
+Tools for testing and logging devices that listen and talk over **serial ports** and **UDP**.
 
-- **Talker** sends data to a device. You set up the messages, and Talker sends
-  them on a schedule over a serial port or UDP.
-- **Listener** receives data from serial ports and UDP. It shows the bytes
-  exactly as they arrived and can record them to files. It can watch several
-  channels at once, unattended, for weeks.
-- **Linemon** watches a single serial or UDP port. Use it when you want a quick
-  look at one stream.
-
-Talker and Listener each come in a window version and a command-line version.
-
-## Download
-
-Get the latest version from the
-[Releases page](https://github.com/BillFanning/wiredata/releases/latest).
-
-| System | File |
-|--------|------|
-| Windows 10 or 11 (64-bit) | `wiredata-<version>-windows-x86_64.zip` |
-| Linux (64-bit, glibc 2.35 or newer) | `wiredata-<version>-linux-x86_64.tar.gz` |
-
-Unzip the file anywhere. There is nothing to install.
-
-| Program | Opens |
-|---------|-------|
-| `talker-gui` | Talker in a window |
-| `talker` | Talker on the command line |
-| `listener-gui` | Listener in a window |
-| `listener` | Listener on the command line |
-| `linemon` | Linemon in a window |
-
-**Windows:** these programs are not code-signed yet. The first time you run
-one, Windows may show "Windows protected your PC". Click **More info**, then
-**Run anyway**.
-
-**Linux:** to use a serial port, your user must be in the `dialout` group:
-`sudo usermod -aG dialout $USER`. Log out and back in after running it.
-
-To check that a download arrived intact, compare its SHA-256 hash with the one
-in `SHA256SUMS.txt` on the release page.
-
-## What Talker sends
-
-- Raw bytes, written as hex
-- UTF-8 or ASCII text. ASCII supports the CP437, Windows-1252, Mac OS Roman
-  and ISO-8859-1 code pages. Text can contain non-printable bytes.
-- UTF-16 text, in either byte order
-- NMEA 0183 sentences
-
-Each message can start with a timestamp and end with a checksum (CRC-8,
-CRC-16, CRC-32 or XOR). You save a setup as a profile, and the window and
-command-line versions share the same profiles.
-
-## What Listener shows
-
-- Raw, Rendered and Hex views of the stream
-- Triggers and actions. A trigger is a byte pattern arriving, any byte from a
-  set (such as a stray control byte), or nothing arriving for a set time. Its
-  actions can put a timestamp or a marker line beside the data, begin or stop
-  a recording, add a warning to the channel's diagnostics, or pause the view.
-- Recording of the exact received bytes, or of what the display shows
-
-Listener only receives. It never sends anything to the port.
-
-## Sending fast with Talker
-
-Talker keeps each message on its schedule. A few things limit how fast that
-can be.
-
-**Windows timers.** Windows normally wakes a waiting program on a 15.6 ms tick,
-which is too coarse for a fast schedule. While any message is scheduled more
-often than every 32 ms, Talker asks Windows for a 1 ms timer. This needs no
-administrator rights. Talker gives it back when the last fast channel stops,
-and Windows takes it back anyway if Talker is closed some other way. Talker
-and Listener also ask Windows 11 not to slow their timers while the window is
-minimized, so a long run left minimized keeps its pace.
-
-**How fast in practice.** About 100 messages a second on a channel runs
-cleanly. Faster than that, the 1 ms timer starts to show. On one Windows 11
-computer, sending over UDP to itself, 500 messages a second missed about 1.5%
-of their scheduled times, and 1,000 a second missed about a third, so about 667
-went out each second. That is the limit of the timer, not a fault. Talker could
-get closer by keeping a processor core busy instead of sleeping, but that would
-use up a whole core for each fast channel, so it does not.
-
-**Serial line speed.** With the common 8N1 setting, each byte takes 10 bits on
-the line, so a message takes its length in bytes × 10 ÷ the baud rate, and that
-has to fit in its interval. A 40-byte sentence at 115,200 baud takes about
-3.5 ms, so sending it 1,000 times a second is impossible whatever the timers do.
-
-**Missed sends.** When a message falls more than one interval behind its
-schedule, Talker sends it once, late, and skips the scheduled times it has
-already passed instead of sending them in a burst to catch up. Each skipped
-time is one missed send, counted on the channel's Send outcomes line, so what
-should have gone out is the number sent plus the number missed. A missed send
-means the timing on the wire broke. The Output pane can also drop updates when
-it cannot keep up, but that only changes what the window shows: the sends
-themselves are never held back for it.
-
-## Build from source
-
-You need the current stable Rust ([rustup.rs](https://rustup.rs)). The project
-raises its minimum Rust version to each new stable release, so if a build says
-your Rust is too old, run `rustup update stable` and build again.
-
-```sh
-cargo build --release -p talker -p listener
+```mermaid
+flowchart LR
+    T["<b>Talker</b><br/>sends test data"] -->|serial or UDP| D["Your devices<br/>or programs"]
+    D -->|serial or UDP| K["<b>Linemon</b><br/>a quick look at one port"]
+    D -->|serial or UDP| L["<b>Listener</b><br/>watches and records many ports"]
+    L --> F[("Recordings")]
 ```
 
-The programs are written to `target/release/`. On Linux, building also needs
-these packages: `pkg-config libudev-dev libxkbcommon-dev libwayland-dev
-libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
-libgl1-mesa-dev`.
+## Which one do I need?
 
-## Documentation
+| I want to… | Use |
+|---|---|
+| See what is coming out of one port, right now | [Linemon](docs/linemon.md) |
+| Watch many ports at once, record them, and leave it running for weeks | [Listener](docs/listener.md) |
+| Send messages to a device right now or for weeks on a schedule | [Talker](docs/talker.md) |
 
-Full specifications are in each program's `docs/` folder:
-[Talker](talker/docs/talker_specification.md),
-[Listener](listener/docs/listener_specification.md),
-[NMEA 0183 library](nmea0183/docs/nmea0183_specification.md).
+## The five programs
 
-## Contributing and navigation
+| Program | What it is | Good for |
+|---|---|---|
+| `linemon` | Linemon, in a window | Quick and easy troubleshooting of one stream |
+| `listener-gui` | Listener, in a window (GUI) | Setting up channels and watching them |
+| `listener` | Listener, on the command line | Unattended logging, services and scripts |
+| `talker-gui` | Talker, in a window (GUI) | Building messages and watching them go out |
+| `talker` | Talker, on the command line | Repeatable tests and scripts |
 
-Start with [AGENTS.md](AGENTS.md) for the working agreement and crate map;
-[DEVELOPMENT.md](DEVELOPMENT.md) lists build, test and check commands.
+- The window and command-line versions share **profiles**: set them up in the
+  GUI, then run the same file from the command line.
+- What arrives is shown and recorded **as it arrived**, never split up or
+  interpreted.
+- Linemon and Listener never send data. Talker never shows what comes back.
 
-| Looking for | Start here |
-|-------------|------------|
-| Talker specifications and decisions | [Documentation index](talker/docs/INDEX.md) |
-| Listener and Linemon specifications and decisions | [Documentation index](listener/docs/INDEX.md) |
-| Outstanding work | [Talker and workspace](talker/docs/TODO.md), [Listener](listener/docs/TODO.md), [NMEA 0183](nmea0183/docs/TODO.md) |
-| Unattended operation | [Deployment guide](deploy/README.md) |
-| Long-running verification | [Soak runbook](wiredata-soak/README.md) |
+## Get it
 
-## License
+1. Download the file for your system from the
+   [Releases page](https://github.com/BillFanning/wiredata/releases/latest):
+   - **Windows 10 or 11, 64-bit:** `wiredata-<version>-windows-x86_64.zip`
+   - **Linux, 64-bit, glibc 2.35 or newer:** `wiredata-<version>-linux-x86_64.tar.gz`
+2. Extract it anywhere. There is nothing to install.
+3. Run a program.
 
-You may use this project under either of these licenses, whichever you prefer:
+- **Windows** may show "Windows protected your PC", because the programs are not
+  code-signed yet. Click **More info**, then **Run anyway**.
+- **Linux** needs permission to use serial ports:
+  `sudo usermod -aG dialout $USER`, then log out and back in.
 
-- [MIT License](LICENSE-MIT)
-- [Apache License 2.0](LICENSE-APACHE)
+## Try it without a device
+
+1. Open `linemon`, choose UDP, set the port to 18180 and press **Start**.
+2. Open `talker-gui` and add a UDP channel that sends Unicast to `127.0.0.1`,
+   port 18180.
+3. Type a message, set its interval to 20 ms and press **Start channel**.
+   It appears in Linemon 50 times a second.
+
+## Running unattended
+
+Save a profile in the window, then run it with no window at all:
+
+```sh
+listener --profile site.toml
+talker --profile-path test.toml --quiet --log-file
+```
+
+Both programs keep retrying a port that is missing or fails, print a summary when
+they stop, and shut down cleanly on Ctrl-C or when the system asks. To start
+Listener with the computer, see the [deployment guide](deploy/README.md).
+
+**`listener` options**
+
+| Option | What it does |
+|---|---|
+| `--profile <PATH>` | Run a saved profile: every channel, recording and trigger in it |
+| `--udp <PORT>` | Quick start: receive on one UDP port |
+| `--serial <PORT>` | Quick start: receive from one serial port |
+| `--baud <BAUD>` | Baud rate for `--serial` (9600 if left out) |
+| `--require-all` | Stop unless every channel starts |
+| `-g`, `--gui` | Open the window |
+| `--cli` | Stay on the command line even when no source is given |
+
+**`talker` options**
+
+| Option | What it does |
+|---|---|
+| `-P`, `--profile-path <FILE>` | Run a profile from any file |
+| `-p`, `--profile <NAME>` | Run a profile by name from the profile folder |
+| `--profile-dir <DIR>` | Use a different profile folder |
+| `-l`, `--list-profiles` | List the profiles in the folder |
+| `-e`, `--echo` | Print each message as it is sent |
+| `--echo-format <FORMAT>` | Print it as `rendered`, `raw` or `hex` |
+| `--no-tag` | Leave the channel number off printed messages |
+| `-L`, `--log-file [<PATH>]` | Also write the log to a file |
+| `-q`, `--quiet` | Keep the log off the screen |
+| `--require-all` | Stop unless every channel opens |
+| `-g`, `--gui` | Open the window |
+
+Both also take `--help` and `--version`.
+
+**Exit codes**, the same for both, so a script can tell how a run went:
+
+| Code | Meaning |
+|---|---|
+| 0 | Healthy, or every outage recovered |
+| 1 | Internal error |
+| 2 | Bad options or profile, nothing could start, or `--require-all` failed |
+| 3 | Something never started or was down at the end |
+| 4 | Did not finish shutting down cleanly in time |
+
+## More
+
+- **Building and contributing:** [DEVELOPMENT.md](DEVELOPMENT.md) and
+  [AGENTS.md](AGENTS.md)
+- **Every detail:** specifications for [Talker](talker/docs/talker_specification.md),
+  [Listener and Linemon](listener/docs/listener_specification.md), and the
+  [NMEA 0183 library](nmea0183/docs/nmea0183_specification.md)
+- **License:** [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever you prefer

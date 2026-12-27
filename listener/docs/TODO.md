@@ -38,6 +38,15 @@ again. Remove an item when it is done: the commit says what changed.
   warning is false. The first `check_recording_disks` appears to run before the
   recording has created its folder; confirm that before changing it.
 
+## Serial
+
+- [ ] **Let RTS/CTS pause the sender on Windows (§14.2).** There `serialport` sets
+  `fRtsControl` to enabled, so RTS stays high and a fast sender is never asked to
+  wait. Linux drops RTS when the receive buffer fills. Look for a way to set the
+  handshake mode, check it on real hardware, and update the "RTS high, set by flow
+  control" wording and `docs/listener.md` with it. Talker and Linemon use the same
+  setting.
+
 ## UDP modes
 
 - [ ] **Simplify the UDP receive modes (§15, ADR-047).** On receive, Broadcast

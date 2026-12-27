@@ -24,7 +24,8 @@ On Windows, stop a command-line program with Ctrl-C or Ctrl-Break to get its
 summary and exit code. If you close its console window instead, Windows ends the
 program and the exit code is 0xC000013A.
 
-The [Talker guide](https://github.com/BillFanning/wiredata/blob/master/talker/docs/talker_specification.md)
-and [Listener guide](https://github.com/BillFanning/wiredata/blob/master/listener/docs/listener_specification.md)
-are available online. See the [MIT](LICENSE-MIT) and [Apache](LICENSE-APACHE)
+There is a one-page guide online for each program:
+[Linemon](https://github.com/BillFanning/wiredata/blob/master/docs/linemon.md),
+[Listener](https://github.com/BillFanning/wiredata/blob/master/docs/listener.md) and
+[Talker](https://github.com/BillFanning/wiredata/blob/master/docs/talker.md). See the [MIT](LICENSE-MIT) and [Apache](LICENSE-APACHE)
 license files included here.
