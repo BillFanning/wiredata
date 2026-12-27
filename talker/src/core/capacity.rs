@@ -87,7 +87,7 @@ impl SerialLineEstimate {
 
     pub fn headroom_factor(self) -> Option<f64> {
         (self.required_bits_per_second > 0.0)
-            .then(|| self.available_bits_per_second / self.required_bits_per_second)
+            .then_some(self.available_bits_per_second / self.required_bits_per_second)
     }
 
     pub fn minimum_baud(self) -> u64 {
