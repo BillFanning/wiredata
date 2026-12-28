@@ -41,6 +41,15 @@ found again. Remove an item when it is done: the commit says what changed.
   already carry the state, so this is about reinforcement one reader does not
   receive. Revisit if a third state ever wants a colour.
 
+## Unattended use
+
+- [ ] **Running Talker as a service.** `deploy/` has examples for Listener only.
+  - Add a systemd unit and a Task Scheduler task for Talker beside Listener's.
+  - Check that Talker, started by each, retries a missing port, stops cleanly
+    when the system asks, and gives the §3 exit codes.
+  - Cover Talker in `deploy/README.md`, and link to it from `README.md` and
+    `docs/talker.md`.
+
 ## Decisions to make
 
 - [ ] **Should ASCII accept a lone `‹` or `›` as itself, as UTF-8 does?**

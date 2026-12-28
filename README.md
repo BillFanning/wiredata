@@ -22,13 +22,13 @@ flowchart LR
 
 | Program | What it is | Good for |
 |---|---|---|
-| `linemon` | Linemon, in a window | Quick and easy troubleshooting of one stream |
-| `listener-gui` | Listener, in a window (GUI) | Setting up channels and watching them |
+| `linemon` | Linemon (GUI) | Quick and easy troubleshooting of one stream |
+| `listener-gui` | Listener (GUI) | Setting up channels and watching them |
 | `listener` | Listener, on the command line | Unattended logging, services and scripts |
-| `talker-gui` | Talker, in a window (GUI) | Building messages and watching them go out |
+| `talker-gui` | Talker (GUI) | Building messages and watching them go out |
 | `talker` | Talker, on the command line | Repeatable tests and scripts |
 
-- The window and command-line versions share **profiles**: set them up in the
+- The GUI and command-line versions share **profiles**: set them up in the
   GUI, then run the same file from the command line.
 - What arrives is shown and recorded **as it arrived**, never split up or
   interpreted.
@@ -58,7 +58,7 @@ flowchart LR
 
 ## Running unattended
 
-Save a profile in the window, then run it with no window at all:
+Save a profile in the GUI, then run it from the command line:
 
 ```sh
 listener --profile site.toml
@@ -66,8 +66,8 @@ talker --profile-path test.toml --quiet --log-file
 ```
 
 Both programs keep retrying a port that is missing or fails, print a summary when
-they stop, and shut down cleanly on Ctrl-C or when the system asks. To start
-Listener with the computer, see the [deployment guide](deploy/README.md).
+they stop, and shut down cleanly on Ctrl-C or when the system asks. To run
+Listener as a service, see the [deployment guide](deploy/README.md).
 
 **`listener` options**
 
@@ -78,7 +78,7 @@ Listener with the computer, see the [deployment guide](deploy/README.md).
 | `--serial <PORT>` | Quick start: receive from one serial port |
 | `--baud <BAUD>` | Baud rate for `--serial` (9600 if left out) |
 | `--require-all` | Stop unless every channel starts |
-| `-g`, `--gui` | Open the window |
+| `-g`, `--gui` | Open the GUI |
 | `--cli` | Stay on the command line even when no source is given |
 
 **`talker` options**
@@ -95,7 +95,7 @@ Listener with the computer, see the [deployment guide](deploy/README.md).
 | `-L`, `--log-file [<PATH>]` | Also write the log to a file |
 | `-q`, `--quiet` | Keep the log off the screen |
 | `--require-all` | Stop unless every channel opens |
-| `-g`, `--gui` | Open the window |
+| `-g`, `--gui` | Open the GUI |
 
 Both also take `--help` and `--version`.
 

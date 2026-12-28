@@ -32,13 +32,24 @@ sudo systemctl enable --now listener
 - **Output:** `journalctl -u listener`.
 - **Event log:** `/var/lib/listener/.local/share/listener/logs`, one file per
   day. Old files are kept; remove them when they are no longer wanted.
-- **Removable drive:** uncomment `RequiresMountsFor=` in the unit, so the
-  service waits for the drive.
+- **Removable drive:** the drive needs an entry in `/etc/fstab`. Then edit
+  `/etc/systemd/system/listener.service`: remove the `#` in front of
+  `RequiresMountsFor=` and change its path to where the drive is mounted. Run
+  `sudo systemctl daemon-reload`, then `sudo systemctl restart listener`. The
+  service now starts only once the drive is mounted.
 
 ## Windows: Task Scheduler
 
-`windows/listener-task.xml` starts listener as SYSTEM 30 s after Windows starts,
-whether or not anyone signs in. Register it from an elevated PowerShell:
+`windows/listener-task.xml` is a scheduled task that starts listener by itself
+every time the computer starts:
+
+- It waits 30 seconds after Windows starts.
+- Nobody needs to sign in.
+- It runs under Windows' built-in SYSTEM account, not yours, so listener does not
+  appear on your screen.
+
+To add the task, open PowerShell with **Run as administrator** and run this from
+the `deploy` folder:
 
 ```powershell
 Register-ScheduledTask -TaskName "wiredata listener" -Xml (Get-Content -Raw .\windows\listener-task.xml)
@@ -71,6 +82,8 @@ manages. Leave them in place.
 
 ## Exit codes
 
+Listener returns one of these codes when it ends:
+
 | Code | Meaning |
 |---|---|
 | 0 | Healthy, or every outage recovered |
@@ -79,5 +92,5 @@ manages. Leave them in place.
 | 3 | Degraded: a channel never started, or was down at the stop |
 | 4 | A recording could not finish its files at the stop |
 
-Codes 3 and 4 appear when the run is stopped. The summary printed just before
-says which channel and why.
+For codes 3 and 4, the summary printed just before the end says which channel and
+why.

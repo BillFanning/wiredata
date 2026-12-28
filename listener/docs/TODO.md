@@ -82,6 +82,17 @@ again. Remove an item when it is done: the commit says what changed.
   stops by itself now. If someone needs a Channel to give up, add one key to
   `ReconnectPolicy` and one field to the editor.
 
+## Unattended use
+
+- [ ] **Finish the files when Task Scheduler ends the task (§3.1).** Its **End**
+  command sends `WM_CLOSE` to the program's windows, then kills it about a
+  second later, whatever the task's `AllowHardTerminate` says (tried on Windows
+  11, 2026-12-28). The hidden window in `wiredata-stop` ignores `WM_CLOSE`; treat
+  it as a stop request, for both programs. A normal stop should fit in that
+  second, but a slow disk may not. Then correct the **Stop** note in
+  `deploy/README.md`. Stopping cleanly however long it takes would need a real
+  Windows service.
+
 ## Soak
 
 - [ ] **Soak runs 1 and 2 (ADR-051).** The procedure and pass criteria are in
