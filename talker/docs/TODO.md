@@ -18,6 +18,11 @@ found again. Remove an item when it is done: the commit says what changed.
 
 ## GUI
 
+- [ ] **Put the actions first in the Profile menu, in both GUIs.** Save, Save
+  As…, Load… and New go at the top, with the Recent list below them. Today
+  Recent comes first, so the actions move down as it grows. In Talker the menu
+  is `show_profile_menu`; in Listener it is in `show_channel_list`, where
+  "Resume this profile on launch" needs a place too.
 - [ ] **A freeze not yet explained (Windows, FTDI).** On 2026-11-22 talker
   stopped responding while flow control was changed in both talker and Linemon
   during a CTS stall, over a null-modem pair. After it was force-closed, a
