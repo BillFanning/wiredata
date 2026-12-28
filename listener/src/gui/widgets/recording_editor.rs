@@ -9,37 +9,20 @@ use crate::record::{effective_overwrite, FileRotationPolicy, OverwritePolicy};
 
 use wiredata_ui::hover::{Hover, ShowHover};
 
-/// The kind of file a recording writes, for the save dialog's file type.
-#[derive(Clone, Copy)]
-struct FileKind {
-    label: &'static str,
-    extension: &'static str,
-}
-
-const RAW_FILE: FileKind = FileKind {
-    label: "Raw recording",
-    extension: "raw",
-};
-
-const DISPLAY_FILE: FileKind = FileKind {
-    label: "Display recording",
-    extension: "disp",
-};
-
 /// The shared destination / overwrite / rotation controls for a recording (§55–§59),
 /// used by both the Raw and Display editors (their config structs carry the same
-/// fields; ADR-013).
+/// fields; ADR-013). Returns whether Browse was clicked.
 fn recording_file_fields(
     ui: &mut egui::Ui,
-    kind: FileKind,
     destination: &mut Option<PathBuf>,
     overwrite_policy: &mut OverwritePolicy,
     file_rotation: &mut FileRotationPolicy,
-) {
+) -> bool {
     // A single file when not rotating; a directory of <channel>_<period> files
     // otherwise (§59). `rotating` reflects this frame's start — a one-frame lag when
     // the user flips rotation below is harmless.
     let rotating = *file_rotation != FileRotationPolicy::None;
+    let mut browse = false;
     ui.horizontal(|ui| {
         ui.label(if rotating { "Folder" } else { "File" });
         let mut path = destination
@@ -59,27 +42,7 @@ fn recording_file_fields(
             // check trims it once, when the setting is committed.
             *destination = (!path.trim().is_empty()).then(|| PathBuf::from(path));
         }
-        if ui.button("Browse…").clicked() {
-            // The native picker is modal and synchronous, so the egui UI (and the live
-            // view) freeze while it's open — the same intentional exception to "the UI
-            // thread never blocks" (AGENTS §5) as the profile picker. Acceptable: it's a
-            // brief user-driven modal, and *reception* never stops (it runs on the
-            // runtime thread); only the on-screen view pauses until the dialog closes.
-            let picked = if rotating {
-                rfd::FileDialog::new().pick_folder()
-            } else {
-                // The first type is the default: on Windows the dialog adds its
-                // extension to a name typed without one. "All files" lets a
-                // name be saved without an extension.
-                rfd::FileDialog::new()
-                    .add_filter(kind.label, &[kind.extension])
-                    .add_filter("All files", &["*"])
-                    .save_file()
-            };
-            if let Some(p) = picked {
-                *destination = Some(p);
-            }
-        }
+        browse = ui.button("Browse…").clicked();
     });
     if destination.is_none() {
         wiredata_ui::diagnostics::attention_label(
@@ -119,6 +82,7 @@ fn recording_file_fields(
         ui.radio_value(file_rotation, FileRotationPolicy::Daily, "Daily")
             .on_hover(&ROTATE_DAILY_HOVER);
     });
+    browse
 }
 
 const ON_EXISTS_HOVER: Hover = Hover::new(
@@ -210,11 +174,11 @@ const MARK_GAPS_HOVER: Hover = Hover::new(
 /// timestamp sidecar. The byte-exact verbatim stream (§53) — a separate pipeline tap
 /// from Display (ADR-013). The live Record toggle and the "Record on start" flag
 /// (`enabled`, ADR-012) live next to the Record button, not here.
-pub(crate) fn edit_raw_recording(ui: &mut egui::Ui, config: &mut ChannelConfig) {
+/// Returns whether Browse was clicked.
+pub(crate) fn edit_raw_recording(ui: &mut egui::Ui, config: &mut ChannelConfig) -> bool {
     let rec = &mut config.raw_recording;
-    recording_file_fields(
+    let browse = recording_file_fields(
         ui,
-        RAW_FILE,
         &mut rec.destination,
         &mut rec.overwrite_policy,
         &mut rec.file_rotation,
@@ -239,17 +203,18 @@ pub(crate) fn edit_raw_recording(ui: &mut egui::Ui, config: &mut ChannelConfig) 
                 .on_hover(&TIMESTAMP_SIDECAR_TOOLTIP);
         }
     });
+    browse
 }
 
 /// Edit the channel's **Display** recording setup (§54): destination, overwrite,
 /// rotation — the same fields as Raw (ADR-013), records the rendered view output
 /// (`.disp`). The "Record on start" flag (`enabled`) lives on the block's header
 /// row, like Raw's. Config-driven: applied via a §13 Reconfigure.
-pub(crate) fn edit_display_recording(ui: &mut egui::Ui, config: &mut ChannelConfig) {
+/// Returns whether Browse was clicked.
+pub(crate) fn edit_display_recording(ui: &mut egui::Ui, config: &mut ChannelConfig) -> bool {
     let rec = &mut config.display_recording;
-    recording_file_fields(
+    let browse = recording_file_fields(
         ui,
-        DISPLAY_FILE,
         &mut rec.destination,
         &mut rec.overwrite_policy,
         &mut rec.file_rotation,
@@ -257,4 +222,5 @@ pub(crate) fn edit_display_recording(ui: &mut egui::Ui, config: &mut ChannelConf
     // Display only: a `.raw` is exactly the bytes received, so it never gets one.
     ui.checkbox(&mut rec.mark_gaps, "Mark gaps")
         .on_hover(&MARK_GAPS_HOVER);
+    browse
 }

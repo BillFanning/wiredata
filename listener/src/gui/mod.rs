@@ -13,6 +13,7 @@ pub mod bridge;
 mod channels;
 pub mod command_lanes;
 mod detail;
+mod dialogs;
 mod icon;
 mod linemon;
 mod linemon_app;
@@ -35,6 +36,7 @@ use crate::display::{CharacterRendering, DisplayMode, StreamRenderer};
 
 use bridge::{BridgeHandle, UiCommand};
 
+use dialogs::{Answer, Dialogs};
 use port_list::PortList;
 use state::{AppState, ChannelStatus, ResumeState};
 use widgets::{
@@ -279,6 +281,8 @@ struct ListenerApp {
     /// until the first save/load, so the first `Save` falls through to a picker.
     current_profile_path: Option<std::path::PathBuf>,
     profile_request: Option<ProfileRequest>,
+    /// The native dialog that is open.
+    dialogs: Dialogs,
     /// The profile to resume when Listener starts (ADR-045), registered from the
     /// Profile menu. Kept in application state, never in a profile.
     resume_profile: Option<std::path::PathBuf>,
@@ -429,6 +433,7 @@ impl ListenerApp {
             last_popouts_sent: Vec::new(),
             current_profile_path: None,
             profile_request: None,
+            dialogs: Dialogs::default(),
             resume_profile,
             recent_profiles,
             command_drop: None,
@@ -939,6 +944,22 @@ impl ListenerApp {
         }
     }
 
+    /// Act on what the user chose in a native dialog.
+    fn dialog_answered(&mut self, answer: Answer) {
+        match answer {
+            Answer::Load(path) => self.load_profile_path(path),
+            Answer::Save(path) => {
+                self.send(UiCommand::SaveProfile(path));
+            }
+            Answer::New => {
+                self.send(UiCommand::NewProfile);
+            }
+            Answer::Destination { channel, tap, path } => {
+                self.set_recording_destination(channel, tap, path);
+            }
+        }
+    }
+
     /// Ctrl+S (Cmd+S on macOS) saves the profile as Profile → Save does, as
     /// in talker.
     fn handle_save_key(&mut self, ctx: &egui::Context) {
@@ -1046,10 +1067,15 @@ impl eframe::App for ListenerApp {
     }
 
     // This workspace's eframe surfaces a `Ui` directly (App::ui), like talker's GUI.
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.placement.observe(ui.ctx());
-        self.handle_tab_keys(ui.ctx());
-        self.handle_save_key(ui.ctx());
+        if self.dialogs.busy() {
+            // A native dialog is open, and it has the input until answered.
+            ui.disable();
+        } else {
+            self.handle_tab_keys(ui.ctx());
+            self.handle_save_key(ui.ctx());
+        }
         self.show_command_drop_banner(ui);
         self.show_resume_banner(ui);
         self.show_event_log_banner(ui);
@@ -1127,6 +1153,10 @@ impl eframe::App for ListenerApp {
         // frame instead of leaving the driver on the old channel (LG-6).
         if self.selected != self.last_selected_sent && self.sync(UiCommand::Select(self.selected)) {
             self.last_selected_sent = self.selected;
+        }
+        if let Some(answer) = self.dialogs.tend(ui.ctx(), frame) {
+            self.dialog_answered(answer);
+            ui.ctx().request_repaint();
         }
     }
 }

@@ -3892,6 +3892,28 @@ same (listener ADR-123).
 **Limits.** Windows ends the process itself after a console close, logoff or
 shutdown, and the exit code is then its own.
 
+## ADR-101 — Native dialogs open beside the window's loop, not inside it
+
+**Status:** Accepted 2026-12-28. Amends ADR-097. Listener does the same
+(listener ADR-124).
+
+**Context.** The window opened each file picker and message box inside a frame
+and waited there for the answer. On Windows, one repaint request that arrives
+during the wait repeats without end and keeps the window's message queue busy.
+Windows shows a box that another dialog opens only once that queue is idle. So
+"Replace this file?", or an error such as a folder Windows protects, stayed
+hidden while the picker waited for it, and the program had to be ended.
+
+**Decision.** Start the dialog, keep drawing, and take the answer on a later
+frame (`PendingDialog` in `wiredata-ui`). The dialog belongs to the main
+window, which takes no input until it is answered, so it is still modal. One
+question is open at a time; a failure message waits its turn and is always
+shown.
+
+**Limits.** The message shown when the window itself cannot start still waits,
+as there is no window to keep running. On Linux, message boxes come from
+`zenity`, which does not know the main window and can end up behind it.
+
 ## Open questions
 
 The following decisions are deferred until the relevant module is written. They are recorded here so they are not forgotten and so the eventual decision (in a future ADR or commit) can reference the context.

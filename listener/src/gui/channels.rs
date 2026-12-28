@@ -6,6 +6,7 @@ use wiredata_ui::hover::{Hover, ShowHover};
 use wiredata_ui::selection;
 
 use super::bridge::UiCommand;
+use super::dialogs::Ask;
 use super::state::ChannelStatus;
 use super::widgets::{human_bytes, paint_glyph, status_color, status_glyph, AddKind};
 use super::ListenerApp;
@@ -312,56 +313,32 @@ impl ListenerApp {
     /// current profile path. Defaults to the profile folder in the OS config folder
     /// on first use.
     ///
-    /// **The one intentional exception to "the UI thread never blocks / never does
-    /// I/O" (AGENTS §5).** A native file picker is inherently modal and synchronous, so
-    /// `save_file()`/`pick_file()` (and the best-effort `profiles_dir()` mkdir that
-    /// seeds them) run on the UI thread for the moment the dialog is open. That's
-    /// acceptable: it's a user-driven modal, not background work, and the only blocking
-    /// call. The actual profile *write* still happens off-thread in the driver (§67) —
-    /// this method just hands it the chosen path.
+    /// Seeding the picker makes the profile folder if it is absent, on this thread.
+    /// The profile itself is written off-thread in the driver (§67).
     pub(super) fn save_profile_as(&mut self) {
-        let mut dialog = rfd::FileDialog::new().add_filter("TOML profile", &["toml"]);
         // Seed the picker with the current file's name/location if we have one;
         // otherwise default to the profile folder.
-        dialog = match self.current_profile_path.as_ref() {
-            Some(path) => {
-                if let Some(dir) = path.parent() {
-                    dialog = dialog.set_directory(dir);
-                }
-                let name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("listener.toml");
-                dialog.set_file_name(name)
-            }
-            None => {
-                if let Some(dir) = profiles_dir() {
-                    dialog = dialog.set_directory(dir);
-                }
-                dialog.set_file_name("listener.toml")
-            }
+        let (folder, name) = match self.current_profile_path.as_ref() {
+            Some(path) => (
+                path.parent().map(std::path::Path::to_path_buf),
+                path.file_name().and_then(|s| s.to_str()),
+            ),
+            None => (profiles_dir(), None),
         };
-        if let Some(path) = dialog.save_file() {
-            self.send(UiCommand::SaveProfile(path));
-        }
+        let name = name.unwrap_or("listener.toml").to_owned();
+        self.dialogs.ask(Ask::Save { folder, name });
     }
 
     /// Open a native "load profile" dialog and, if the user picks a file, load it.
     /// Defaults to the profile folder.
     fn load_profile_dialog(&mut self) {
-        let mut dialog = rfd::FileDialog::new().add_filter("TOML profile", &["toml"]);
         // Open in the last-used profile's directory, else the profile folder.
         let start = self
             .current_profile_path
             .as_ref()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .or_else(profiles_dir);
-        if let Some(dir) = start {
-            dialog = dialog.set_directory(dir);
-        }
-        if let Some(path) = dialog.pick_file() {
-            self.load_profile_path(path);
-        }
+        self.dialogs.ask(Ask::Load(start));
     }
 
     /// Discard the workspace and start empty.
@@ -372,19 +349,10 @@ impl ListenerApp {
     pub(super) fn new_profile(&mut self) {
         // Asks only when something would be lost (§67).
         if self.state.unsaved() {
-            let confirmed = rfd::MessageDialog::new()
-                .set_title("New Profile")
-                .set_description(
-                    "Remove all channels and start a new profile? Unsaved changes will be lost.",
-                )
-                .set_buttons(rfd::MessageButtons::OkCancel)
-                .show()
-                == rfd::MessageDialogResult::Ok;
-            if !confirmed {
-                return;
-            }
+            self.dialogs.ask(Ask::New);
+        } else {
+            self.send(UiCommand::NewProfile);
         }
-        self.send(UiCommand::NewProfile);
     }
 
     /// The Profile menu's "Resume this profile on launch" choice (ADR-045), for

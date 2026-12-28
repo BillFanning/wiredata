@@ -4359,6 +4359,21 @@ shutdown, so the exit code is then its own, and it may not wait for a slow stop.
 A run whose stop hangs is ended from Task Manager, not by a second Ctrl-C; the
 time limits on a stop (§113) make that rare.
 
+## ADR-124 — Native dialogs open beside the window's loop, not inside it
+
+**Status:** Accepted 2026-12-28.
+
+**Context.** Waiting for a file picker inside a frame could lock the window up
+on Windows, with the picker waiting for a message box that was never shown.
+Talker ADR-101 has the cause.
+
+**Decision.** As in talker ADR-101, for the profile pickers, the question before
+starting over and the recording destination pickers. A chosen destination goes
+to the channel it was asked for, and is dropped if that channel has gone.
+
+**Limits.** The runtime was never held up: receiving and recording run on their
+own threads. The limits in talker ADR-101 apply here too.
+
 ## Open questions
 
 _None open. (OQ-L1 resolved by ADR-004 above.)_

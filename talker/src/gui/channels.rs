@@ -4,6 +4,7 @@
 
 use wiredata_ui::{glyphs, palette::Palette, selection};
 
+use super::dialogs::AfterDiscard;
 use super::draft::ConnKind;
 use super::widgets::{interface_summary, lifecycle_indicator};
 use super::TalkerApp;
@@ -195,9 +196,7 @@ impl TalkerApp {
                         .on_hover_text(path.display().to_string())
                         .clicked()
                     {
-                        if self.confirm_discard() {
-                            self.load_profile_from_path(&path);
-                        }
+                        self.discard_then(AfterDiscard::Load(path));
                         ui.close();
                     }
                 }

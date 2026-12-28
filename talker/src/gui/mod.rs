@@ -2,6 +2,7 @@ mod channel_log;
 mod channels;
 mod detail;
 mod diagnostics;
+mod dialogs;
 mod display;
 mod draft;
 mod notice;
@@ -35,6 +36,7 @@ use crate::core::{
     supervisor::TalkerSupervisor,
 };
 
+use dialogs::{AfterDiscard, Answer, Ask, Dialogs};
 use draft::{ConnDraft, ConnKind, ScheduleDraft};
 use view::ChannelView;
 use wiredata_ui::hover::{Hover, ShowHover};
@@ -650,6 +652,8 @@ struct TalkerApp {
     profile_dir: Option<PathBuf>,
     dirty: bool,
     profile_io: ProfileIo,
+    /// The native dialog that is open, and any waiting for it.
+    dialogs: Dialogs,
     conn_drafts: Vec<ConnDraft>,
     sched_drafts: Vec<Vec<ScheduleDraft>>,
     /// Revision-keyed compile/validation/preview results, shape-matched to
@@ -895,6 +899,7 @@ impl TalkerApp {
             profile_dir: profile_start.folder,
             dirty: false,
             profile_io: ProfileIo::default(),
+            dialogs: Dialogs::default(),
             conn_drafts: Vec::new(),
             sched_drafts: Vec::new(),
             message_analysis: Vec::new(),
@@ -1054,7 +1059,7 @@ impl TalkerApp {
         if let Err(e) = self.profile_io.start(path.to_owned(), true, move || {
             prepare_profile_load(&file).map(|load| ProfileResult::Loaded(Box::new(load)))
         }) {
-            profile_failed("Profile not loaded", &e);
+            self.profile_failed("Profile not loaded", &e);
         }
     }
 
@@ -1091,7 +1096,7 @@ impl TalkerApp {
                     tracing::info!("profile '{}' loaded", self.profile.name);
                 }
                 Ok(ProfileResult::Folder(exists)) if done.current => {
-                    self.pick_save_path(exists.then_some(path));
+                    self.ask_save_path(exists.then_some(path));
                 }
                 Ok(ProfileResult::Saved) if done.current => {
                     self.profile_path = Some(path.to_path_buf());
@@ -1108,7 +1113,7 @@ impl TalkerApp {
 
                 Err(e) if done.current || !done.loading => {
                     tracing::error!("profile operation failed: {e:#}");
-                    profile_failed(
+                    self.profile_failed(
                         if done.loading {
                             "Profile not loaded"
                         } else {
@@ -1125,14 +1130,45 @@ impl TalkerApp {
         }
     }
 
-    fn confirm_discard(&self) -> bool {
-        !self.dirty
-            || rfd::MessageDialog::new()
-                .set_title("Unsaved Changes")
-                .set_description("Discard unsaved changes?")
-                .set_buttons(rfd::MessageButtons::OkCancel)
-                .show()
-                == rfd::MessageDialogResult::Ok
+    /// Do `then`, which replaces the workspace, asking first when that would
+    /// lose unsaved changes.
+    fn discard_then(&mut self, then: AfterDiscard) {
+        if self.dirty {
+            self.dialogs.ask(Ask::Discard(then));
+        } else {
+            self.discard_confirmed(then);
+        }
+    }
+
+    fn discard_confirmed(&mut self, then: AfterDiscard) {
+        match then {
+            AfterDiscard::New => self.start_new_profile(),
+            AfterDiscard::Load(path) => self.load_profile_from_path(&path),
+            // A folder that does not exist yet has nothing in it to load.
+            AfterDiscard::ChooseProfile => self.dialogs.ask(Ask::Load(dialog_folder(
+                self.profile_path.as_deref(),
+                self.profile_dir.as_deref(),
+            ))),
+        }
+    }
+
+    /// Act on what the user chose in a native dialog.
+    fn dialog_answered(&mut self, answer: Answer) {
+        match answer {
+            Answer::Discard(then) => self.discard_confirmed(then),
+            Answer::Load(path) => self.load_profile_from_path(&path),
+            Answer::Save(path) => self.write_profile_to(&path),
+        }
+    }
+
+    /// A profile that could not be loaded or written, said in a dialog as a
+    /// refused Save is: these entries belong to no channel, so no Diagnostics
+    /// would show them (ADR-090).
+    fn profile_failed(&mut self, title: &str, error: &anyhow::Error) {
+        self.dialogs.ask(Ask::Failed {
+            title: title.to_owned(),
+            text: format!("{error:#}"),
+        });
     }
 
     /// Every per-channel collection is indexed by the same channel position, so
@@ -1160,9 +1196,10 @@ impl TalkerApp {
     fn debug_assert_channel_state_aligned(&self) {}
 
     fn new_profile(&mut self) {
-        if !self.confirm_discard() {
-            return;
-        }
+        self.discard_then(AfterDiscard::New);
+    }
+
+    fn start_new_profile(&mut self) {
         self.stop_all();
         self.profile = Profile::default();
         self.profile_path = None;
@@ -1189,20 +1226,7 @@ impl TalkerApp {
     }
 
     fn load_profile_dialog(&mut self) {
-        if !self.confirm_discard() {
-            return;
-        }
-        let mut dialog = rfd::FileDialog::new().add_filter("TOML Profile", &["toml"]);
-        // A folder that does not exist yet has nothing in it to load.
-        if let Some(folder) =
-            dialog_folder(self.profile_path.as_deref(), self.profile_dir.as_deref())
-        {
-            dialog = dialog.set_directory(folder);
-        }
-        let Some(path) = dialog.pick_file() else {
-            return;
-        };
-        self.load_profile_from_path(&path);
+        self.discard_then(AfterDiscard::ChooseProfile);
     }
 
     fn save_profile(&mut self) {
@@ -1225,33 +1249,28 @@ impl TalkerApp {
     fn prepare_save_dialog(&mut self) {
         let Some(folder) = dialog_folder(self.profile_path.as_deref(), self.profile_dir.as_deref())
         else {
-            self.pick_save_path(None);
+            self.ask_save_path(None);
             return;
         };
         let dir = folder.to_owned();
         if let Err(e) = self.profile_io.start(folder.to_owned(), false, move || {
             Ok(ProfileResult::Folder(std::fs::create_dir_all(dir).is_ok()))
         }) {
-            profile_failed("Cannot prepare save dialog", &e);
+            self.profile_failed("Cannot prepare save dialog", &e);
         }
     }
 
-    fn pick_save_path(&mut self, folder: Option<&Path>) {
+    fn ask_save_path(&mut self, folder: Option<&Path>) {
         let stem = if self.profile.name.is_empty() {
             "profile"
         } else {
             &self.profile.name
         };
         let name = format!("{stem}.toml");
-        let mut dialog = rfd::FileDialog::new()
-            .add_filter("TOML Profile", &["toml"])
-            .set_file_name(&name);
-        if let Some(folder) = folder {
-            dialog = dialog.set_directory(folder);
-        }
-        if let Some(path) = dialog.save_file() {
-            self.write_profile_to(&path);
-        }
+        self.dialogs.ask(Ask::Save {
+            folder: folder.map(Path::to_owned),
+            name,
+        });
     }
 
     fn write_profile_to(&mut self, path: &Path) {
@@ -1260,7 +1279,7 @@ impl TalkerApp {
         if let Err(e) = self.profile_io.start(path.to_owned(), false, move || {
             snapshot.save(&file).map(|()| ProfileResult::Saved)
         }) {
-            profile_failed("Profile not saved", &e);
+            self.profile_failed("Profile not saved", &e);
         }
     }
 
@@ -1367,14 +1386,13 @@ impl TalkerApp {
     /// listing exactly what to fix (nothing is written).
     fn flush_or_report(&mut self) -> bool {
         if let Err(problems) = self.flush_drafts_to_profile() {
-            rfd::MessageDialog::new()
-                .set_level(rfd::MessageLevel::Error)
-                .set_title("Profile not saved")
-                .set_description(format!(
+            self.dialogs.ask(Ask::Failed {
+                title: "Profile not saved".to_owned(),
+                text: format!(
                     "Fix or remove these first — nothing was written:\n\n{}",
                     problems.join("\n")
-                ))
-                .show();
+                ),
+            });
             return false;
         }
         true
@@ -1429,15 +1447,16 @@ impl TalkerApp {
     // ── Channel polling ───────────────────────────────────────────────────────
 
     fn poll_channels(&mut self, ctx: &egui::Context) {
-        // Keyboard shortcuts
+        // Keyboard shortcuts, which wait while a native dialog is open.
+        let listening = !self.dialogs.busy();
         let (new, load, save, save_as) = ctx.input(|inp| {
             let ctrl = inp.modifiers.ctrl || inp.modifiers.mac_cmd;
             let shift = inp.modifiers.shift;
             (
-                ctrl && !shift && inp.key_pressed(egui::Key::N),
-                ctrl && !shift && inp.key_pressed(egui::Key::O),
-                ctrl && !shift && inp.key_pressed(egui::Key::S),
-                ctrl && shift && inp.key_pressed(egui::Key::S),
+                listening && ctrl && !shift && inp.key_pressed(egui::Key::N),
+                listening && ctrl && !shift && inp.key_pressed(egui::Key::O),
+                listening && ctrl && !shift && inp.key_pressed(egui::Key::S),
+                listening && ctrl && shift && inp.key_pressed(egui::Key::S),
             )
         });
         if new {
@@ -1545,8 +1564,12 @@ impl TalkerApp {
 // ── eframe::App ───────────────────────────────────────────────────────────────
 
 impl eframe::App for TalkerApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.placement.observe(ui.ctx());
+        if self.dialogs.busy() {
+            // A native dialog is open, and it has the input until answered.
+            ui.disable();
+        }
         // Re-arm the repaint coalescer BEFORE draining statuses, so a status
         // arriving mid-drain either lands in this frame's batch or triggers a
         // fresh wake — never lost.
@@ -1557,7 +1580,9 @@ impl eframe::App for TalkerApp {
         self.sync_log_folder_state();
         self.poll_channels(ui.ctx());
         self.refresh_message_analysis();
-        self.handle_tab_keys(ui.ctx());
+        if !self.dialogs.busy() {
+            self.handle_tab_keys(ui.ctx());
+        }
         // Trial 3 px window frame: white / blue / white, one pixel each. Three
         // nested frames rather than one thick stroke, because egui paints a
         // frame's stroke with `StrokeKind::Inside` — a 1 px stroke sits wholly
@@ -1615,6 +1640,10 @@ impl eframe::App for TalkerApp {
         // Apply user-requested mutations AFTER the layout closes — never
         // inside it — so egui's two-pass layout sees one consistent state.
         self.process_deferred();
+        if let Some(answer) = self.dialogs.tend(ui.ctx(), frame) {
+            self.dialog_answered(answer);
+            ui.ctx().request_repaint();
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -1647,17 +1676,6 @@ impl eframe::App for TalkerApp {
 /// for the log file and its folder.
 fn is_program_notice(target: &str, severity: Severity) -> bool {
     severity != Severity::Info && !target.starts_with("talker::gui")
-}
-
-/// A profile that could not be loaded or written, said in a dialog as a
-/// refused Save is: these entries belong to no channel, so no Diagnostics
-/// would show them (ADR-090).
-fn profile_failed(title: &str, error: &anyhow::Error) {
-    rfd::MessageDialog::new()
-        .set_level(rfd::MessageLevel::Error)
-        .set_title(title)
-        .set_description(format!("{error:#}"))
-        .show();
 }
 
 // ── Panel renderers ───────────────────────────────────────────────────────────

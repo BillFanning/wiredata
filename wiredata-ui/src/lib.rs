@@ -1,7 +1,7 @@
 //! Shared GUI **chrome** for the wiredata apps (talker ADR-016 / listener
 //! ADR-019): the bundled font stack, the severity/status color palette, the
 //! base widget style (both themes), compact diagnostic-card chrome, shared
-//! modal dialogs, the invalid-field outline, the hover-text format, small
+//! modal dialogs, waiting for native ones, the invalid-field outline, the hover-text format, small
 //! pure formatting helpers, and the serial port's two settings lines (talker
 //! ADR-071 / listener ADR-074).
 //!
@@ -19,6 +19,7 @@ pub mod format;
 pub mod glyphs;
 pub mod hover;
 pub mod log_view;
+pub mod native_dialog;
 pub mod palette;
 pub mod placement;
 pub mod repaint;

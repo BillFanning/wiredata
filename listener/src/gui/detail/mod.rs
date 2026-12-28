@@ -8,10 +8,12 @@ pub(super) mod stream_view;
 
 use crate::core::{ChannelId, RecordingState};
 use crate::diagnostics::DiagnosticSeverity;
+use crate::record::FileRotationPolicy;
 use crate::runtime::ListenerRunSummary;
 use crate::transport::serial::open_error_prefix;
 
 use super::bridge::{self, UiCommand};
+use super::dialogs::Ask;
 use super::state::{ChannelStatus, ReconnectPrompt};
 use super::widgets::{
     config_needs_restart, edit_display_recording, edit_interface, edit_raw_recording, human_bytes,
@@ -80,8 +82,8 @@ const FINAL_SNAPSHOT_TOOLTIP: Hover = Hover::new(
 /// `.raw` or the rendered Display `.disp`. The two blocks are deliberately
 /// symmetric — one enum keeps the header button and the live-persist fold a
 /// single implementation each.
-#[derive(Clone, Copy)]
-enum RecTap {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum RecTap {
     Raw,
     Display,
 }
@@ -677,9 +679,17 @@ impl ListenerApp {
                 let rec = &config.raw_recording;
                 record_summary(&rec.destination, rec.file_rotation, rec.overwrite_policy)
             };
+            let mut browse = false;
             recording_setup_section(ui, ("raw_rec_setup", id), &summary, |ui| {
-                edit_raw_recording(ui, config)
+                browse = edit_raw_recording(ui, config);
             });
+            if browse {
+                self.dialogs.ask(Ask::Destination {
+                    channel: id,
+                    tap: RecTap::Raw,
+                    rotating: config.raw_recording.file_rotation != FileRotationPolicy::None,
+                });
+            }
         }
         self.persist_recording(id, RecTap::Raw);
 
@@ -706,9 +716,17 @@ impl ListenerApp {
                 let rec = &config.display_recording;
                 record_summary(&rec.destination, rec.file_rotation, rec.overwrite_policy)
             };
+            let mut browse = false;
             recording_setup_section(ui, ("disp_rec_setup", id), &summary, |ui| {
-                edit_display_recording(ui, config)
+                browse = edit_display_recording(ui, config);
             });
+            if browse {
+                self.dialogs.ask(Ask::Destination {
+                    channel: id,
+                    tap: RecTap::Display,
+                    rotating: config.display_recording.file_rotation != FileRotationPolicy::None,
+                });
+            }
         }
         self.persist_recording(id, RecTap::Display);
         self.show_reconnect_choice(ui, id);
@@ -858,6 +876,24 @@ impl ListenerApp {
         }
     }
 
+    /// Record to the place chosen in the picker. Nothing happens if the channel
+    /// has gone since, as its draft went with it.
+    pub(super) fn set_recording_destination(
+        &mut self,
+        id: ChannelId,
+        tap: RecTap,
+        path: std::path::PathBuf,
+    ) {
+        let Some((_, config)) = self.edit_draft.as_mut().filter(|(eid, _)| *eid == id) else {
+            return;
+        };
+        match tap {
+            RecTap::Raw => config.raw_recording.destination = Some(path),
+            RecTap::Display => config.display_recording.destination = Some(path),
+        }
+        self.persist_recording(id, tap);
+    }
+
     /// Persist a tap's recording edits into the stored config and runtime. Both
     /// recordings are live fields (ADR-012), so their edits never travel through
     /// the Apply & Restart path — without this, a profile save wouldn't capture
@@ -982,7 +1018,7 @@ fn record_summary(
     file_rotation: crate::record::FileRotationPolicy,
     overwrite_policy: crate::record::OverwritePolicy,
 ) -> String {
-    use crate::record::{FileRotationPolicy, OverwritePolicy};
+    use crate::record::OverwritePolicy;
     let path = destination
         .as_ref()
         .map(|p| shorten_path(p))

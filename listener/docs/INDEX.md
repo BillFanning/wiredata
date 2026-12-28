@@ -173,4 +173,5 @@ read the decision and any later corrections before applying it.
 - [ADR-121 — A reconnect continues the recording](ADR.md#adr-121--a-reconnect-continues-the-recording)
 - [ADR-122 — An older version's files never stop a recording](ADR.md#adr-122--an-older-versions-files-never-stop-a-recording)
 - [ADR-123 — Stop requests are taken until the process has ended](ADR.md#adr-123--stop-requests-are-taken-until-the-process-has-ended)
+- [ADR-124 — Native dialogs open beside the window's loop, not inside it](ADR.md#adr-124--native-dialogs-open-beside-the-windows-loop-not-inside-it)
 - [Open questions](ADR.md#open-questions)

@@ -124,4 +124,5 @@ read the decision and any later corrections before applying it.
 - [ADR-097 — Echo delivery and profile operations](ADR.md#adr-097--echo-delivery-and-profile-operations)
 - [ADR-099 — Standard output echo belongs to the headless CLI](ADR.md#adr-099--standard-output-echo-belongs-to-the-headless-cli)
 - [ADR-100 — Stop requests are taken until the process has ended](ADR.md#adr-100--stop-requests-are-taken-until-the-process-has-ended)
+- [ADR-101 — Native dialogs open beside the window's loop, not inside it](ADR.md#adr-101--native-dialogs-open-beside-the-windows-loop-not-inside-it)
 - [Open questions](ADR.md#open-questions)
