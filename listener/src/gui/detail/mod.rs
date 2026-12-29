@@ -201,16 +201,20 @@ impl ListenerApp {
         ui.scope(|ui| {
             ui.set_max_width(CONTROLS_WIDTH);
             ui.columns(2, |cols| {
-                self.show_channel_controls(
-                    &mut cols[0],
-                    id,
-                    status,
-                    config_changed,
-                    &details,
-                    bytes_total,
-                    bps,
-                );
-                self.show_recording_block(&mut cols[1], id, status, recording);
+                column(&mut cols[0], |ui| {
+                    self.show_channel_controls(
+                        ui,
+                        id,
+                        status,
+                        config_changed,
+                        &details,
+                        bytes_total,
+                        bps,
+                    );
+                });
+                column(&mut cols[1], |ui| {
+                    self.show_recording_block(ui, id, status, recording);
+                });
             });
         });
         // Only the UI knows what is currently enumerated, so only the UI can say
@@ -975,6 +979,13 @@ fn show_recording_facts(ui: &mut egui::Ui, status: Option<&crate::runtime::Recor
     }
 }
 
+/// Lay out one of `Ui::columns`' columns with its text spaced as usual. Their
+/// own layout is justified: it stretches every row of a wrapped line but the
+/// last to the column's width, spreading its letters apart.
+fn column<R>(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.vertical(contents).inner
+}
+
 /// A facts line that wraps only between facts: each fact's own spaces become
 /// non-breaking, so "next file in 24 min" never leaves "24 min" on a line of
 /// its own.
@@ -1102,7 +1113,7 @@ fn record_control(ui: &mut egui::Ui, running: bool, label: &str, enabled: bool) 
 #[cfg(test)]
 mod tests {
     use super::{
-        port_problem_changed, problem_text, record_control, udp_bind_hint, unbroken_facts,
+        column, port_problem_changed, problem_text, record_control, udp_bind_hint, unbroken_facts,
         FINAL_SNAPSHOT_TOOLTIP, THROUGHPUT_TOOLTIP,
     };
     use crate::core::ChannelId;
@@ -1128,6 +1139,30 @@ mod tests {
         let stopped = record_button_id(&ctx, false);
         let started = record_button_id(&ctx, true);
         assert_eq!(stopped, started);
+    }
+
+    /// Wrapped text in a column is as wide as its words, not stretched to the
+    /// column.
+    #[test]
+    fn wrapped_text_is_not_stretched_to_its_column() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_max_width(400.0);
+            ui.columns(2, |cols| {
+                let width = cols[1].available_width();
+                let fact = unbroken_facts("6.264 kB in this file");
+                let line = [fact.as_str(); 4].join(" · ");
+                let (one, wrapped) = column(&mut cols[1], |ui| {
+                    (ui.label(fact.as_str()).rect, ui.label(line).rect)
+                });
+                assert!(wrapped.height() > one.height() * 1.5, "it wraps");
+                assert!(
+                    wrapped.width() < width - 1.0,
+                    "{} of {width}",
+                    wrapped.width()
+                );
+            });
+        });
     }
 
     /// The facts line wraps only at its separators: within a fact every
