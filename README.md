@@ -55,8 +55,8 @@ flowchart LR
 1. Open `linemon`, choose UDP, set the port to 18180 and press **Start**.
 2. Open `talker-gui` and add a UDP channel that sends Unicast to `127.0.0.1`,
    port 18180.
-3. Type a message, set its interval to 20 ms and press **Start channel**.
-   It appears in Linemon 50 times a second.
+3. Click **+ Add Message**, type a message, set its interval to 20 ms and press
+   **Start channel**. It appears in Linemon 50 times a second.
 
 ## Running unattended
 

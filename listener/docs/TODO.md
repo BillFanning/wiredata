@@ -54,6 +54,12 @@ again. Remove an item when it is done: the commit says what changed.
 
 ## UDP modes
 
+- [ ] **Say in Linemon whether the port is shared (§15).** Ticking **Request
+  shared port** writes a new line in the display, such as `— UDP port 18180,
+  broadcast —`, that looks the same as the one before it. Add the sharing state
+  to that line (`marker_text_with`). The system may not grant a request, so show
+  what `SharedPortStatus` reports, not only that sharing was asked for. Linemon
+  does not receive that status yet.
 - [ ] **Simplify the UDP receive modes (§15, ADR-047).** On receive, Broadcast
   and Unicast differ only in the socket's broadcast option and in whether Request
   shared port is offered (`udp_mode_and_sharing`). The broadcast option affects

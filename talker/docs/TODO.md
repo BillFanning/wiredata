@@ -23,6 +23,12 @@ found again. Remove an item when it is done: the commit says what changed.
   Recent comes first, so the actions move down as it grows. In Talker the menu
   is `show_profile_menu`; in Listener it is in `show_channel_list`, where
   "Resume this profile on launch" needs a place too.
+- [ ] **Leave "Channel 1" out when a channel has a name, in both GUIs.** The
+  channel list shows `Channel 1 · GPS` (`channel_title` in `wiredata-ui`), though
+  Talker's spec (§3.2) gives the number only to a channel without a name. In
+  Listener every name is set and unique, so the number adds nothing. In Talker
+  two channels can share a name, so keep the number for those. Talker's messages
+  about a profile it cannot save, and its `--echo` output, may still need it.
 - [ ] **A freeze not yet explained (Windows, FTDI).** On 2026-11-22 talker
   stopped responding while flow control was changed in both talker and Linemon
   during a CTS stall, over a null-modem pair. After it was force-closed, a
