@@ -2,7 +2,8 @@
 
 Extract the whole archive into a writable folder. Windows programs have an
 `.exe` suffix. On Linux, keep the executable permissions from the archive.
-A serial port requires permission to access the device.
+A serial port requires permission to access the device. On Linux the GUIs also need
+`zenity`, which shows their questions.
 
 ## First run
 

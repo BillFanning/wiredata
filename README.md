@@ -39,14 +39,16 @@ flowchart LR
 1. Download the file for your system from the
    [Releases page](https://github.com/BillFanning/wiredata/releases/latest):
    - **Windows 10 or 11, 64-bit:** `wiredata-<version>-windows-x86_64.zip`
-   - **Linux, 64-bit, glibc 2.35 or newer:** `wiredata-<version>-linux-x86_64.tar.gz`
+   - **Linux, 64-bit Intel or AMD, glibc 2.35 or newer:**
+     `wiredata-<version>-linux-x86_64.tar.gz`
 2. Extract it anywhere. There is nothing to install.
 3. Run a program.
 
 - **Windows** may show "Windows protected your PC", because the programs are not
   code-signed yet. Click **More info**, then **Run anyway**.
 - **Linux** needs permission to use serial ports:
-  `sudo usermod -aG dialout $USER`, then log out and back in.
+  `sudo usermod -aG dialout $USER`, then log out and back in. The GUIs also need
+  `zenity`, which shows their questions: `sudo apt install zenity`.
 
 ## Try it without a device
 
@@ -108,6 +110,9 @@ Both also take `--help` and `--version`.
 | 2 | Bad options or profile, nothing could start, or `--require-all` failed |
 | 3 | Something never started or was down at the end |
 | 4 | Did not finish shutting down cleanly in time |
+
+On Windows, stop a program with Ctrl-C to get its code. Closing its console window
+ends it with 0xC000013A instead.
 
 ## More
 

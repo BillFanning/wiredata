@@ -65,9 +65,9 @@ listener --serial COM3 --baud 9600
 
 - Listener never deletes recordings. It shows the free space; clearing old files
   is up to you.
-- If the recording drive is pulled, Listener keeps receiving and keeps trying the
-  drive. When it returns, recording carries on in the same folder and the gap is
-  logged.
+- If the recording drive is pulled while Listener runs, Listener keeps receiving and
+  keeps trying the drive. When the same drive returns at the same path, recording
+  carries on in the same folder and the gap is logged.
 - Flow control lets Listener ask a fast sender to wait instead of losing data. Use
   XON/XOFF for text. For binary data on Linux use RTS/CTS, because XON/XOFF
   reserves two byte values for its signals.
