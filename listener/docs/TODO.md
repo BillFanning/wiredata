@@ -37,6 +37,11 @@ again. Remove an item when it is done: the commit says what changed.
   and about 5 s later that it can be checked again. Nothing is lost, but the
   warning is false. The first `check_recording_disks` appears to run before the
   recording has created its folder; confirm that before changing it.
+- [ ] **Suggest a file name when choosing where to record (§59).** Windows adds
+  `.raw` or `.disp` to a name typed without one; the Linux file picker does not,
+  so the recording is saved without an extension. Fill in a name such as
+  `UDP_Channel1.raw` when the picker opens (`Ask::Destination` in
+  `gui/dialogs.rs`), on every system.
 
 ## Serial
 
