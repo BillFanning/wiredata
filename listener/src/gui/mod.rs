@@ -477,6 +477,7 @@ impl ListenerApp {
             use bridge::UiUpdate;
             match &update {
                 UiUpdate::ProfileLoaded(_) => {
+                    self.dialogs.workspace_replaced();
                     if let Some(ProfileRequest::Load(path) | ProfileRequest::Resume(path)) =
                         self.profile_request.take()
                     {
@@ -490,6 +491,7 @@ impl ListenerApp {
                     self.remember_recent_profile(path.clone());
                 }
                 UiUpdate::ProfileNew => {
+                    self.dialogs.workspace_replaced();
                     self.profile_request = None;
                     self.current_profile_path = None;
                 }
@@ -944,6 +946,22 @@ impl ListenerApp {
         }
     }
 
+    /// Ask for a native dialog, unless another workspace is on its way: the
+    /// answer would come back about channels that are no longer there.
+    pub(super) fn ask(&mut self, ask: dialogs::Ask) {
+        if matches!(
+            self.profile_request,
+            Some(ProfileRequest::Load(_) | ProfileRequest::Resume(_) | ProfileRequest::New)
+        ) {
+            self.command_drop = Some((
+                "Profile operation still in progress. Retry when it finishes.".into(),
+                std::time::Instant::now(),
+            ));
+            return;
+        }
+        self.dialogs.ask(ask);
+    }
+
     /// Act on what the user chose in a native dialog.
     fn dialog_answered(&mut self, answer: Answer) {
         match answer {
@@ -956,6 +974,14 @@ impl ListenerApp {
             }
             Answer::Destination { channel, tap, path } => {
                 self.set_recording_destination(channel, tap, path);
+            }
+            Answer::Outdated => {
+                self.command_drop = Some((
+                    "Another profile replaced the channels while a dialog was open, so \
+                     your answer was not used. Try again."
+                        .into(),
+                    std::time::Instant::now(),
+                ));
             }
         }
     }
@@ -1347,6 +1373,69 @@ mod profile_identity_tests {
         ));
         assert_eq!(app.state.resume(), &ResumeState::Idle);
         app.bridge.shutdown_and_join();
+    }
+
+    /// A Save As answered after another profile replaced the channels must not
+    /// write that profile's channels over the file the user picked. The native
+    /// picker is stood in for; what is tested is what happens to its answer.
+    #[test]
+    fn a_save_as_answer_never_writes_another_profiles_channels() {
+        let dir =
+            std::env::temp_dir().join(format!("wiredata-dialog-{}", crate::core::ChannelId::new()));
+        std::fs::create_dir(&dir).unwrap();
+        let (a, b) = (dir.join("A.toml"), dir.join("B.toml"));
+        for (path, name) in [(&a, "from_a"), (&b, "from_b")] {
+            let mut profile = crate::config::Profile::new(name);
+            let mut channel = crate::config::templates::udp_template();
+            channel.name = crate::core::ids::ChannelName::new(name);
+            profile.channels.push(channel);
+            profile.save(path).unwrap();
+        }
+        let a_as_written = std::fs::read(&a).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = ListenerApp::new(
+            bridge::spawn(|| {}).unwrap(),
+            wiredata_ui::repaint::RepaintCoalescer::for_ctx(ctx.clone()),
+            &ctx,
+            None,
+            crate::diagnostics::EventLogStatus::absent(),
+        );
+        app.load_profile_path(a.clone());
+        wait(&mut app, "Loaded");
+
+        // Asked for while a load is on its way: no picker opens.
+        app.load_profile_path(b.clone());
+        app.save_profile_as();
+        assert!(!app.dialogs.busy());
+        assert!(app.command_drop.take().is_some(), "the user is told");
+        wait(&mut app, "Loaded");
+
+        // Opened first, then the workspace is replaced: by another profile,
+        // and by the same one read again.
+        for resumed in [&b, &a] {
+            app.load_profile_path(a.clone());
+            wait(&mut app, "Loaded");
+            app.dialogs.open_with(Some(Answer::Save(a.clone())));
+            app.send(UiCommand::Resume(resumed.clone()));
+            wait(&mut app, "Loaded");
+            let answer = app.dialogs.answer(&ctx).unwrap();
+            app.dialog_answered(answer);
+            assert!(app.profile_request.is_none(), "no save is on its way");
+            assert!(app.command_drop.take().is_some(), "the user is told");
+            assert_eq!(app.current_profile_path.as_ref(), Some(resumed));
+            assert_eq!(std::fs::read(&a).unwrap(), a_as_written);
+        }
+
+        // A dialog opened afterwards works as usual.
+        let copy = dir.join("copy.toml");
+        app.dialogs.open_with(Some(Answer::Save(copy.clone())));
+        let answer = app.dialogs.answer(&ctx).unwrap();
+        app.dialog_answered(answer);
+        wait(&mut app, "Saved");
+        assert_eq!(app.current_profile_path.as_ref(), Some(&copy));
+        assert!(std::fs::read_to_string(&copy).unwrap().contains("from_a"));
+        app.bridge.shutdown_and_join();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

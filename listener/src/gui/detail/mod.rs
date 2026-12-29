@@ -684,10 +684,11 @@ impl ListenerApp {
                 browse = edit_raw_recording(ui, config);
             });
             if browse {
-                self.dialogs.ask(Ask::Destination {
+                let rotating = config.raw_recording.file_rotation != FileRotationPolicy::None;
+                self.ask(Ask::Destination {
                     channel: id,
                     tap: RecTap::Raw,
-                    rotating: config.raw_recording.file_rotation != FileRotationPolicy::None,
+                    rotating,
                 });
             }
         }
@@ -721,10 +722,11 @@ impl ListenerApp {
                 browse = edit_display_recording(ui, config);
             });
             if browse {
-                self.dialogs.ask(Ask::Destination {
+                let rotating = config.display_recording.file_rotation != FileRotationPolicy::None;
+                self.ask(Ask::Destination {
                     channel: id,
                     tap: RecTap::Display,
-                    rotating: config.display_recording.file_rotation != FileRotationPolicy::None,
+                    rotating,
                 });
             }
         }

@@ -326,7 +326,7 @@ impl ListenerApp {
             None => (profiles_dir(), None),
         };
         let name = name.unwrap_or("listener.toml").to_owned();
-        self.dialogs.ask(Ask::Save { folder, name });
+        self.ask(Ask::Save { folder, name });
     }
 
     /// Open a native "load profile" dialog and, if the user picks a file, load it.
@@ -338,7 +338,7 @@ impl ListenerApp {
             .as_ref()
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .or_else(profiles_dir);
-        self.dialogs.ask(Ask::Load(start));
+        self.ask(Ask::Load(start));
     }
 
     /// Discard the workspace and start empty.
@@ -349,7 +349,7 @@ impl ListenerApp {
     pub(super) fn new_profile(&mut self) {
         // Asks only when something would be lost (§67).
         if self.state.unsaved() {
-            self.dialogs.ask(Ask::New);
+            self.ask(Ask::New);
         } else {
             self.send(UiCommand::NewProfile);
         }

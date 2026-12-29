@@ -44,6 +44,9 @@ pub(super) enum Answer {
         tap: RecTap,
         path: PathBuf,
     },
+    /// An answer about a workspace that has been replaced since the dialog
+    /// opened. It must not be acted on.
+    Outdated,
 }
 
 /// The one dialog that may be open or about to open.
@@ -51,6 +54,8 @@ pub(super) enum Answer {
 pub(super) struct Dialogs {
     open: Option<PendingDialog<Option<Answer>>>,
     waiting: Option<Ask>,
+    /// The workspace was replaced after the open dialog was asked for.
+    outdated: bool,
 }
 
 impl Dialogs {
@@ -68,14 +73,36 @@ impl Dialogs {
         self.open.is_some() || self.waiting.is_some()
     }
 
+    /// Another profile, or an empty workspace, has taken the place of the one
+    /// an open dialog asks about. A resume on launch can do this while a
+    /// dialog is open. The dialog cannot be closed from here, so its answer
+    /// comes back as [`Answer::Outdated`].
+    pub(super) fn workspace_replaced(&mut self) {
+        self.waiting = None;
+        self.outdated = self.open.is_some();
+    }
+
     /// Open the dialog asked for, and take the open one's answer.
     pub(super) fn tend(&mut self, ctx: &egui::Context, window: &eframe::Frame) -> Option<Answer> {
         if let Some(ask) = self.waiting.take() {
             self.open = Some(open(ask, window));
         }
+        self.answer(ctx)
+    }
+
+    /// The open dialog's answer, once it has one.
+    pub(super) fn answer(&mut self, ctx: &egui::Context) -> Option<Answer> {
         let answer = self.open.as_mut()?.poll(ctx)?;
         self.open = None;
-        answer
+        let outdated = std::mem::take(&mut self.outdated);
+        // A cancelled dialog asks for nothing, so there is nothing to refuse.
+        answer.map(|answer| if outdated { Answer::Outdated } else { answer })
+    }
+
+    /// Stand in for an open native dialog that the user will answer this way.
+    #[cfg(test)]
+    pub(super) fn open_with(&mut self, answer: Option<Answer>) {
+        self.open = Some(PendingDialog::new(std::future::ready(answer)));
     }
 }
 
@@ -160,10 +187,31 @@ mod tests {
 
         let mut dialogs = Dialogs {
             open: Some(PendingDialog::new(std::future::pending())),
-            waiting: None,
+            ..Dialogs::default()
         };
         dialogs.ask(Ask::New);
         assert!(dialogs.busy());
         assert_eq!(dialogs.waiting, None);
+    }
+
+    /// Only the dialog that was open is outdated, not the next one, and a
+    /// cancelled dialog says nothing.
+    #[test]
+    fn only_the_open_dialog_is_outdated() {
+        let ctx = egui::Context::default();
+        let mut dialogs = Dialogs::default();
+        dialogs.workspace_replaced();
+        dialogs.open_with(Some(Answer::New));
+        assert_eq!(dialogs.answer(&ctx), Some(Answer::New));
+
+        dialogs.open_with(Some(Answer::New));
+        dialogs.workspace_replaced();
+        assert_eq!(dialogs.answer(&ctx), Some(Answer::Outdated));
+
+        dialogs.open_with(None);
+        dialogs.workspace_replaced();
+        assert_eq!(dialogs.answer(&ctx), None);
+        dialogs.open_with(Some(Answer::New));
+        assert_eq!(dialogs.answer(&ctx), Some(Answer::New));
     }
 }

@@ -4371,6 +4371,14 @@ Talker ADR-101 has the cause.
 starting over and the recording destination pickers. A chosen destination goes
 to the channel it was asked for, and is dropped if that channel has gone.
 
+An answer is used only for the workspace that was open when the dialog was. The
+channels can be replaced behind an open dialog, by a load asked for just before
+it or by a resume on launch, and a Save As answered then would write one
+profile's channels over another's file. So no dialog opens while another
+workspace is on its way, and if one arrives while a dialog is open, the answer
+is not used and the window says so. Reading the same profile again counts too.
+Talker needs no such rule: its load and its Save As cannot overlap.
+
 **Limits.** The runtime was never held up: receiving and recording run on their
 own threads. The limits in talker ADR-101 apply here too.
 
