@@ -14,6 +14,10 @@ function inside(path) {
     return file;
 }
 for (const name of ['talker','listener','talker-gui','listener-gui','linemon']) inside(name+exe);
+// A clean Windows has no VCRUNTIME140.dll; .cargo/config.toml builds it in.
+if(exe) for (const name of ['talker','listener','talker-gui','listener-gui','linemon']) {
+    assert(!/vcruntime140/i.test(readFileSync(inside(name+exe),'latin1')), name+' needs VCRUNTIME140.dll');
+}
 for (const name of ['LICENSE-APACHE','LICENSE-MIT']) inside(name);
 const guide=readFileSync(inside('README.md'),'utf8');
 for(const [,url] of guide.matchAll(/\]\(([^)]+)\)/g)) {

@@ -3914,6 +3914,21 @@ shown.
 as there is no window to keep running. On Linux, message boxes come from
 `zenity`, which does not know the main window and can end up behind it.
 
+## ADR-102 — The Windows programs carry their own C runtime
+
+**Status:** Accepted 2026-12-29. Applies to all five programs.
+
+**Context.** By default a Windows build needs `VCRUNTIME140.dll`. Windows does
+not include it; other software usually installs it, so the gap does not show on
+a developer's PC. On a clean PC the programs would not start.
+
+**Decision.** Build Microsoft's C runtime into each program
+(`.cargo/config.toml`), so the download still needs nothing installed. The
+release check refuses a package whose programs name that file.
+
+**Boundary:** A fix Microsoft makes to that runtime reaches users only in a new
+release. Linux and macOS builds are unchanged.
+
 ## Open questions
 
 The following decisions are deferred until the relevant module is written. They are recorded here so they are not forgotten and so the eventual decision (in a future ADR or commit) can reference the context.
