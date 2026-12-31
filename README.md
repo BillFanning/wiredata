@@ -49,6 +49,9 @@ flowchart LR
 - **Linux** needs permission to use serial ports:
   `sudo usermod -aG dialout $USER`, then log out and back in. The GUIs also need
   `zenity`, which shows their questions: `sudo apt install zenity`.
+  On a minimal system or WSL, also run
+  `sudo apt install libxkbcommon-x11-0 adwaita-icon-theme-full`. Without them the
+  GUIs may not open, or the mouse pointer may be invisible.
 
 ## Try it without a device
 
