@@ -32,11 +32,34 @@ sudo systemctl enable --now listener
 - **Output:** `journalctl -u listener`.
 - **Event log:** `/var/lib/listener/.local/share/listener/logs`, one file per
   day. Old files are kept; remove them when they are no longer wanted.
-- **Removable drive:** the drive needs an entry in `/etc/fstab`. Then edit
-  `/etc/systemd/system/listener.service`: remove the `#` in front of
-  `RequiresMountsFor=` and change its path to where the drive is mounted. Run
-  `sudo systemctl daemon-reload`, then `sudo systemctl restart listener`. The
-  service now starts only once the drive is mounted.
+- **Removable drive:** see below.
+
+### Removable drive
+
+With this setup, pulling the drive stops only the recordings on it. When it is
+plugged back in, listener goes on in a new file by itself. Do not also list the
+drive in `/etc/fstab`.
+
+1. Find the drive's UUID and type: `lsblk -f`.
+2. Edit `linux/media-recordings.mount`: put in the UUID (twice), the type, and
+   the numbers that `id listener` prints.
+3. Edit `/etc/systemd/system/listener.service`: remove the `#` in front of
+   `ExecStartPre=`.
+4. Unmount the drive if the desktop has mounted it, then run:
+
+   ```sh
+   sudo cp linux/media-recordings.mount /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable media-recordings.mount
+   sudo systemctl start media-recordings.mount
+   sudo systemctl restart listener
+   ```
+
+If the drive is missing at start, the service tries again every 10 seconds. None
+of its channels run until the drive is mounted.
+
+A drive pulled while recording can lose about the last minute, which Linux had
+not yet written to it.
 
 ## Windows: Task Scheduler
 

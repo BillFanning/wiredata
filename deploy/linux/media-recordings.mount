@@ -1,0 +1,24 @@
+# Mounts a removable drive for recordings at /media/recordings.
+# See "Removable drive" in deploy/README.md. Replace YOUR-UUID in both places.
+# To use another folder, change Where= and rename this file to match it:
+#   systemd-escape -p --suffix=mount /your/folder
+
+[Unit]
+Description=Recording drive
+
+[Mount]
+What=/dev/disk/by-uuid/YOUR-UUID
+Where=/media/recordings
+Type=exfat
+# exFAT does not store owners: use the numbers that `id listener` prints.
+# For ext4, remove this line and give the folder to the listener user instead.
+Options=uid=999,gid=999
+# Let go of a pulled drive even while listener has a file open on it.
+# Otherwise it cannot be mounted again when it returns.
+LazyUnmount=yes
+
+[Install]
+# Mount the drive whenever it appears: at boot, or when it is plugged back in.
+# This name is what `systemd-escape -p --suffix=device /dev/disk/by-uuid/YOUR-UUID`
+# prints. A "-" inside the UUID becomes "\x2d".
+WantedBy=dev-disk-by\x2duuid-YOUR\x2dUUID.device

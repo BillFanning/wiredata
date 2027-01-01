@@ -8,15 +8,16 @@
 Description=wiredata listener: record serial and network data streams
 Wants=network-online.target
 After=network-online.target
-# If recordings go to a removable drive, wait for it to be mounted, so the
-# first recording is not made on the system disk under the empty mount point.
-#RequiresMountsFor=/media/recordings
 
 [Service]
 Type=simple
 User=listener
 # Serial adapters belong to the dialout group on Debian and Ubuntu (uucp on Arch).
 SupplementaryGroups=dialout
+# If recordings go to a removable drive, start only once it is mounted, so the
+# first recording is not made on the system disk under the empty mount point.
+# Do not use RequiresMountsFor=: pulling the drive would stop every channel.
+#ExecStartPre=/usr/bin/mountpoint -q /media/recordings
 ExecStart=/usr/local/bin/listener --profile /etc/listener/profile.toml
 # SIGTERM is the graceful stop. Listener needs at most about 5 s for it.
 KillSignal=SIGTERM
